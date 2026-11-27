@@ -640,14 +640,23 @@ COMPILE_DB_HELP = (
     "include/define/target flags. It does NOT select which files to index "
     "(use --project / --exclude)."
 )
+EXTRA_SOURCE_HELP = (
+    "Add source files/dirs not present in the main compile DB; repeatable. "
+    "For per-set include/define/macro/exact DB use `cppgraph extra add`."
+)
 PATH_EPILOG = r"""Path options:
   --project      source root; also the index scope
   --compile-db   compile_commands.json or its build dir; per-file compile flags
   --db           cppgraph graph.db (SQLite index), not the compile database
 
+Supplemental sources:
+  --extra-source GLOB    add files outside the main compile DB; repeatable
+  cppgraph extra add ... per-set include/define/macro/exact DB; see extra -h
+
 Examples:
   cppgraph init --compile-db build --index
   cppgraph init --compile-db D:/proj/build/compile_commands.json
+  cppgraph extra add --name foo --source-dir libs/foo/src --include libs/foo/include
 """
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
@@ -668,7 +677,12 @@ Key path options (init/index):
   --project              source root; also the index scope
   --compile-db           compile_commands.json or its build dir; per-file
                          include/define/target flags (does NOT select files)
-  --db                   cppgraph graph.db; the call-graph index (SQLite)""",
+  --db                   cppgraph graph.db; the call-graph index (SQLite)
+
+Supplemental sources:
+  cppgraph extra add ...  index files not covered by the main compile DB
+
+""",
         epilog="""Examples:
   cppgraph init --auto --index --jobs 4
   cppgraph status
@@ -676,6 +690,7 @@ Key path options (init/index):
   cppgraph callers send_data --depth 2
   cppgraph node --file USER/main.c --start 1 --end 120
   cppgraph unresolved --file rs422.c
+  cppgraph extra add --name foo --source-dir libs/foo/src --include libs/foo/include
   cppgraph agent --local
 
 If `cppgraph` is not on PATH, use:
@@ -712,7 +727,7 @@ Run `cppgraph <subcommand> -h` for subcommand-specific options.""",
     pinit.add_argument("--max-file-mb", type=float, default=None)
     pinit.add_argument("--jobs", type=int, default=None)
     pinit.add_argument("--source-encoding", default=None, help="Source encoding, e.g. gbk/gb18030 (default: UTF-8/UTF-16 BOM)")
-    pinit.add_argument("--extra-source", action="append", default=None, metavar="GLOB", help="Supplemental source glob/dir; repeatable")
+    pinit.add_argument("--extra-source", action="append", default=None, metavar="GLOB", help=EXTRA_SOURCE_HELP)
     pinit.set_defaults(func=cmd_init)
 
     pun = sub.add_parser("uninit", help="Remove .cppgraph/ from a project")
@@ -736,7 +751,7 @@ Run `cppgraph <subcommand> -h` for subcommand-specific options.""",
     pi.add_argument("--exclude", action="append", default=[], help="Additional glob to exclude (repeatable)")
     pi.add_argument("--max-file-mb", type=float, default=None, help="Skip files larger than this (default: config / 2.0)")
     pi.add_argument("--source-encoding", default=None, help="Source encoding, e.g. gbk/gb18030 (default: config or UTF-8)")
-    pi.add_argument("--extra-source", action="append", default=None, metavar="GLOB", help="Supplemental source glob/dir for this run; repeatable")
+    pi.add_argument("--extra-source", action="append", default=None, metavar="GLOB", help=EXTRA_SOURCE_HELP)
     pi.add_argument("--quiet", action="store_true")
     pi.set_defaults(func=cmd_index)
 
@@ -748,7 +763,7 @@ Run `cppgraph <subcommand> -h` for subcommand-specific options.""",
     psync.add_argument("--exclude", action="append", default=[])
     psync.add_argument("--max-file-mb", type=float, default=None)
     psync.add_argument("--source-encoding", default=None)
-    psync.add_argument("--extra-source", action="append", default=None, metavar="GLOB")
+    psync.add_argument("--extra-source", action="append", default=None, metavar="GLOB", help=EXTRA_SOURCE_HELP)
     psync.add_argument("--quiet", action="store_true")
     psync.set_defaults(func=cmd_index, force=False)
 
@@ -910,7 +925,7 @@ Run `cppgraph <subcommand> -h` for subcommand-specific options.""",
     pw.add_argument("--exclude", action="append", default=[])
     pw.add_argument("--max-file-mb", type=float, default=2.0)
     pw.add_argument("--source-encoding", default=None)
-    pw.add_argument("--extra-source", action="append", default=None, metavar="GLOB")
+    pw.add_argument("--extra-source", action="append", default=None, metavar="GLOB", help=EXTRA_SOURCE_HELP)
     pw.add_argument("--interval", type=float, default=5.0)
     pw.set_defaults(func=cmd_watch)
 
@@ -967,28 +982,67 @@ Run `cppgraph <subcommand> -h` for subcommand-specific options.""",
     pex = sub.add_parser(
         "extra",
         help="Manage supplemental source sets (files not in the main compile DB)",
+        description=(
+            "Manage supplemental source sets: files not covered by the main "
+            "compile_commands.json.\n\n"
+            "Precedence: main compile DB -> source-set compile DB -> profile -> "
+            "template -> nearest main TU."
+        ),
+        epilog="""Examples:
+  cppgraph extra add --name foo --source-dir libs/foo/src --include libs/foo/include
+  cppgraph extra add --name ext --source-dir D:/ext/src --allow-external --compile-db D:/ext/build/compile_commands.json
+  cppgraph extra list
+  cppgraph extra remove foo
+  cppgraph index
+""",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     exsub = pex.add_subparsers(dest="extra_action", required=True, metavar="<action>")
 
-    pea = exsub.add_parser("add", help="Add a supplemental source set")
+    pea = exsub.add_parser(
+        "add",
+        help="Add a supplemental source set",
+        description=(
+            "Add source roots outside the main compile DB. Header directories "
+            "are include paths; headers are parsed through source TUs."
+        ),
+        epilog="""Examples:
+  cppgraph extra add --name foo --source-dir libs/foo/src --include libs/foo/include
+  cppgraph extra add --name ext --source-dir D:/ext/src --allow-external --compile-db D:/ext/build/compile_commands.json
+  cppgraph extra add --name gen --glob "generated/**/*.c" --compiler arm-none-eabi-gcc --target arm-none-eabi
+""",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     pea.add_argument("--name", default=None)
     pea.add_argument("--project", default=None)
-    pea.add_argument("--source-dir", action="append", default=[], metavar="DIR")
-    pea.add_argument("--glob", action="append", default=[], metavar="GLOB")
-    pea.add_argument("--include", action="append", default=[], metavar="DIR")
-    pea.add_argument("--define", action="append", default=[], metavar="NAME[=VALUE]")
-    pea.add_argument("--define-file", action="append", default=[], metavar="FILE")
+    pea.add_argument("--source-dir", action="append", default=[], metavar="DIR",
+                     help="Source directory; recursive. Repeatable.")
+    pea.add_argument("--glob", action="append", default=[], metavar="GLOB",
+                     help="Source glob (recursive ** supported). Repeatable.")
+    pea.add_argument("--include", action="append", default=[], metavar="DIR",
+                     help="Include directory (-I) for this source set. Repeatable.")
+    pea.add_argument("--define", action="append", default=[], metavar="NAME[=VALUE]",
+                     help="Macro for this source set. Repeatable.")
+    pea.add_argument("--define-file", action="append", default=[], metavar="FILE",
+                     help="Macro file (text/JSON/simple #define). Repeatable.")
     pea.add_argument("--undefine", action="append", default=[], metavar="NAME")
-    pea.add_argument("--preinclude", action="append", default=[], metavar="FILE")
+    pea.add_argument("--preinclude", action="append", default=[], metavar="FILE",
+                     help="Force-include header (-include). Repeatable.")
     pea.add_argument("--exclude", action="append", default=[], metavar="GLOB")
-    pea.add_argument("--compile-db", default=None, metavar="FILE")
-    pea.add_argument("--compiler", default=None)
-    pea.add_argument("--target", default=None)
-    pea.add_argument("--std", default=None)
-    pea.add_argument("--flag", action="append", default=[], metavar="FLAG")
-    pea.add_argument("--template", default=None, metavar="FILE")
-    pea.add_argument("--allow-external", action="store_true")
-    pea.add_argument("--fallback-to-synthetic", action="store_true")
+    pea.add_argument("--compile-db", default=None, metavar="FILE",
+                     help="Exact external compile_commands.json; not generated from source.")
+    pea.add_argument("--compiler", default=None,
+                     help="Compiler for profile mode, e.g. arm-none-eabi-gcc")
+    pea.add_argument("--target", default=None, help="Target triple for profile mode")
+    pea.add_argument("--std", default=None, help="Language standard, e.g. gnu11 or c++17")
+    pea.add_argument("--flag", action="append", default=[], metavar="FLAG",
+                     help="Additional compiler flag for profile mode. Repeatable.")
+    pea.add_argument("--template", default=None, metavar="FILE",
+                     help="Use this real TU's flags as the template")
+    pea.add_argument("--allow-external", action="store_true",
+                     help="Allow roots outside the project directory")
+    pea.add_argument("--fallback-to-synthetic", action="store_true",
+                     help="Fall back to synthetic flags if the external compile DB is missing")
     pea.set_defaults(func=cmd_extra_add)
 
     pel = exsub.add_parser("list", help="List supplemental source sets")
