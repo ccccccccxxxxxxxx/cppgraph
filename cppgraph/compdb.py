@@ -9,7 +9,13 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .config import DEFAULT_EXCLUDE_DIRS, is_cxx_source, is_under, rel_to
+from .config import (
+    DEFAULT_EXCLUDE_DIRS,
+    EXTRA_SOURCE_SKIP_DIRS,
+    is_cxx_source,
+    is_under,
+    rel_to,
+)
 
 # Flags that have no effect on the AST (or are actively harmful to libclang).
 _DROP_EXACT = {
@@ -42,6 +48,8 @@ class CompileEntry:
     compiler: str = ""
     target: str | None = None
     warnings: list[str] = field(default_factory=list)
+    synthetic: bool = False
+    source_set: str = ""
 
     @property
     def args_digest(self) -> str:
@@ -453,6 +461,31 @@ def find_compile_db(project: str | os.PathLike[str]) -> str | None:
         if os.path.isfile(c):
             return c
     return None
+
+
+def is_excluded_for_extra(
+    path: str, project: str, patterns: list[str] | None = None
+) -> bool:
+    """Exclusion policy for explicitly selected supplemental sources.
+
+    Unlike is_excluded(), this does not reject vendor/third_party/external/deps
+    by default: selecting a source set is an explicit opt-in.  Tool/build/cache
+    directories and user/global excludes still apply.
+    """
+    p = os.path.abspath(os.fspath(path))
+    if any(part.lower() in EXTRA_SOURCE_SKIP_DIRS for part in Path(p).parts):
+        return True
+    if is_under(p, project):
+        rel = rel_to(p, project)
+    else:
+        rel = Path(p).name
+    for pat in patterns or []:
+        pat = pat.replace("\\", "/").strip("/")
+        if not pat:
+            continue
+        if fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(rel, pat + "/*"):
+            return True
+    return False
 
 
 def is_excluded(path: str, project: str, patterns: list[str] | None = None) -> bool:

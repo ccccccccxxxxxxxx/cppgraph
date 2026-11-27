@@ -22,6 +22,7 @@ class Query:
         self.project = os.path.abspath(project) if project else (self.store.meta_get("project") or "")
         self.db_path = os.path.abspath(os.fspath(db_path))
         self.source_encoding = ""
+        self._synthetic_cache: set[str] | None = None
         if self.project:
             try:
                 from .project import load_config
@@ -41,8 +42,17 @@ class Query:
             return rel_to(path, self.project)
         return path or "?"
 
+    def _synthetic_paths(self) -> set[str]:
+        if self._synthetic_cache is None:
+            self._synthetic_cache = self.store.synthetic_paths()
+        return self._synthetic_cache
+
     def _where(self, node: dict[str, Any]) -> str:
-        return f"{self._rel(node.get('file', ''))}:{node.get('line', 0)}"
+        path = node.get("file", "")
+        suffix = ""
+        if path and os.path.normcase(os.path.normpath(path)) in self._synthetic_paths():
+            suffix = " [extra]"
+        return f"{self._rel(path)}:{node.get('line', 0)}{suffix}"
 
     def _label(self, node: dict[str, Any] | None) -> str:
         if node is None:
@@ -711,10 +721,21 @@ class Query:
         if not rows:
             return "No indexed files."
         rels = sorted(self._rel(r["path"]) for r in rows)
+        extra = 0
+        marked: list[str] = []
+        for row in sorted(rows, key=lambda x: self._rel(x["path"])):
+            rel = self._rel(row["path"])
+            if int(row.get("synthetic", 0) or 0) or row.get("source_set"):
+                extra += 1
+                tag = row.get("source_set") or "extra"
+                marked.append(f"{rel} [extra:{tag}]")
+            else:
+                marked.append(rel)
         from collections import Counter
 
         tops = Counter(r.split("/", 1)[0] if "/" in r else "(root)" for r in rels)
-        lines = [f"{len(rels)} indexed file(s):"]
+        lines = [f"{len(rels)} indexed file(s)" + (f" ({extra} extra)" if extra else "") + ":"]
+        rels = marked
         lines.append(
             "by top-level: "
             + ", ".join(f"{name} ({count})" for name, count in tops.most_common(12))
@@ -827,6 +848,12 @@ class Query:
             ),
             f"  stale files: {len(stale)}",
         ]
+        if stats.get("source_sets"):
+            lines.append("  source sets: " + ", ".join(stats.get("source_sets", [])))
+        if stats.get("synthetic_tus"):
+            lines.append(
+                f"  extra TUs: {stats.get('synthetic_tus')} (approximate flags)"
+            )
         if stale:
             lines.append("  pending sync:")
             for p in stale[:8]:

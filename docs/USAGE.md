@@ -207,13 +207,13 @@ cppgraph --version
 ```cmd
 python -m pip install libclang
 python scriptsuild_bundled_wheel.py
-:: dist\cppgraph-0.1.4-py3-none-win_amd64.whl（约 26 MB）
+:: dist\cppgraph-0.1.5-py3-none-win_amd64.whl（约 26 MB）
 ```
 
 新电脑：
 
 ```cmd
-python -m pip install cppgraph-0.1.4-py3-none-win_amd64.whl
+python -m pip install cppgraph-0.1.5-py3-none-win_amd64.whl
 cppgraph -h
 ```
 
@@ -370,6 +370,77 @@ cppgraph init --keil --uvprojx D:\proj\USER\Project.uvprojx --index
 
 `--auto` 不能和 `--compile-db` / `--uvprojx` 同时使用；已有配置时默认不重写，换配置加
 `--force`。
+
+---
+
+### 3.6 补充源码集（source_sets）
+
+主 `compile_commands.json` 没有覆盖、但需要阅读/查调用链的源码（复制库、外部组件、
+生成代码等）用 source set 导入。
+
+```cmd
+:: 项目内复制进来的库
+cppgraph extra add ^
+  --name foo ^
+  --source-dir "libs/foo/src" ^
+  --include "libs/foo/include" ^
+  --define FOO_STATIC
+
+:: 项目外组件（必须显式允许）
+cppgraph extra add ^
+  --name bar ^
+  --source-dir "D:/external/bar/src" ^
+  --include "D:/external/bar/include" ^
+  --allow-external ^
+  --compile-db "D:/external/bar/build/compile_commands.json"
+
+cppgraph extra list
+cppgraph extra remove foo
+cppgraph index
+```
+
+`.cppgraph/config.json` 的高级形式：
+
+```json
+{
+  "compile_dbs": [
+    "build/compile_commands.json",
+    "components/foo/build/compile_commands.json"
+  ],
+  "source_sets": [
+    {
+      "name": "foo",
+      "roots": ["libs/foo/src"],
+      "include_dirs": ["libs/foo/include"],
+      "defines": ["FOO_STATIC"],
+      "define_files": ["libs/foo/config/foo_macros.h"],
+      "undefines": ["FOO_DEBUG"],
+      "preinclude": ["libs/foo/config/foo_force.h"],
+      "excludes": ["libs/foo/tests/**"]
+    }
+  ]
+}
+```
+
+解析优先级：
+
+1. 主 `compile_dbs`；
+2. source set 的 `compile_db`；
+3. source set 的 profile（`compiler/target/std/flags`）；
+4. source set 的 `template`；
+5. 主工程同语言、最近目录的真实 TU；
+6. 都没有则 warning，不索引。
+
+说明：
+
+- 头文件不是独立 TU；`include_dirs` 只提供 `-I`，头文件由源码 include 后解析；
+- 项目内常见 `src/` + `include/` 布局会自动推断 include，非标准布局显式写 `--include`；
+- 项目外路径必须 `--allow-external`；
+- `extra add` 只写配置，不自动索引；
+- `status` 显示 `source sets` / `extra TUs`，`files` 标记 `[extra:name]`；
+- 精确 compile DB 是外部构建系统生成的真实文件，工具不会仅凭源码推断出精确 DB；
+- 复杂宏头/函数式宏用 `preinclude`；简单 `#define`/key=value/JSON 宏文件可直接导入；
+- 近似来源会在 `node` 位置后标 `[extra]`。
 
 ---
 
@@ -1089,7 +1160,7 @@ python -m pytest -q --basetemp .pytest-tmp
 1. **已启动的 MCP 服务进程不会加载新代码**。升级 wheel/源码后，必须重启 Claude Code、
    Codex、dsh，或结束旧的 `cppgraph.mcp_server` 进程。
 2. **旧索引没有新的 `registers` 边**。`cppgraph status` 的 `edges` 里没有 `registers`，
-   说明索引还是旧的；运行 `cppgraph index`（0.1.4 会检测 extraction 版本变化，如 1/2→3，并自动全量重建）
+   说明索引还是旧的；运行 `cppgraph index`（0.1.5 会检测 extraction 版本变化，如 1/2→3，并自动全量重建）
    或 `cppgraph index --force`。
 3. 确认实际使用的是哪个包：
 
@@ -1098,7 +1169,7 @@ python -c "import cppgraph; print(cppgraph.__version__, cppgraph.__file__)"
 cppgraph status
 ```
 
-期望看到 `0.1.4`、`cppgraph: 0.1.4`，以及 `{'calls': ..., 'registers': ...}`。
+期望看到 `0.1.5`、`cppgraph: 0.1.5`，以及 `{'calls': ..., 'registers': ...}`。
 
 查找旧 MCP 进程（Windows）：
 
@@ -1158,7 +1229,8 @@ python -m cppgraph init    [--project P] [--compile-db D] [--keil] [--uvprojx FI
                            [--sample FILE] [--exclude GLOB ...] [--max-file-mb MB] [--jobs N]
 python -m cppgraph uninit  [path] [--project P] [--yes]
 python -m cppgraph index   [--project P] [--compile-db D] [--db DB] [--jobs N]
-                           [--source-encoding ENC]
+                           [--source-encoding ENC] [--extra-source GLOB]
+python -m cppgraph extra add|list|remove ...
                            [--force] [--exclude GLOB ...] [--max-file-mb MB] [--quiet]
                            (reads .cppgraph/config.json when flags are omitted)
 python -m cppgraph sync    [--project P] [--db DB] [--jobs N] [--exclude GLOB ...]

@@ -65,7 +65,9 @@ CREATE TABLE IF NOT EXISTS files(
   size        INTEGER NOT NULL,
   sha         TEXT NOT NULL DEFAULT '',
   args_digest TEXT NOT NULL DEFAULT '',
-  indexed_at  REAL NOT NULL DEFAULT 0
+  indexed_at  REAL NOT NULL DEFAULT 0,
+  synthetic   INTEGER NOT NULL DEFAULT 0,
+  source_set  TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS node_tu(
@@ -146,6 +148,15 @@ class Store:
             if "is_virtual" not in cols:
                 self.con.execute(
                     "ALTER TABLE nodes ADD COLUMN is_virtual INTEGER NOT NULL DEFAULT 0"
+                )
+            file_cols = {r[1] for r in self.con.execute("PRAGMA table_info(files)")}
+            if "synthetic" not in file_cols:
+                self.con.execute(
+                    "ALTER TABLE files ADD COLUMN synthetic INTEGER NOT NULL DEFAULT 0"
+                )
+            if "source_set" not in file_cols:
+                self.con.execute(
+                    "ALTER TABLE files ADD COLUMN source_set TEXT NOT NULL DEFAULT ''"
                 )
             # Older indexes mapped every header node to every TU that included
             # it.  Keep only source-owned mappings; header nodes are retained by
@@ -315,17 +326,21 @@ class Store:
         sha: str,
         args_digest: str | None = None,
         indexed_at: float = 0.0,
+        synthetic: bool = False,
+        source_set: str = "",
     ) -> None:
         self._require_write()
         with self._lock:
             self.con.execute(
                 """
-                INSERT INTO files(path,mtime,size,sha,args_digest,indexed_at)
-                VALUES(?,?,?,?,?,?)
+                INSERT INTO files(path,mtime,size,sha,args_digest,indexed_at,synthetic,source_set)
+                VALUES(?,?,?,?,?,?,?,?)
                 ON CONFLICT(path) DO UPDATE SET
                   mtime=excluded.mtime, size=excluded.size, sha=excluded.sha,
                   args_digest=CASE WHEN excluded.args_digest <> '' THEN excluded.args_digest ELSE files.args_digest END,
-                  indexed_at=excluded.indexed_at
+                  indexed_at=excluded.indexed_at,
+                  synthetic=excluded.synthetic,
+                  source_set=excluded.source_set
                 """,
                 (
                     os.path.normpath(path),
@@ -334,8 +349,62 @@ class Store:
                     sha,
                     args_digest or "",
                     float(indexed_at),
+                    1 if synthetic else 0,
+                    source_set or "",
                 ),
             )
+
+    def _has_column(self, table: str, column: str) -> bool:
+        return any(
+            r[1] == column
+            for r in self.con.execute(f"PRAGMA table_info({table})").fetchall()
+        )
+
+    def file_synthetic(self, path: str) -> bool:
+        if not self._has_column("files", "synthetic"):
+            return False
+        rows = self._rows(
+            "SELECT synthetic FROM files WHERE path=?", (os.path.normpath(path),)
+        )
+        return bool(rows and int(rows[0][0] or 0))
+
+    def synthetic_paths(self) -> set[str]:
+        if not self._has_column("files", "synthetic"):
+            return set()
+        return {
+            os.path.normcase(os.path.normpath(r[0]))
+            for r in self._rows("SELECT path FROM files WHERE synthetic=1")
+        }
+
+    def file_referenced(self, path: str) -> bool:
+        rows = self._rows(
+            "SELECT 1 FROM includes WHERE dst_file=? LIMIT 1",
+            (os.path.normpath(path),),
+        )
+        return bool(rows)
+
+    def delete_nodes_in_file(self, path: str) -> None:
+        self._require_write()
+        with self._lock:
+            self.con.execute(
+                "DELETE FROM nodes WHERE file=?", (os.path.normpath(path),)
+            )
+
+    def set_file_synthetic(
+        self, path: str, synthetic: bool, clear_args: bool = False
+    ) -> None:
+        self._require_write()
+        with self._lock:
+            if clear_args:
+                self.con.execute(
+                    "UPDATE files SET synthetic=?, source_set='', args_digest='' WHERE path=?",
+                    (1 if synthetic else 0, os.path.normpath(path)),
+                )
+            else:
+                self.con.execute(
+                    "UPDATE files SET synthetic=? WHERE path=?",
+                    (1 if synthetic else 0, os.path.normpath(path)),
+                )
 
     def delete_file(self, path: str) -> None:
         self._require_write()
@@ -762,6 +831,20 @@ class Store:
         out["unresolved"] = self.con.execute(
             "SELECT COUNT(*) FROM unresolved_calls"
         ).fetchone()[0]
+        if self._has_column("files", "synthetic"):
+            out["synthetic_tus"] = self.con.execute(
+                "SELECT COUNT(*) FROM files WHERE synthetic=1"
+            ).fetchone()[0]
+            out["source_sets"] = [
+                r[0]
+                for r in self.con.execute(
+                    "SELECT DISTINCT source_set FROM files WHERE source_set <> '' "
+                    "ORDER BY source_set"
+                ).fetchall()
+            ]
+        else:
+            out["synthetic_tus"] = 0
+            out["source_sets"] = []
         for key in ("indexed_at", "libclang", "project", "extraction_version", "source_encoding"):
             val = self.meta_get(key)
             if val is not None:

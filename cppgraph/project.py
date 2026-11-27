@@ -9,6 +9,7 @@ from typing import Any
 
 from . import __version__
 from .compdb import find_compile_db, is_excluded, load_compile_db, select_entries
+from .extra_sources import normalize_source_sets, serialize_source_sets
 from .config import APP_DIR, default_db_path, ensure_app_dir, is_cxx_source, is_under
 from .keil import find_uvprojx, generate_keil_compdb
 
@@ -221,6 +222,7 @@ def initialize(
     jobs: int = 0,
     sample: str | None = None,
     source_encoding: str | None = None,
+    source_sets: list[Any] | None = None,
 ) -> dict[str, Any]:
     project = os.path.abspath(project)
     if not os.path.isdir(project):
@@ -270,6 +272,7 @@ def initialize(
         warnings.append("no compile_commands.json found")
 
     chosen_sample = sample or first_sample(project, db, entries)
+    normalized_sets = normalize_source_sets(source_sets or [], project)
     data = {
         "project": project,
         "compile_db": db,
@@ -278,6 +281,7 @@ def initialize(
         "max_file_mb": float(max_file_mb),
         "jobs": int(jobs or 0),
         "source_encoding": source_encoding,
+        "source_sets": serialize_source_sets(normalized_sets, project),
         "sample": chosen_sample,
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "version": __version__,
@@ -289,5 +293,6 @@ def initialize(
         "config": data,
         "config_path": path,
         "sources": len(entries),
+        "source_sets": len(normalized_sets),
         "warnings": warnings,
     }

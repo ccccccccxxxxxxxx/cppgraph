@@ -4,7 +4,7 @@ import os
 import time
 from typing import Any, Iterable
 
-from .compdb import is_excluded
+from .compdb import is_excluded, is_excluded_for_extra
 from .config import is_under
 
 try:  # Keep the package importable when libclang is not installed yet.
@@ -101,6 +101,7 @@ else:  # pragma: no cover
 _INDEX: Any = None
 _PROJECT = ""
 _EXCLUDES: list[str] = []
+_EXTRA_ROOTS: list[str] = []
 _MAX_BYTES = 2 * 1024 * 1024
 _NO_TRANSCODE = {
     "", "auto", "utf-8", "utf8", "utf_8", "ascii", "us-ascii",
@@ -108,9 +109,15 @@ _NO_TRANSCODE = {
 }
 
 
-def init_worker(libclang_path: str | None, project: str, excludes: list[str] | None, max_file_mb: float) -> None:
+def init_worker(
+    libclang_path: str | None,
+    project: str,
+    excludes: list[str] | None,
+    max_file_mb: float,
+    extra_roots: list[str] | None = None,
+) -> None:
     """Initializer for ProcessPoolExecutor workers (also used by doctor)."""
-    global _INDEX, _PROJECT, _EXCLUDES, _MAX_BYTES
+    global _INDEX, _PROJECT, _EXCLUDES, _EXTRA_ROOTS, _MAX_BYTES
     if ci is None:
         raise RuntimeError("libclang Python bindings are not installed")
     if not getattr(ci.Config, "loaded", False):
@@ -127,6 +134,9 @@ def init_worker(libclang_path: str | None, project: str, excludes: list[str] | N
     _INDEX = ci.Index.create()
     _PROJECT = os.path.abspath(project)
     _EXCLUDES = list(excludes or [])
+    _EXTRA_ROOTS = [
+        os.path.abspath(os.path.normpath(p)) for p in (extra_roots or []) if p
+    ]
     _MAX_BYTES = int(max_file_mb * 1024 * 1024)
 
 
@@ -142,8 +152,12 @@ def _get_index() -> Any:
 def _included(path: str | None) -> bool:
     if not path:
         return False
-    if not is_under(path, _PROJECT):
+    under_project = is_under(path, _PROJECT)
+    under_extra = any(is_under(path, root) for root in _EXTRA_ROOTS)
+    if not under_project and not under_extra:
         return False
+    if under_extra:
+        return not is_excluded_for_extra(path, _PROJECT, _EXCLUDES)
     return not is_excluded(path, _PROJECT, _EXCLUDES)
 
 

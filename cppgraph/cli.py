@@ -11,6 +11,12 @@ from pathlib import Path
 
 from . import __version__
 from .config import default_db_path
+from .extra_sources import (
+    global_macro_config,
+    normalize_source_sets,
+    serialize_source_sets,
+    source_set_config,
+)
 from .project import find_project_root, load_config, save_config
 from .query import Query
 
@@ -42,12 +48,28 @@ def _with_query(args: argparse.Namespace, fn) -> int:
     return 0
 
 
+def _compile_db_value(args: argparse.Namespace, cfg: dict) -> str | list[str] | None:
+    project = os.path.abspath(cfg.get("project") or os.getcwd())
+
+    def resolve(value: str) -> str:
+        return value if os.path.isabs(value) else os.path.join(project, value)
+
+    explicit = getattr(args, "compile_db", None)
+    if explicit:
+        return explicit
+    dbs = cfg.get("compile_dbs")
+    if isinstance(dbs, list) and dbs:
+        return [resolve(str(x)) for x in dbs]
+    value = cfg.get("compile_db")
+    return resolve(str(value)) if value else None
+
+
 def cmd_index(args: argparse.Namespace) -> int:
     from .indexer import index_project
 
     project = os.path.abspath(args.project) if args.project else find_project_root()
     cfg = load_config(project)
-    compile_db = args.compile_db or cfg.get("compile_db") or None
+    compile_db = _compile_db_value(args, cfg)
     db_path = args.db or cfg.get("db_path") or None
     excludes = list(args.exclude or []) or list(cfg.get("excludes") or [])
     if args.max_file_mb is None:
@@ -66,6 +88,12 @@ def cmd_index(args: argparse.Namespace) -> int:
         except LookupError:
             print(f"unknown source encoding: {source_encoding}", file=sys.stderr)
             return 2
+    raw_sets = (
+        args.extra_source
+        if getattr(args, "extra_source", None) is not None
+        else (cfg.get("source_sets") or cfg.get("extra_sources") or [])
+    )
+    source_sets = normalize_source_sets(raw_sets or [], project)
     summary = index_project(
         project,
         compile_db=compile_db,
@@ -75,6 +103,8 @@ def cmd_index(args: argparse.Namespace) -> int:
         excludes=excludes,
         max_file_mb=max_file_mb,
         source_encoding=source_encoding,
+        source_sets=source_sets,
+        global_macros=global_macro_config(cfg),
         quiet=args.quiet,
     )
     if args.source_encoding is not None and cfg:
@@ -102,14 +132,21 @@ def cmd_watch(args: argparse.Namespace) -> int:
         if args.source_encoding is not None
         else (cfg.get("source_encoding") or "")
     )
+    raw_sets = (
+        args.extra_source
+        if getattr(args, "extra_source", None) is not None
+        else (cfg.get("source_sets") or cfg.get("extra_sources") or [])
+    )
     watch(
         project,
-        compile_db=args.compile_db,
+        compile_db=_compile_db_value(args, cfg),
         db_path=args.db,
         jobs=args.jobs,
         excludes=args.exclude or [],
         max_file_mb=args.max_file_mb,
         source_encoding=source_encoding,
+        source_sets=normalize_source_sets(raw_sets or [], project),
+        global_macros=global_macro_config(cfg),
         interval=args.interval,
     )
     return 0
@@ -282,6 +319,111 @@ def cmd_agent(args: argparse.Namespace) -> int:
     return 0
 
 
+def _extra_project(args: argparse.Namespace) -> str:
+    return os.path.abspath(args.project) if getattr(args, "project", None) else find_project_root()
+
+
+def cmd_extra_add(args: argparse.Namespace) -> int:
+    project = _extra_project(args)
+    cfg = load_config(project)
+    if not cfg:
+        print("error: run `cppgraph init` before adding source sets.", file=sys.stderr)
+        return 2
+    roots = list(getattr(args, "source_dir", None) or []) + list(getattr(args, "glob", None) or [])
+    if not roots:
+        print("error: --source-dir or --glob is required.", file=sys.stderr)
+        return 2
+    raw = {
+        "name": args.name or f"source-set-{len(source_set_config(cfg, project)) + 1}",
+        "roots": roots,
+        "include_dirs": list(args.include or []),
+        "defines": list(args.define or []),
+        "define_files": list(args.define_file or []),
+        "undefines": list(args.undefine or []),
+        "preinclude": list(args.preinclude or []),
+        "excludes": list(args.exclude or []),
+        "compile_db": args.compile_db,
+        "compiler": args.compiler or "",
+        "target": args.target or "",
+        "std": args.std or "",
+        "flags": list(args.flag or []),
+        "template": args.template or "",
+        "allow_external": bool(args.allow_external),
+        "fallback_to_synthetic": bool(args.fallback_to_synthetic),
+    }
+    try:
+        specs = normalize_source_sets([raw], project)
+        if not specs[0]["roots"]:
+            print(
+                "error: no source root resolved; project-external roots need "
+                "--allow-external.",
+                file=sys.stderr,
+            )
+            return 2
+        existing = source_set_config(cfg, project)
+        merged = existing + specs
+        cfg["source_sets"] = serialize_source_sets(merged, project)
+        cfg.pop("extra_sources", None)
+        save_config(project, cfg)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    spec = specs[0]
+    print(f"Added source set {spec['name']!r}")
+    print(f"  roots: {', '.join(spec['roots'])}")
+    if spec.get("include_dirs"):
+        print(f"  include: {', '.join(spec['include_dirs'])}")
+    print("Run `cppgraph index` to update the graph.")
+    return 0
+
+
+def cmd_extra_list(args: argparse.Namespace) -> int:
+    project = _extra_project(args)
+    cfg = load_config(project)
+    specs = source_set_config(cfg, project)
+    if not specs:
+        print("No source sets configured.")
+        return 0
+    for i, spec in enumerate(specs, 1):
+        print(f"[{i}] {spec['name']}")
+        print(f"    roots: {', '.join(spec['roots'])}")
+        if spec.get("compile_db"):
+            print(f"    compile_db: {spec['compile_db']}")
+        if spec.get("include_dirs"):
+            print(f"    include: {', '.join(spec['include_dirs'])}")
+        if spec.get("defines"):
+            print(f"    defines: {', '.join(spec['defines'])}")
+        if spec.get("allow_external"):
+            print("    allow_external: true")
+    return 0
+
+
+def cmd_extra_remove(args: argparse.Namespace) -> int:
+    project = _extra_project(args)
+    cfg = load_config(project)
+    specs = source_set_config(cfg, project)
+    needle = args.name_or_index
+    index = None
+    if str(needle).isdigit():
+        n = int(needle) - 1
+        if 0 <= n < len(specs):
+            index = n
+    if index is None:
+        for i, spec in enumerate(specs):
+            if spec["name"] == needle:
+                index = i
+                break
+    if index is None:
+        print(f"No source set named/indexed {needle!r}.", file=sys.stderr)
+        return 2
+    removed = specs.pop(index)
+    cfg["source_sets"] = serialize_source_sets(specs, project)
+    cfg.pop("extra_sources", None)
+    save_config(project, cfg)
+    print(f"Removed source set {removed['name']!r}. Run `cppgraph index` to clean its TUs.")
+    return 0
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     from .project import (
         choose_auto_candidate,
@@ -350,6 +492,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         jobs=args.jobs or 0,
         sample=args.sample,
         source_encoding=args.source_encoding,
+        source_sets=getattr(args, "extra_source", None),
     )
     cfg = summary["config"]
     if summary["already"]:
@@ -381,12 +524,14 @@ def cmd_init(args: argparse.Namespace) -> int:
             sys.stdout.flush()
             index_project(
                 cfg["project"],
-                compile_db=cfg["compile_db"],
+                compile_db=(cfg.get("compile_dbs") or cfg["compile_db"]),
                 db_path=cfg["db_path"],
                 jobs=cfg.get("jobs") or None,
                 excludes=cfg.get("excludes") or [],
                 max_file_mb=float(cfg.get("max_file_mb", 2.0)),
                 source_encoding=cfg.get("source_encoding") or "",
+                source_sets=source_set_config(cfg, cfg["project"]),
+                global_macros=global_macro_config(cfg),
             )
     if not summary["already"]:
         print("Next:")
@@ -567,6 +712,7 @@ Run `cppgraph <subcommand> -h` for subcommand-specific options.""",
     pinit.add_argument("--max-file-mb", type=float, default=None)
     pinit.add_argument("--jobs", type=int, default=None)
     pinit.add_argument("--source-encoding", default=None, help="Source encoding, e.g. gbk/gb18030 (default: UTF-8/UTF-16 BOM)")
+    pinit.add_argument("--extra-source", action="append", default=None, metavar="GLOB", help="Supplemental source glob/dir; repeatable")
     pinit.set_defaults(func=cmd_init)
 
     pun = sub.add_parser("uninit", help="Remove .cppgraph/ from a project")
@@ -590,6 +736,7 @@ Run `cppgraph <subcommand> -h` for subcommand-specific options.""",
     pi.add_argument("--exclude", action="append", default=[], help="Additional glob to exclude (repeatable)")
     pi.add_argument("--max-file-mb", type=float, default=None, help="Skip files larger than this (default: config / 2.0)")
     pi.add_argument("--source-encoding", default=None, help="Source encoding, e.g. gbk/gb18030 (default: config or UTF-8)")
+    pi.add_argument("--extra-source", action="append", default=None, metavar="GLOB", help="Supplemental source glob/dir for this run; repeatable")
     pi.add_argument("--quiet", action="store_true")
     pi.set_defaults(func=cmd_index)
 
@@ -601,6 +748,7 @@ Run `cppgraph <subcommand> -h` for subcommand-specific options.""",
     psync.add_argument("--exclude", action="append", default=[])
     psync.add_argument("--max-file-mb", type=float, default=None)
     psync.add_argument("--source-encoding", default=None)
+    psync.add_argument("--extra-source", action="append", default=None, metavar="GLOB")
     psync.add_argument("--quiet", action="store_true")
     psync.set_defaults(func=cmd_index, force=False)
 
@@ -762,6 +910,7 @@ Run `cppgraph <subcommand> -h` for subcommand-specific options.""",
     pw.add_argument("--exclude", action="append", default=[])
     pw.add_argument("--max-file-mb", type=float, default=2.0)
     pw.add_argument("--source-encoding", default=None)
+    pw.add_argument("--extra-source", action="append", default=None, metavar="GLOB")
     pw.add_argument("--interval", type=float, default=5.0)
     pw.set_defaults(func=cmd_watch)
 
@@ -814,6 +963,42 @@ Run `cppgraph <subcommand> -h` for subcommand-specific options.""",
     pagent.add_argument("--db", default=None)
     pagent.add_argument("--print", action="store_true", help="Only print the configuration")
     pagent.set_defaults(func=cmd_agent)
+
+    pex = sub.add_parser(
+        "extra",
+        help="Manage supplemental source sets (files not in the main compile DB)",
+    )
+    exsub = pex.add_subparsers(dest="extra_action", required=True, metavar="<action>")
+
+    pea = exsub.add_parser("add", help="Add a supplemental source set")
+    pea.add_argument("--name", default=None)
+    pea.add_argument("--project", default=None)
+    pea.add_argument("--source-dir", action="append", default=[], metavar="DIR")
+    pea.add_argument("--glob", action="append", default=[], metavar="GLOB")
+    pea.add_argument("--include", action="append", default=[], metavar="DIR")
+    pea.add_argument("--define", action="append", default=[], metavar="NAME[=VALUE]")
+    pea.add_argument("--define-file", action="append", default=[], metavar="FILE")
+    pea.add_argument("--undefine", action="append", default=[], metavar="NAME")
+    pea.add_argument("--preinclude", action="append", default=[], metavar="FILE")
+    pea.add_argument("--exclude", action="append", default=[], metavar="GLOB")
+    pea.add_argument("--compile-db", default=None, metavar="FILE")
+    pea.add_argument("--compiler", default=None)
+    pea.add_argument("--target", default=None)
+    pea.add_argument("--std", default=None)
+    pea.add_argument("--flag", action="append", default=[], metavar="FLAG")
+    pea.add_argument("--template", default=None, metavar="FILE")
+    pea.add_argument("--allow-external", action="store_true")
+    pea.add_argument("--fallback-to-synthetic", action="store_true")
+    pea.set_defaults(func=cmd_extra_add)
+
+    pel = exsub.add_parser("list", help="List supplemental source sets")
+    pel.add_argument("--project", default=None)
+    pel.set_defaults(func=cmd_extra_list)
+
+    per = exsub.add_parser("remove", help="Remove a supplemental source set")
+    per.add_argument("name_or_index")
+    per.add_argument("--project", default=None)
+    per.set_defaults(func=cmd_extra_remove)
 
     pver = sub.add_parser("version", help="Print the installed cppgraph version")
     pver.set_defaults(func=cmd_version)

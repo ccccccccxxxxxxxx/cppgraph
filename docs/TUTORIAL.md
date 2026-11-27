@@ -2,7 +2,7 @@
 
 > 适用环境：**Windows x64 + Python 3.11+**，分析 C/C++ 工程；也适用于只有 `python.exe` 能透明解密的加密电脑。
 >
-> 当前版本：`0.1.4`
+> 当前版本：`0.1.5`
 
 ---
 
@@ -66,14 +66,14 @@ python -c "import sys; print(sys.executable)"
 开发机产物：
 
 ```text
-dist\cppgraph-0.1.4-py3-none-win_amd64.whl
+dist\cppgraph-0.1.5-py3-none-win_amd64.whl
 ```
 
 复制到新电脑后：
 
 ```cmd
 cd /d C:\path\to\wheel
-python -m pip install cppgraph-0.1.4-py3-none-win_amd64.whl
+python -m pip install cppgraph-0.1.5-py3-none-win_amd64.whl
 ```
 
 验证：
@@ -88,7 +88,7 @@ python -c "import cppgraph, clang.cindex as ci; ci.Config.set_compatibility_chec
 期望输出：
 
 ```text
-cppgraph 0.1.4
+cppgraph 0.1.5
 libclang (bundled)
 ```
 
@@ -205,7 +205,7 @@ python -m pip install --no-index --find-links wheels --find-links dist cppgraph
 1. 使用被放行的 `python.exe` 安装：
 
    ```cmd
-   "C:\Users\<user>\AppData\Local\Programs\Python\Python313\python.exe" -m pip install cppgraph-0.1.4-py3-none-win_amd64.whl
+   "C:\Users\<user>\AppData\Local\Programs\Python\Python313\python.exe" -m pip install cppgraph-0.1.5-py3-none-win_amd64.whl
    ```
 
 2. 工具可以放在普通路径（如 `C:\Tools\CodeReview`）；**项目索引**放在项目内：
@@ -479,7 +479,27 @@ cppgraph_status
 powershell -File scripts\wizard.ps1 -Project D:\proj -Defaults
 ```
 
-### 4.6 日常维护
+### 4.6 补充源码集（主 compile DB 之外）
+
+库源码/外部组件没有进入主 `compile_commands.json` 时：
+
+```cmd
+cppgraph extra add ^
+  --name foo ^
+  --source-dir "libs/foo/src" ^
+  --include "libs/foo/include" ^
+  --define FOO_STATIC
+cppgraph extra list
+cppgraph index
+```
+
+- 每套 source set 有自己的 include/define/macro；
+- 有外部 compile DB 时用 `--compile-db`，最精确；
+- 没有时用主工程模板或 `--compiler/--target/--std/--flag` profile；
+- 项目外目录加 `--allow-external`；
+- `status`/`files` 会标出 extra TU。
+
+### 4.7 日常维护
 
 ```cmd
 cppgraph sync        :: 改代码后增量更新
@@ -621,7 +641,7 @@ dir "E:\...\CtrlSW\.cppgraph"
 | `cycles` 返回 1 | 有循环 include，属正常；CI 可据此拦截 |
 | `affected` 没找到测试 | 测试路径是启发式（`tests/`、`test_*`、`*_test`）；可先用 dependents/TU 结果 |
 | 客户端看不到工具 | 重新 `cppgraph install --client ...`；重启客户端；确认 Python 路径和 DB 路径 |
-| 升级后 AI 仍看到旧行为 | 已运行的 MCP 进程不会热更新。升级包后重启 Claude/Codex/dsh；`cppgraph status` 应显示 `cppgraph: 0.1.4` 和 `registers` 边；`cppgraph index` 会自动全量重建（extraction 版本变化，如 1/2→3） |
+| 升级后 AI 仍看到旧行为 | 已运行的 MCP 进程不会热更新。升级包后重启 Claude/Codex/dsh；`cppgraph status` 应显示 `cppgraph: 0.1.5` 和 `registers` 边；`cppgraph index` 会自动全量重建（extraction 版本变化，如 1/2→3） |
 | 多台 Python/虚拟环境 | 用 `python -c "import sys; print(sys.executable)"` 找到实际环境，在那边装/卸 |
 | wheel 安装被拒（平台） | 单文件 wheel 是 `win_amd64`；Linux/macOS 需在对应平台构建 |
 | 需要双击向导但只有 wheel | wheel 不含 `scripts/`；复制整个 `CodeReview` 目录并用方式 B |
@@ -635,7 +655,7 @@ dir "E:\...\CtrlSW\.cppgraph"
 ```text
 init uninit index sync check status files search query node
 callers callees tree path impact implementations affected cycles unresolved
-context explore mcp watch keil doctor agent install uninstall version
+context explore mcp watch keil doctor extra agent install uninstall version
 ```
 
 ### 7.2 `.cppgraph/config.json`
@@ -652,7 +672,7 @@ context explore mcp watch keil doctor agent install uninstall version
   "jobs": 0,
   "source_encoding": "",
   "sample": "D:\\proj\\src\\a.cpp",
-  "version": "0.1.4"
+  "version": "0.1.5"
 }
 ```
 
@@ -669,7 +689,7 @@ python scripts\build_bundled_wheel.py
 产物：
 
 ```text
-dist\cppgraph-0.1.4-py3-none-win_amd64.whl
+dist\cppgraph-0.1.5-py3-none-win_amd64.whl
 ```
 
 安装后 `libclang_version()` 显示 `libclang (bundled)`。
@@ -687,7 +707,7 @@ dist\cppgraph-0.1.4-py3-none-win_amd64.whl
 
 ```cmd
 :: 安装（单文件 wheel）
-python -m pip install cppgraph-0.1.4-py3-none-win_amd64.whl
+python -m pip install cppgraph-0.1.5-py3-none-win_amd64.whl
 
 :: 初始化 + 索引
 cd /d D:\proj
