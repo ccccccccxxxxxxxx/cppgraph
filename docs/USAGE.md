@@ -1,0 +1,1406 @@
+# cppgraph 使用教程
+
+面向 **“代码在 DLP 加密环境里、只有 python.exe 能透明解密”** 的 C++ 工程：
+在 Python 进程内用 libclang 建调用图，再通过标准 MCP 把“谁调用了谁、完整调用路径、
+改动影响面”提供给 Claude Code / Codex / DeepSeek Harness。
+
+> 本文假设你拿到的是 `D:\Development\dev App\CodeReview` 这个目录。
+> 所有命令都用**加密机上被放行的那个 `python.exe`** 执行。
+
+---
+
+## 0. 快速开始（最短路径）
+
+```cmd
+:: 1. 安装 libclang（MCP 服务本身零依赖，不需要 mcp 包）
+python -m pip install libclang
+
+:: 2. 自检：读明文 + 加载 libclang + 解析真实文件 + 索引目录可写
+python -m cppgraph doctor --project D:\proj ^
+  --sample D:\proj\src\a.cpp --compile-db D:\proj\build
+
+:: 3. 建索引
+python -m cppgraph index --project D:\proj --compile-db D:\proj\build --jobs 4
+
+:: 4. 查询
+python -m cppgraph status --project D:\proj
+python -m cppgraph callers SomeFunction --project D:\proj
+python -m cppgraph path main SomeFunction --project D:\proj
+
+:: 5. 接入客户端（--local 为当前项目；--global 写固定 DB）
+python -m cppgraph agent --local  --project D:\proj
+python -m cppgraph agent --global --project D:\proj
+```
+
+重启客户端后，AI 侧就能调用 `cppgraph_*` 工具。
+
+### 0.1 一键脚本（Windows，推荐先跑）
+
+```cmd
+:: 只打印三客户端配置（默认，不写任何配置）
+scripts\setup.cmd -Project D:\proj -Clients print
+
+:: 真正写入 Claude/Codex/DSH 配置（-Yes 跳过确认）
+scripts\setup.cmd -Project D:\proj -Clients all -Yes
+
+:: 先看会执行哪些命令（不做任何修改）
+scripts\setup.cmd -Project D:\proj -DryRun
+
+:: 指定被 DLP 放行的 Python、离线 wheels、让 CMake 生成 compile DB
+scripts\setup.cmd -Project D:\proj -Python "C:\path\python.exe" ^
+  -Wheels .\wheels -GenerateCompileDb
+```
+
+脚本会依次：解析 compile_commands → 选一个真实源文件做解密/解析自检 → 检查并按需安装
+libclang 与 cppgraph → `doctor` → `index` → `status` → MCP stdio 自测 →（可选）写客户端配置。
+参数说明见本文最后「14. 一键脚本」。
+
+### 0.2 交互式向导（推荐给非技术同事）
+
+双击根目录的 `一键配置.cmd`，或把项目文件夹拖到它上面。向导会依次问：
+
+项目目录 → Python → 编译信息（Keil/CMake/已有 JSON）→ 索引 → 客户端 → 确认。
+
+- 默认只**打印**配置，不修改任何客户端；
+- 选 2/3/4/5 才会写入 Claude/Codex/DSH；
+- 日志写在工具目录的 `wizard-log-*.txt`；
+- 高级/自动化：`powershell -File scripts\wizard.ps1 -Project D:\proj -Defaults`
+  （用默认答案：已有编译信息、快速更新、只打印、不暂停）。
+
+完整说明见本文最后「15. 交互式配置向导」。
+
+### 0.3 项目内命令（graphify 风格）
+
+命令格式：`cppgraph <子命令> [选项] [位置参数]`。例如 `cppgraph path main send_data --max-depth 10`
+中，`path` 是子命令，`main send_data` 是位置参数，`--max-depth` 是选项。
+
+
+
+
+安装后（`pip install -e .`），在**项目根目录**直接用：
+
+```cmd
+cd /d D:\proj
+
+cppgraph init --compile-db D:\proj\build   :: 或 --keil / --auto
+cppgraph check
+cppgraph index
+cppgraph status
+cppgraph agent --local
+```
+
+`init` 写 `<project>\.cppgraph\config.json`：
+
+```json
+{
+  "project": "D:\\proj",
+  "compile_db": "D:\\proj\\build\\compile_commands.json",
+  "db_path": "D:\\proj\\.cppgraph\\graph.db",
+  "excludes": [],
+  "max_file_mb": 2.0,
+  "jobs": 0,
+  "source_encoding": "",
+  "sample": "D:\\proj\\src\\a.cpp"
+}
+```
+
+后续 `check` / `index` / `status` / `agent` / `install` 自动读取它，不再需要每次带参数。
+`index` / `check` / `status` / `search` / `path` 等也可以从子目录运行：会向上找到
+`.cppgraph\config.json`。
+
+常用：
+
+```cmd
+:: 编译库在项目外（目录或 JSON 文件都行）
+cppgraph init --compile-db "D:\trunk\cmake\build"
+
+:: Keil 工程
+cppgraph init --keil
+
+:: 重新初始化（例如换了编译库/目标）
+cppgraph init --force --compile-db "D:\trunk\cmake\build"
+
+:: 覆盖配置并指定 exclude / jobs
+cppgraph init --force --exclude "Drivers/*" --jobs 4
+
+:: 不知道编译库在哪：自动搜索 compile_commands.json / .uvprojx
+cppgraph init --auto --index
+```
+
+如果提示 `'cppgraph' 不是内部或外部命令`：
+
+```cmd
+:: 看 Python 的 Scripts 目录
+where cppgraph
+
+:: 把 Scripts 加到用户 PATH（路径按你的 Python 调整），然后新开 cmd
+setx PATH "%PATH%;C:\Users\<user>\AppData\Local\Programs\Python\Python313\Scripts"
+```
+
+或者不改 PATH，直接用：
+
+```cmd
+python -m cppgraph init --compile-db "D:\proj\build"
+python -m cppgraph check
+python -m cppgraph index
+```
+
+---
+
+## 1. 前置条件
+
+| 条件 | 说明 |
+|---|---|
+| Python | ≥ 3.11（开发机验证了 3.15；加密机通常 3.11–3.14） |
+| libclang | `pip install libclang`，或系统 LLVM 的 `libclang.dll` |
+| `compile_commands.json` | CMake 导出；索引器只按编译库解析 |
+| 解密权限 | 运行命令的 `python.exe` 必须能在加密区读到明文 |
+| 磁盘 | 索引库约等于源码规模的几十分之一；建议放在项目内 |
+
+索引器**不需要** clang.exe、cmake、git、ripgrep；MCP 服务也**不需要** `mcp` 包。
+
+---
+
+## 2. 安装
+
+### 2.1 普通环境
+
+```cmd
+cd /d "D:\Development\dev App\CodeReview"
+python -m pip install libclang
+```
+
+`python -m cppgraph ...` 不需要安装本项目本身。若想要 `cppgraph` 命令：
+
+```cmd
+python -m pip install -e .
+cppgraph --version
+```
+
+> 在加密机上建议坚持用 `python.exe -m cppgraph ...`，避免 PATH 解析到
+> Windows Store 的 `python.exe` 别名或其他未授权解释器。
+
+### 2.2 加密机 / 离线安装
+
+1. 确认**哪个 python.exe 被 DLP 放行**。最稳的是运行 graphify 的那个解释器：
+   ```cmd
+   where python
+   python -c "import sys; print(sys.executable)"
+   ```
+2. 开发机下载 wheel：
+   ```cmd
+   python -m pip download -d wheels libclang
+   ```
+3. 把 `wheels` 目录和整个 `CodeReview` 目录复制到加密机，安装：
+   ```cmd
+   python -m pip install --no-index --find-links wheels libclang
+   ```
+4. 用完整路径验证：
+   ```cmd
+   "C:\path\to\whitelisted\python.exe" -m cppgraph --version
+   ```
+
+### 2.4 单文件 wheel（内置 libclang，Windows x64）
+
+开发机（先装 libclang，用于复制原生库和绑定）：
+
+```cmd
+python -m pip install libclang
+python scriptsuild_bundled_wheel.py
+:: dist\cppgraph-0.1.4-py3-none-win_amd64.whl（约 26 MB）
+```
+
+新电脑：
+
+```cmd
+python -m pip install cppgraph-0.1.4-py3-none-win_amd64.whl
+cppgraph -h
+```
+
+- 不再需要 `pip install libclang`；
+- wheel 内含 `clang/*` 绑定和 `clang/native/libclang.dll`；
+- 仅 Windows x64 + Python 3.11+；Linux/macOS 在对应平台重新构建；
+- 如果机器已有 `libclang`，先 `pip uninstall -y libclang` 避免冲突；
+- wheel 不含 `scripts/`、`一键配置.cmd`、`docs/`；需要向导就复制整个目录；
+- 许可证：MIT + LLVM（随 wheel）。
+
+### 2.3 自定义 libclang
+
+如果不想用 pip 的 libclang，可指向系统 LLVM：
+
+```cmd
+set LIBCLANG_PATH=C:\Program Files\LLVM\bin\libclang.dll
+python -m cppgraph doctor --project D:\proj
+```
+
+---
+
+## 3. 生成 compile_commands.json
+
+### 3.1 CMake
+
+```cmd
+cmake -S D:\proj -B D:\proj\build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+```
+
+之后 `--compile-db` 既可以给目录，也可以给 JSON 文件：
+
+```cmd
+--compile-db D:\proj\build
+--compile-db D:\proj\build\compile_commands.json
+```
+
+不传 `--compile-db` 时，索引器会自动找：
+
+- `<project>/compile_commands.json`
+- `<project>/build/compile_commands.json`
+- `<project>/build/*/compile_commands.json`
+- `<project>/cmake-build-*/compile_commands.json`
+- `<project>/out/*/compile_commands.json`
+
+### 3.2 索引器会自动处理的编译参数
+
+- **GCC/Clang**：`-I`、`-isystem`、`-D`、`-U`、`-include`、`-std=gnu++17`、`-fno-rtti`、
+  `-fno-exceptions`、`-mcpu`/`-mfpu`/`-mthumb` 等原样保留。
+- **MSVC**：`/I`→`-I`、`/D`→`-D`、`/std:c++NN`→`-std=c++NN`、`/EHsc`→`-fexceptions`、
+  `/GR`→`-frtti`；其余代码生成/链接选项丢弃。
+- **交叉编译**：从编译器名推导 `--target`（`arm-none-eabi-g++` → `arm-none-eabi`），
+  并注入 GCC sysroot 头目录（CMake 的 compile DB 通常不包含它们）。
+- **源文件参数**：编译命令末尾的 `-c xxx.cpp` 会被移除，避免 libclang 把它当成第二个输入。
+
+如果 `compile_commands.json` 里出现 `@response` 文件或无法识别的参数，`doctor` 和
+`status` 会给出提示；必要时先在构建系统里展开它们。
+
+### 3.3 Keil 工程（.uvprojx）
+
+没有 CMake 的 Keil 工程，先从 `.uvprojx` 生成编译库：
+
+```cmd
+:: 生成 <project>\.cppgraph\compile_commands.json
+python -m cppgraph keil --project D:\proj
+
+:: 指定工程文件 / target / 输出位置
+python -m cppgraph keil --project D:\proj --uvprojx D:\proj\USER\STemWin.uvprojx ^
+  --target "STemWin MCULCD" --out D:\proj\.cppgraph\compile_commands.json
+
+:: 建索引
+python -m cppgraph index --project D:\proj ^
+  --compile-db D:\proj\.cppgraph\compile_commands.json
+
+:: 或一键（生成编译库 + doctor + 索引 + MCP 自测）
+scripts\setup.cmd -Project D:\proj -Keil -Clients print
+```
+
+生成器读取第一个**有源文件**的 target（可用 `--target` 指定），提取：
+
+- `IncludePath`（相对 `.uvprojx` 所在目录解析）
+- `Define`（逗号分隔）
+- `FilePath` 源文件列表（`.c/.cpp/.cc/.cxx`）
+
+并自动处理：
+
+- **剥离 `__CC_ARM`**：避免选中 CMSIS 的 ARMCC 内建函数分支（libclang 解析不了），
+  让 Clang 走 `__GNUC__` 分支。
+- **ARM 目标**：加 `--target=arm-none-eabi`、`-mcpu=cortex-m4`、`-mfpu=fpv4-sp-d16`、
+  `-mfloat-abi=hard`、`-mthumb`。
+- **sysroot 头注入**：自动找 STM32Cube 的 `arm-none-eabi-gcc` / GCC include 目录。
+- **include 兜底**：Keil 的 IncludePath 经常漏掉某个源文件组（例如 `keyboard.h`），
+  生成器会把项目内所有头文件目录追加到 Keil include 之后（Keil 顺序优先）。
+- **UTF-16 源码**：带 BOM 的 UTF-16LE/BE 文件在解析时自动转 UTF-8（行号/路径不变），
+  不会误判为密文。
+
+### 3.4 GBK / GB18030 源码
+
+```cmd
+:: 初始化时写入配置
+cppgraph init --source-encoding gbk --index --jobs 4
+
+:: 已有项目：写入 config 后续沿用
+cppgraph index --source-encoding gbk --jobs 4
+
+:: 大工程建议 jobs 2-4，先控制内存；--max-file-mb 默认 2 MB
+```
+
+处理策略：
+
+- 先尝试按 UTF-8 解码；**合法 UTF-8 文件不转码**，直接交给 libclang；
+- 只有非法 UTF-8 的文件才按 `source_encoding` 解码，再以 UTF-8 通过 `unsaved_files`
+  交给 libclang；
+- 因此同一工程里 UTF-8 和 GBK 文件可以混用；
+- 解码失败只记录该 TU 错误，不中断整个索引；
+- 配置改变（例如 default → gbk）会触发一次全量重建；
+- 不写明文临时文件，保持 DLP 边界。
+
+> 如果工程里还有 Big5/Shift-JIS 等混合旧编码，目前只支持一个全局旧编码；建议先统一
+> 转 UTF-8，或分项目索引。
+
+### 3.5 自动发现（init --auto）
+
+不确定编译库在哪时，让 cppgraph 自己找：
+
+```cmd
+cd /d D:\proj
+cppgraph init --auto --index
+```
+
+扫描规则：
+
+- 递归查找 `compile_commands.json` 和 `*.uvprojx`；
+- 跳过隐藏目录、`.cppgraph`、`.git`、`.venv`、`node_modules` 等；
+- 只有 1 个候选：直接使用；
+- 有多个候选：列出编号，让用户输入 `1..N` 选择（回车默认 1）；
+- 非交互环境（管道/CI）遇到多个候选会报错并列出命令，需改用：
+  ```cmd
+  cppgraph init --compile-db "<path>"
+  cppgraph init --keil --uvprojx "<path>"
+  ```
+
+常用组合：
+
+```cmd
+:: 只找 Keil 工程
+cppgraph init --auto --keil --index
+
+:: 指定 Keil target
+cppgraph init --auto --keil --target "STM32F407" --index
+
+:: 显式指定 .uvprojx（不使用 auto）
+cppgraph init --keil --uvprojx D:\proj\USER\Project.uvprojx --index
+```
+
+`--auto` 不能和 `--compile-db` / `--uvprojx` 同时使用；已有配置时默认不重写，换配置加
+`--force`。
+
+---
+
+## 4. 第一次索引
+
+### 4.1 先跑 doctor
+
+```cmd
+python -m cppgraph doctor --project D:\proj ^
+  --sample D:\proj\src\a.cpp ^
+  --compile-db D:\proj\build
+```
+
+重点看：
+
+```text
+libclang load: OK
+index dir write: OK (D:\proj\.cppgraph)
+sample: ...
+  NUL bytes: 0          <-- 非 0 基本就是读到密文/二进制
+parse: OK  (xxx function/method decls, xxx call expressions)
+  diagnostics (errors): 20
+```
+
+- `NUL bytes` 非 0：当前 `python.exe` 没有解密权限，换解释器。
+- `index dir write: ERROR`：Python 不能写项目目录，索引放不下；需要 DLP 放行或换路径。
+- `diagnostics (errors)` 不为 0：先看是不是 GCC 内建函数/CMSIS 头（`arm_acle.h` 等）。
+  ARM GCC 头里有些内建函数 Clang 不识别，属常见情况；`parse: OK` 且 AST 有符号即可用。
+
+### 4.2 建索引
+
+```cmd
+python -m cppgraph index --project D:\proj --compile-db D:\proj\build --jobs 4
+```
+
+常用参数：
+
+| 参数 | 作用 |
+|---|---|
+| `--project` | 工程根目录（默认当前目录） |
+| `--compile-db` | 目录或 `compile_commands.json` |
+| `--db` | 自定义索引路径（默认 `<project>/.cppgraph/graph.db`） |
+| `--jobs` | 解析进程数（默认 CPU 数，最多 8） |
+| `--force` | 忽略缓存，全量重解析 |
+
+运行过 `cppgraph init` 时，`index` 会自动读取 `.cppgraph\config.json`（compile DB、DB 路径、
+exclude、jobs、max-file-mb、sample）；上面的命令行参数可以省略，显式参数仍然优先。
+
+```cmd
+cppgraph index          :: 读配置，增量更新
+cppgraph index --force  :: 读配置，全量重建
+cppgraph status         :: 读配置，查看状态
+```
+| `--exclude` | 额外排除的 glob，可重复，如 `--exclude "Drivers/*"` |
+| `--max-file-mb` | 单文件大小上限，默认 2 MB |
+| `--quiet` | 只输出一行摘要 |
+
+输出示例：
+
+```text
+cppgraph: 26 translation units, 26 to index, 4 worker(s)
+cppgraph: indexed 26 TU in 2.75s; graph now 1577 nodes / 897 edges (62 files).
+```
+
+### 4.3 查看状态
+
+```cmd
+python -m cppgraph status --project D:\proj
+```
+
+```text
+cppgraph index
+  db: D:\proj\.cppgraph\graph.db
+  project: D:\proj
+  indexed at: 2026-11-25 23:47:40
+  libclang: libclang 18.1.1
+  nodes: 1577
+  edges: 897  {'calls': 897}
+  files: 62
+  unresolved calls: 10
+  stale files: 0
+```
+
+`stale files > 0` 表示磁盘已变但索引未更新，重新跑 `index` 即可。
+
+### 4.4 增量与自动同步
+
+- 改 `.cpp`：只重解析该 TU。
+- 改头文件：重解析所有（递归）包含它的 TU。
+- 改编译参数：该 TU 的参数摘要变化，自动重解析。
+- 删除文件：对应 TU 的边/节点会清理。
+
+自动轮询同步（适合常驻）：
+
+```cmd
+python -m cppgraph watch --project D:\proj --compile-db D:\proj\build --interval 5
+```
+
+它每 5 秒跑一次增量索引；`Ctrl+C` 停止。想更实时可以调小 `--interval`，但会更频繁扫文件。
+
+### 4.5 索引放在哪
+
+默认 `D:\proj\.cppgraph\graph.db`，目录内自带 `.gitignore`，不会误提交。
+**不要**把索引放到 `%TEMP%` 或非受保护盘——库里会有符号名、签名、路径等元数据，
+放在加密区内在静态时同样受 DLP 保护。
+
+### 4.6 排除与规模控制
+
+默认会跳过这些目录：`.git`、`.svn`、`build`、`out`、`third_party`、`3rdparty`、
+`external`、`vendor`、`node_modules`、`.venv`、`__pycache__` 等。
+
+额外排除：
+
+```cmd
+python -m cppgraph index --project D:\proj --compile-db D:\proj\build ^
+  --exclude "Drivers/*" --exclude "*/generated/*"
+```
+
+大仓库建议先索引 `src/` + `include/` 对应的子集，确认查询有用后再放开。
+
+### 4.7 全量重建 / 清理
+
+```cmd
+python -m cppgraph index --project D:\proj --compile-db D:\proj\build --force
+rmdir /s /q D:\proj\.cppgraph
+```
+
+`--force` 重建完成后会自动执行 `VACUUM` 压缩索引库。实测 Keil 工程（80 TU）
+从 79 MB 降到 11 MB；正常增量索引不会重写整个库。
+
+---
+
+## 5. 查询命令详解
+
+符号写法：`Foo`、`Foo::bar`、`Namespace::Class::method` 都可以；带参数列表
+（`Foo::bar(int)`）会被自动去掉参数部分。同名重载会列出多个候选。
+
+**先选对工具：**
+
+| 你想问 | 用哪个 |
+|---|---|
+| 谁调用了 X | `callers` / `tree --direction callers` |
+| X 调用了谁 | `callees` / `tree --direction callees` |
+| A 到 B 的完整调用链路 | `path`（必须 from + to） |
+| 改 X 会影响谁 | `impact` |
+| 了解一个区域 | `context` |
+| X 的直接上下文 | `node` / `node --file` |
+| 谁派生/实现了 X | `implementations` |
+| 改文件影响哪些测试 | `affected` |
+| 头文件循环包含 | `cycles` |
+
+### 5.1 `search`：按名字找符号
+
+```cmd
+python -m cppgraph search Scope_Init --project D:\proj
+python -m cppgraph search "timer" --project D:\proj --limit 30
+```
+
+```text
+Symbols matching "Scope_Init" (1):
+- Scope_Init [function]  Src/scope.cpp:232  Scope_Init()
+```
+
+> `search` 只搜**符号名**，不搜文件名。`rs422` 搜不到 `rs422.c`；按文件名查请用
+> `node --file HARDWARE/RS422/rs422.c`，或先搜该文件里的函数名（如 `uart1_init`）。
+
+### 5.2 `node`：看一个符号的直接上下文
+
+```cmd
+python -m cppgraph node Scope_Init --project D:\proj
+
+:: 也可以按文件读：行号 + includers + TU
+python -m cppgraph node --file Src/scope.h --start 1 --end 120 --project D:\proj
+```
+
+符号模式输出定义位置、签名、直接 callers/callees 数量与前几条；`--file` 模式输出
+带行号的源码、直接 includers 和索引到它的 TU。
+
+如果符号只解析到**声明**（例如 `uart_init` 在 `usart.h`，而 `usart.c` 不在 Keil 工程），
+输出会明确标：
+
+```text
+[declaration only] no definition in the indexed compile units
+note: only a declaration was indexed; no definition belongs to this compile DB.
+```
+
+这不是漏边，而是该 `.c` 不在 `compile_commands.json` 里（或被 exclude）。
+
+`--start/--end` 超过文件末尾时不会抛异常：
+- start 超过 EOF：返回 `requested start 500 is past EOF`；
+- end 超过 EOF：自动钳制到末行，并提示 `requested end ... clamped to ...`。
+
+### 5.3 `callers`：谁调用了它（上游）
+
+```cmd
+python -m cppgraph callers Scope_Init --project D:\proj
+python -m cppgraph callers Scope_Init --project D:\proj --depth 3 --limit 50
+```
+
+```text
+Callers of Scope_Init [function] (upstream, depth 1):
+  [depth 1] 1 symbol(s)
+  - main [function]  Src/main.cpp:25  (via call at Src/main.cpp:40)
+```
+
+- 会展开**虚函数族**：基类虚函数的调用者、各派生类 override 的调用者合并展示。
+- `depth` 是层数，`limit` 是每层最多显示多少。
+- 输出里的 `via call at` 是**调用点**，不是定义点。
+
+### 5.4 `callees`：它调用了谁（下游）
+
+```cmd
+python -m cppgraph callees Scope_Init --project D:\proj
+python -m cppgraph callees Derived::f --project D:\proj --depth 2
+```
+
+```text
+Callees of Scope_Init [function] (downstream, depth 1):
+  [depth 1] 3 symbol(s)
+  - ComputePhaseInc [function]  Src/scope.cpp:68  (via call at Src/scope.cpp:252)
+  - BuildSineLut [function]  Src/scope.cpp:59
+  - TimerInit [function]  Src/scope.cpp:212
+```
+
+`callees` 只报**指定符号自身**的调用（不把虚函数族混进起点，否则直接调用会被当成
+“已访问”而漏掉）。想看虚函数改写者各自调了什么，分别查它们。
+
+> 需要**完整下游列表**时用 `callees --depth N`；`call_tree` 是展示树，会受
+> `--max-nodes` / `--max-children` 截断（截断时会明确提示）。
+
+### 5.5 `tree`：调用树
+
+```cmd
+python -m cppgraph tree Scope_Init --project D:\proj --depth 3
+python -m cppgraph tree TIM2_IRQHandler --project D:\proj --direction callers --depth 3
+```
+
+```text
+Scope_Init [function]  Src/scope.cpp:232  Scope_Init()
+├─ ComputePhaseInc [function]  Src/scope.cpp:68
+├─ BuildSineLut [function]  Src/scope.cpp:59
+└─ TimerInit [function]  Src/scope.cpp:212
+   ├─ HAL_NVIC_SetPriority [function]  Drivers/.../stm32f4xx_hal_cortex.c:163
+   └─ HAL_NVIC_EnableIRQ [function]  Drivers/.../stm32f4xx_hal_cortex.c:185
+```
+
+`--direction callers` 反过来向上展开。`--max-nodes` 控制总节点预算，防止大图刷屏；
+`--max-children` 控制每个节点最多展开多少个子调用（默认 25）。
+
+child 超限 / 节点预算耗尽时输出会明确写：
+
+```text
+... 18 more (child limit 5; increase --max-children or use callees --depth N)
+note: 18 child call(s) omitted by the per-node limit 5; the tree is not exhaustive.
+```
+
+因此 tree 不会被误读成“完整调用列表”；完整列表用 `callees --depth N`。
+
+### 5.6 `path`：两点之间的完整调用路径（最核心）
+
+```cmd
+python -m cppgraph path main HAL_NVIC_EnableIRQ --project D:\proj
+python -m cppgraph path Scope_Init Scope_TimerTick --project D:\proj --max-depth 12 --max-paths 5
+```
+
+```text
+Call paths from 'main' to 'HAL_NVIC_EnableIRQ' (1):
+Path 1 (3 hop(s)):
+  main [function]  Src/main.cpp:25
+    -> Scope_Init [function]  Src/scope.cpp:232   [call at Src/main.cpp:40]
+    -> TimerInit [function]  Src/scope.cpp:212   [call at Src/scope.cpp:268]
+    -> HAL_NVIC_EnableIRQ [function]  Drivers/.../stm32f4xx_hal_cortex.c:185   [call at Src/scope.cpp:226]
+```
+
+- 方向是**从调用者到被调用者**。查不到时先确认方向，或加大 `--max-depth`。
+- `path` 也会遍历 `[registered]` 边（RTOS 任务入口、回调注册），与 `callers` /
+  `call_tree` / `impact` 保持一致；路径中的注册关系标 `[registered]`。
+- `--max-paths` 会给出多条最短路径（前 3 条默认）。
+- 两个符号解析到同一个节点时直接提示。
+- **必须同时给 FROM 和 TO**。只问“某个函数调用了谁”请用 `callees` 或
+  `call_tree --direction callees`；只问“谁调用了它”用 `callers`。只给一端时
+  MCP 会返回明确提示，而不是误报“没有调用”。
+
+### 5.7 `impact`：改这个符号会影响谁
+
+```cmd
+python -m cppgraph impact Scope_TimerTick --project D:\proj --depth 2
+```
+
+输出包括：
+
+1. 反向调用者（逐层）
+2. 虚函数改写者
+3. **头文件编译影响面**：如果符号定义在头文件里，列出所有（递归）包含该头的 TU
+
+```text
+Impact of Scope_TimerTick [function] (what can break, depth 2):
+  [depth 1] 1 symbol(s)
+  - TIM2_IRQHandler [function]  Src/stm32f4xx_it.cpp:46  (via Src/stm32f4xx_it.cpp:51)
+```
+
+改动代码前的推荐动作：`impact` → `callers` → `context`。
+
+> 头文件编译影响面目前只在**符号定义本身位于头文件**时自动列出。若符号声明在
+> `rs422.h`、定义在 `keyboard.c`（如 `KeyScan_3X7`），声明头没有作为独立节点保存，
+> 需把 `rs422.h` 传给 `affected` 来获取重编译 TU。这是当前设计边界。
+
+### 5.8 `context`：给 AI 的上下文包
+
+```cmd
+python -m cppgraph context "scope initialization and timer" --project D:\proj ^
+  --max-files 6 --max-tokens 12000
+```
+
+输出 Markdown：
+
+- 匹配到的符号 + 定义附近的源码（带行号）
+- 每个符号的 `Called by` / `Calls`
+- 种子符号之间的短调用路径
+- 有字符预算，超了会截断并提示
+
+这是“让 AI 一次拿到一个模块的关键上下文”的入口；比逐个文件读省 token。
+
+> 预算是**软约束**：`max_tokens` 按代码块字符近似计算，`max_files` 只限制渲染的文件数；
+> 头部统计仍是全部匹配文件。需要更小的包时，减小 `--max-files` / `--max-tokens`。
+
+### 5.9 `status`
+
+```cmd
+python -m cppgraph status --project D:\proj
+```
+
+看索引时间、节点/边数、`unresolved calls`、`stale files`。有 unresolved 时行尾会提示
+`(run cppgraph unresolved)`。
+
+### 5.10 `implementations`：派生/实现/改写
+
+```cmd
+python -m cppgraph implementations Base --project D:\proj
+python -m cppgraph implementations Base::f --project D:\proj
+```
+
+- 类/结构体：沿 `inherits` 边反查所有派生类型（可多层）；
+- 方法：列出虚函数族里的基类和派生改写者，带 `[virtual]` 标记。
+
+### 5.11 `affected`：改文件影响哪些测试/依赖
+
+```cmd
+python -m cppgraph affected Src/foo.h --project D:\proj
+python -m cppgraph affected Src/foo.h --tests-only --project D:\proj
+```
+
+- 不给文件时，用索引里 mtime/size 变化的文件；
+- 基于 `includes` 图做反向依赖；
+- 测试文件识别是启发式（`tests/`、`test_*`、`*_test`、`*.test.*` 等），
+  输出会同时给 dependents 和受影响的 TU（编译面）。
+
+### 5.12 `cycles`：循环 include
+
+```cmd
+python -m cppgraph cycles --project D:\proj
+python -m cppgraph cycles --limit 20 --project D:\proj
+```
+
+输出 `a.h -> b.h -> a.h` 形式的环；**有环时退出码为 1**（同 CodeGraph），方便 CI 使用。
+
+### 5.13 `unresolved`：审计无法解析的调用
+
+```cmd
+python -m cppgraph unresolved --project D:\proj
+python -m cppgraph unresolved --limit 50 --project D:\proj
+python -m cppgraph unresolved --file USER/main.c --project D:\proj
+python -m cppgraph unresolved --tu Src/main.cpp --project D:\proj
+```
+
+输出每条调用点、引用名、file:line 和产生它的 TU：
+
+```text
+Unresolved calls (71 shown / 71 total):
+- Round1 [function] -> cos at EMWIN_DEMO/ButtonUse/ButtonUse.c:366  [TU EMWIN_DEMO/ButtonUse/ButtonUse.c]
+...
+```
+
+这些是“有调用但目标解析不到”的边：系统库、函数指针、未进 compile DB 的 extern 等。
+`status` 的数字现在可以逐条审计。
+
+`--file` / `--tu` 支持三种写法，不必是绝对路径：
+
+```cmd
+cppgraph unresolved --file HARDWARE/RS422/rs422.c   :: 项目相对路径
+cppgraph unresolved --file rs422.c                  :: 文件名
+cppgraph unresolved --tu HARDWARE/RS422/rs422.c     :: 相对 TU
+```
+
+### 语义边界
+
+- 回调/RTOS 任务入口：函数作为参数传入（如 `OSTaskCreate(task_entry, ...)`）会生成
+  `[registered]` 边；`callers task_entry` 会显示注册它的调用者。它是**引用关系**，不是
+  语法调用；更复杂的函数指针链仍需人工确认。
+- 宏展开的编译器/CMSIS 内建函数（`__builtin_*`、`__CLZ`、`__RBIT` 等）已过滤，不再当作
+  项目调用。
+- `implementations` 在纯 C 工程里通常没有意义（没有继承/虚函数）。
+- `affected` 无参模式用的是索引里 mtime/size 变化的文件，**不读取 git 状态**；做增量评审
+  请显式传入 `git diff --name-only` 的结果。
+- 只声明无定义：先确认定义文件是否真的参与构建，再把它的 `.c/.cpp` 加进
+  `compile_commands.json`（或调整 exclude）。
+
+---
+
+## 6. 典型工作流
+
+### 6.1 做一次代码评审（读改动 + 看链路）
+
+```cmd
+python -m cppgraph impact ChangedFunction --project D:\proj --depth 2
+python -m cppgraph callers ChangedFunction --project D:\proj --depth 2
+python -m cppgraph context "ChangedFunction and its callers" --project D:\proj
+```
+
+在 Claude/Codex 里可以直接说：
+
+> 先用 cppgraph_impact 看 `ChangedFunction` 的影响面，再用 cppgraph_callers 确认调用点，
+> 最后用 cppgraph_context 拉取相关源码，再开始评审。
+
+### 6.2 追一条跨模块链路
+
+```cmd
+python -m cppgraph path InterruptHandler ParserRun --project D:\proj --max-depth 12
+```
+
+### 6.3 理解一个模块
+
+```cmd
+python -m cppgraph tree Module_Init --project D:\proj --depth 3
+python -m cppgraph context "Module_Init" --project D:\proj --max-files 8
+```
+
+### 6.4 改头文件前评估重编范围
+
+```cmd
+python -m cppgraph impact SomeHeaderFunction --project D:\proj
+```
+
+即使函数没有调用者，`header compile impact` 也会列出包含该头的 TU。
+
+---
+
+## 7. 接入 AI 客户端
+
+### 7.1 选择 scope：agent --local / --global
+
+在项目目录：
+
+```cmd
+cd /d D:\proj
+
+cppgraph agent --local --print
+cppgraph agent --local
+cppgraph agent --global
+```
+
+- `agent --local`：Claude 用 local scope；Codex/DSH 写全局条目但不带 `--db`，MCP 服务
+  启动时从客户端 cwd 向上找 `.cppgraph/config.json`。Codex/DSH 必须在项目目录启动。
+- `agent --global`：Claude 用 user scope；Codex/DSH 写显式固定 DB。
+- 不带 `--client` 时显示二级菜单（1 Claude / 2 Codex / 3 DSH / 4 全部 / 0 取消），
+  可多选如 `1,3`；非交互环境必须显式 `--client`。
+
+### 7.2 先看配置（install 兼容）
+
+```cmd
+python -m cppgraph install --client print --project D:\proj
+```
+
+会打印 Claude `.mcp.json`、Codex 命令/TOML、DSH YAML，以及 MCP 启动命令。
+
+**命令行里的 Python 必须是加密机上被放行的那个解释器完整路径。** 不确定时：
+
+```cmd
+python -m cppgraph install --client print --project D:\proj --python "C:\path\to\python.exe"
+```
+
+### 7.3 Claude Code
+
+```cmd
+python -m cppgraph install --client claude --project D:\proj
+```
+
+会在项目根写 `.mcp.json`（project scope）。也可以用 `cppgraph agent --local`（local
+scope）或 `cppgraph agent --global`（user scope）：
+
+```json
+{
+  "mcpServers": {
+    "cppgraph": {
+      "type": "stdio",
+      "command": "C:\\path\\to\\python.exe",
+      "args": ["-m", "cppgraph.mcp_server", "--db", "D:\\proj\\.cppgraph\\graph.db"]
+    }
+  }
+}
+```
+
+也可以用 CLI：
+
+```cmd
+claude mcp add --transport stdio cppgraph -- "C:\path\to\python.exe" -m cppgraph.mcp_server --db "D:\proj\.cppgraph\graph.db"
+```
+
+重启 Claude Code，`/mcp` 或 `claude mcp list` 应能看到 `cppgraph`。
+
+### 7.4 Codex
+
+```cmd
+python -m cppgraph install --client codex --project D:\proj
+```
+
+底层执行：
+
+```cmd
+codex mcp add cppgraph -- "C:\path\to\python.exe" -m cppgraph.mcp_server --db "D:\proj\.cppgraph\graph.db"
+```
+
+验证：
+
+```cmd
+codex mcp list
+```
+
+配置落在 `~/.codex/config.toml`：
+
+```toml
+[mcp_servers.cppgraph]
+command = "C:\\path\\to\\python.exe"
+args = ["-m", "cppgraph.mcp_server", "--db", "D:\\proj\\.cppgraph\\graph.db"]
+```
+
+### 7.5 DeepSeek Harness（dsh）
+
+前置：该 profile 需要 `@deepseek-ai/dsh-mcp-client` 插件。
+
+```cmd
+dsh plugin --profile <profile> add @deepseek-ai/dsh-mcp-client
+python -m cppgraph install --client dsh --project D:\proj
+```
+
+追加到 `%USERPROFILE%\.dsh\cordis.patch.yml`（或 `$DSH_HOME`）：
+
+```yaml
+- insert:
+    - id: mcp-cppgraph
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: cppgraph
+        transport: stdio
+        command: "C:\\path\\to\\python.exe"
+        args: ["-m", "cppgraph.mcp_server", "--db", "D:\\proj\\.cppgraph\\graph.db"]
+```
+
+验证配置能被解析：
+
+```cmd
+dsh --dump-config
+```
+
+重启 dsh 会话。
+
+### 7.6 MCP 服务自测
+
+不启动客户端也能测协议：
+
+```cmd
+python -m cppgraph.mcp_server --db D:\proj\.cppgraph\graph.db
+```
+
+然后从 stdin 输入一行 JSON（示例）：
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cppgraph_path","arguments":{"from":"main","to":"SomeFunction"}}}
+```
+
+应分别看到 initialize 结果、13 个工具、路径文本。
+
+### 7.7 MCP 工具速查
+
+| 工具 | 参数 |
+|---|---|
+| `cppgraph_search` | `query`, `limit` |
+| `cppgraph_node` | `symbol`，或 `file` + `start` / `end` |
+| `cppgraph_callers` | `symbol`, `depth`, `limit` |
+| `cppgraph_callees` | `symbol`, `depth`, `limit` |
+| `cppgraph_call_tree` | `symbol`, `direction`(`callees`/`callers`), `depth`, `max_nodes`, `max_children` |
+| `cppgraph_path` | `from`, `to`, `max_paths`, `max_depth` |
+| `cppgraph_impact` | `symbol`, `depth`, `limit` |
+| `cppgraph_context` | `query`, `max_files`, `max_tokens` |
+| `cppgraph_implementations` | `symbol` |
+| `cppgraph_affected` | `files`（可选数组）, `tests_only` |
+| `cppgraph_cycles` | `limit` |
+| `cppgraph_unresolved` | `limit`, `tu`, `file` |
+| `cppgraph_status` | 无 |
+
+给 AI 的提示词示例：
+
+> 需要理解调用链时，优先用 `cppgraph_path`；查上下游用 `cppgraph_callers` /
+> `cppgraph_callees`；需要源码上下文用 `cppgraph_context`，不要先 grep 整个仓库。
+
+---
+
+## 8. 加密机部署清单
+
+- [ ] 找到被 DLP 放行的 `python.exe`（最好就是运行 graphify 的那个）
+- [ ] 复制 `CodeReview` 目录 + 离线 `wheels`（如不能联网）
+- [ ] `python -m pip install libclang`（或离线安装）
+- [ ] `python -m cppgraph doctor --project <repo> --sample <real.cpp> --compile-db <build>`
+  - [ ] `NUL bytes: 0`
+  - [ ] `libclang load: OK`
+  - [ ] `index dir write: OK`
+  - [ ] `parse: OK`
+- [ ] 先索引一个子目录（`--exclude` 掉大部分）验证查询
+- [ ] 全量索引，记录耗时
+- [ ] `install --client all` 或分别安装
+- [ ] 重启客户端，确认工具出现
+- [ ] 让 AI 实际回答一条链路，和源码人工核对
+- [ ] 确认 `.cppgraph` 在受保护目录内，且不在 Git/网盘同步范围
+
+---
+
+## 9. 常见问题
+
+### 9.1 `libclang` 找不到 / 加载失败
+
+```cmd
+python -m pip install libclang
+python -m cppgraph doctor --project D:\proj
+```
+
+仍失败时设置 `LIBCLANG_PATH` 指向 `libclang.dll`，或安装 LLVM 后指向
+`C:\Program Files\LLVM\bin\libclang.dll`。
+
+### 9.2 `TranslationUnitLoadError`
+
+常见原因：
+
+1. 编译参数里还带着源文件/输出文件（本项目已自动剔除 `-c <file>` 和 `-o <file>`）。
+2. 交叉编译缺 sysroot 头目录（已自动注入 GCC 的 `arm-none-eabi/include` 等）。
+3. 编译参数本身无效（响应文件 `@file`、未知选项）。
+4. 文件被 DLP 加密——先看 `doctor` 的 `NUL bytes`。
+5. 源码是 UTF-16：本项目已自动识别 BOM 并转 UTF-8；如果 `doctor` 显示 `NUL bytes: (UTF-16 source; ...)` 属正常。
+   若没有 BOM 的 UTF-16 文件仍报 NUL，请先转成 UTF-8 或补 BOM。
+
+排查：先用 `doctor --sample <file> --compile-db <build>` 看最小可复现；再把参数逐段删减。
+
+### 9.3 大量 `arm_acle.h` / `__builtin_arm_*` 诊断
+
+ARM GCC 的 CMSIS 头使用 GCC 内建函数，Clang 不一定认识。只要 `parse: OK` 且
+AST 里有符号，通常不影响调用图；这些诊断会出现在 `doctor` 和 `status` 的错误摘要里。
+
+### 9.4 索引为空 / 符号很少
+
+- 检查 `--project` 是否是源码根目录（不是 `build`）。
+- 检查 `compile_commands.json` 里的文件是否都在 `--project` 下。
+- 检查默认排除：`build`、`third_party`、`external`、`vendor` 被跳过；确实需要就
+  把它们放到项目内非排除路径，或用 `--exclude` 放宽（默认排除项不能用 `--exclude` 取消，
+  需要修改 `config.DEFAULT_EXCLUDE_DIRS`）。
+- 检查 `--max-file-mb`：大文件会被跳过；`status`/日志会有提示。
+
+### 9.5 调用链断了
+
+- 宏里展开的调用、函数指针/`std::function` 间接调用：`referenced` 为空，记入
+  `unresolved_calls`，不会瞎连。
+- **叶子函数没有下游是正常的**：`callees` 为空 / `call_tree` 只有根节点，不代表漏边。
+  `unresolved_calls` 记录的是“有调用但解析不到目标”，和“根本没有调用”是两回事。
+- 模板实例：USR 去重可能让个别实例合并。
+- 虚函数：本项目用“显式继承 + 同名虚函数”推断，输出带 `[virtual]`；跨库/运行时多态
+  可能不完整。
+- 头文件改动后未重解析：跑 `index` 或看 `status` 的 `stale files`。
+- UCOS/FreeRTOS 的 `OSTaskCreate`/`xTaskCreate` 用函数指针传任务入口，静态图不会把
+  `main` 连到任务函数；从任务函数本身开始查（例如 `path MainTask GUI_Init`）。
+
+### 9.6 客户端看不到 `cppgraph_*` 工具
+
+- 确认 MCP 配置里的 `command` 是**完整 python.exe 路径**。
+- 确认 `--db` 指向存在的索引库；手动跑一次：
+  ```cmd
+  "<python>" -m cppgraph.mcp_server --db "<db>"
+  ```
+  然后发一行 `initialize`，看是否有响应。
+- Claude：`claude mcp list`；Codex：`codex mcp list`；DSH：`dsh --dump-config`。
+- 改完配置要重启客户端。
+
+### 9.7 Codex 的 `mcp add` 没生效
+
+```cmd
+codex mcp get cppgraph
+codex mcp remove cppgraph
+codex mcp add cppgraph -- "<python>" -m cppgraph.mcp_server --db "<db>"
+```
+
+### 9.8 DSH 找不到工具
+
+确认 `@deepseek-ai/dsh-mcp-client` 插件已装，`cordis.patch.yml` 是 block-style 列表
+（不是 `[...]` 或 `{...}`），命令里的 python 路径正确；重启 dsh。
+
+### 9.9 Windows 下 pytest 临时目录拒绝访问
+
+开发机上 `%TEMP%\pytest-of-<user>` 可能被 ACL/DLP 限制，用项目内目录：
+
+```cmd
+python -m pytest -q --basetemp .pytest-tmp
+```
+
+### 9.10 升级后仍看到旧行为（旧 MCP 进程 / 旧索引）
+
+这是最常见的“明明修了但 AI 没变化”的原因：
+
+1. **已启动的 MCP 服务进程不会加载新代码**。升级 wheel/源码后，必须重启 Claude Code、
+   Codex、dsh，或结束旧的 `cppgraph.mcp_server` 进程。
+2. **旧索引没有新的 `registers` 边**。`cppgraph status` 的 `edges` 里没有 `registers`，
+   说明索引还是旧的；运行 `cppgraph index`（0.1.4 会检测 extraction 版本变化，如 1/2→3，并自动全量重建）
+   或 `cppgraph index --force`。
+3. 确认实际使用的是哪个包：
+
+```cmd
+python -c "import cppgraph; print(cppgraph.__version__, cppgraph.__file__)"
+cppgraph status
+```
+
+期望看到 `0.1.4`、`cppgraph: 0.1.4`，以及 `{'calls': ..., 'registers': ...}`。
+
+查找旧 MCP 进程（Windows）：
+
+```powershell
+Get-CimInstance Win32_Process |
+  Where-Object { $_.CommandLine -like '*cppgraph.mcp_server*' } |
+  Select-Object ProcessId, CommandLine
+```
+
+结束对应 PID 后重启客户端；不要只刷新页面/重问一次。
+
+### 9.11 索引库被锁 / 读旧数据
+
+- 索引器与 MCP 服务可以同时存在（SQLite WAL）。
+- 如果 `status` 显示 `stale files`，重新 `index`。
+- 极端情况下停掉客户端，删除 `.cppgraph` 后全量重建。
+
+### 9.11 需要 `mcp` 包吗？
+
+不需要。MCP 服务是内置的 newline-delimited JSON-RPC stdio 实现。
+`pip install mcp` 可以卸掉。
+
+---
+
+## 10. 性能与规模
+
+- 本机实测：STM32F407_LED（CMake + ARM GCC），26 个 TU，1577 节点 / 897 边，**2.8 秒**（4 worker）。
+- 本机实测：7-inch-display-screen（Keil `.uvprojx`，80 个 C TU，含 emWin/UCOS/HAL），
+  8321 节点 / 4488 条调用边 / 241 文件，**约 16 秒**（8 worker）。
+- 成本主要来自 clang 解析头文件；`--exclude` 第三方、先索引子集最有效。
+- `--jobs` 默认 CPU 数（上限 8）；机器核少时解析会慢。
+- 增量：改 `.cpp` 只重解析该 TU；改头文件会重解析依赖它的 TU（可能很多，属正常）。
+- 大仓库建议：
+  1. 先 `--exclude "third_party/*" --exclude "*/generated/*"`；
+  2. 先索引核心 `src`/`include`；
+  3. 用 `context`/`path` 验证价值，再逐步放开。
+
+---
+
+## 11. 安全与合规
+
+- 所有源码读取发生在运行命令的 `python.exe` 进程内；`libclang.dll` 同进程加载，
+  **没有子进程、没有外部 exe、没有网络、没有遥测**。
+- 索引库只存符号名、签名、文件/行号区间和调用边；**不存函数体**。源码片段在查询时
+  从原文件按需读取。
+- 读到 NUL 字节视为密文/二进制并跳过（UTF-16 BOM 源码例外，会先转 UTF-8）；解析失败不会覆盖旧索引。
+- 索引库放在项目内受保护目录，静态时同样受 DLP 保护；不要复制到普通盘或提交到 Git。
+- MCP 服务只监听 stdio，不开放端口。
+
+---
+
+## 12. 附录：完整 CLI
+
+```text
+python -m cppgraph init    [--project P] [--compile-db D] [--keil] [--uvprojx FILE] [--target NAME]
+                           [--auto] [--source-encoding ENC] [--force] [--index]
+                           [--sample FILE] [--exclude GLOB ...] [--max-file-mb MB] [--jobs N]
+python -m cppgraph uninit  [path] [--project P] [--yes]
+python -m cppgraph index   [--project P] [--compile-db D] [--db DB] [--jobs N]
+                           [--source-encoding ENC]
+                           [--force] [--exclude GLOB ...] [--max-file-mb MB] [--quiet]
+                           (reads .cppgraph/config.json when flags are omitted)
+python -m cppgraph sync    [--project P] [--db DB] [--jobs N] [--exclude GLOB ...]
+                           (incremental index; alias)
+python -m cppgraph check   [--project P] [--sample FILE] [--compile-db D] [--python PY] [--db DB]
+python -m cppgraph status  [--project P] [--db DB]
+python -m cppgraph files   [--limit N] [--project P] [--db DB]
+python -m cppgraph search  QUERY [--limit N] [--project P] [--db DB]
+python -m cppgraph query   QUERY [--limit N] [--project P] [--db DB]   (alias of search)
+python -m cppgraph node    [SYMBOL] [--file F] [--start N] [--end N] [--project P] [--db DB]
+python -m cppgraph callers SYMBOL [--depth N] [--limit N] [--project P] [--db DB]
+python -m cppgraph callees SYMBOL [--depth N] [--limit N] [--project P] [--db DB]
+python -m cppgraph tree    SYMBOL [--direction callees|callers] [--depth N]
+                           [--max-nodes N] [--project P] [--db DB]
+python -m cppgraph path    FROM TO [--max-paths N] [--max-depth N] [--project P] [--db DB]
+python -m cppgraph impact  SYMBOL [--depth N] [--limit N] [--project P] [--db DB]
+python -m cppgraph implementations SYMBOL [--project P] [--db DB]
+python -m cppgraph affected [FILES...] [--tests-only] [--project P] [--db DB]
+python -m cppgraph cycles   [--limit N] [--project P] [--db DB]
+python -m cppgraph unresolved [--limit N] [--tu TU] [--file FILE] [--project P] [--db DB]
+python -m cppgraph context QUERY [--max-files N] [--max-tokens N] [--project P] [--db DB]
+python -m cppgraph explore QUERY... [--max-files N] [--max-tokens N] [--project P] [--db DB]
+                           (alias of context; takes multiple words)
+python -m cppgraph mcp     [--db DB] [--project P]
+python -m cppgraph watch   --project P [--compile-db D] [--interval S] [--exclude GLOB ...]
+python -m cppgraph keil    --project P [--uvprojx FILE] [--target NAME] [--out FILE] [--print]
+python -m cppgraph doctor  [--project P] [--sample FILE] [--compile-db D] [--python PY] [--db DB]
+python -m cppgraph agent  [--local|--global] [--client claude|codex|dsh|all]
+                           [--project P] [--python PY] [--db DB] [--print]
+python -m cppgraph install --client claude|codex|dsh|all|print [--project P]
+                           [--python PY] [--db DB] [--print]
+python -m cppgraph uninstall --client claude|codex|dsh|all [--scope all|project|local|user]
+                           [--project P] [--yes]
+python -m cppgraph version
+```
+
+---
+
+## 13. 附录：目录与默认值
+
+```text
+CodeReview/
+  cppgraph/
+    compdb.py       compile_commands.json 解析与参数归一化
+    keil.py         .uvprojx → compile_commands.json（Keil 工程）
+    project.py      init/config.json、项目根/编译库/样例解析
+    extract.py      libclang AST → 节点/边/includes
+    store.py        SQLite/FTS5、图查询、虚函数族、调用路径
+    indexer.py      发现、并行、增量、watch
+    query.py        所有查询的渲染
+    mcp_server.py   零依赖 stdio MCP
+    install_clients.py  Claude/Codex/DSH 配置
+    doctor.py       环境/解密/解析自检
+    cli.py          命令行入口
+  scripts/
+    setup.ps1 / setup.cmd    非交互一键脚本
+    wizard.ps1 / wizard.cmd  交互式配置向导
+  一键配置.cmd               双击入口（调用 wizard）
+  tests/            单元/集成测试（含 tiny_cpp / keil_demo fixture）
+  docs/USAGE.md     本文
+```
+
+| 默认项 | 值 |
+|---|---|
+| 索引库 | `<project>/.cppgraph/graph.db` |
+| 单文件上限 | 2 MB |
+| 并行度 | `min(CPU, 8)` |
+| 默认排除 | `build`、`out`、`third_party`、`external`、`vendor`、`node_modules`、`.venv` 等 |
+| MCP 协议 | stdio，newline-delimited JSON-RPC 2.0 |
+| 查询预算 | `context` 默认 12000 tokens（约 4 字符/token） |
+
+---
+
+## 14. 一键脚本
+
+位置：`scripts\setup.ps1`；`scripts\setup.cmd` 是包装器（自动带 `-ExecutionPolicy Bypass`）。
+脚本把「装依赖 → 找 compile_commands → doctor 自检 → 建索引 → MCP 自测 → 写客户端配置」
+串起来。
+
+### 14.1 典型用法
+
+```cmd
+:: 只打印三客户端配置（默认，不写任何配置）
+scripts\setup.cmd -Project D:\proj -Clients print
+
+:: 真正写入 Claude/Codex/DSH 配置
+scripts\setup.cmd -Project D:\proj -Clients all -Yes
+
+:: 先看会执行哪些命令，不做任何修改
+scripts\setup.cmd -Project D:\proj -DryRun
+
+:: 指定被 DLP 放行的 Python、离线 wheels、自动生成 compile DB
+scripts\setup.cmd -Project D:\proj -Python "C:\path\python.exe" ^
+  -Wheels .\wheels -GenerateCompileDb
+
+:: 只索引核心目录、排除第三方、自定义索引路径
+scripts\setup.cmd -Project D:\proj -CompileDb D:\proj\build ^
+  -Exclude "Drivers/*" -Exclude "*/generated/*" ^
+  -IndexDb D:\proj\.cppgraph\graph.db -Jobs 4
+
+:: Keil 工程：从 .uvprojx 生成编译库后继续
+scripts\setup.cmd -Project D:\proj -Keil -Clients print
+
+:: Keil 指定的工程文件 / target
+scripts\setup.cmd -Project D:\proj -Keil ^
+  -Uvprojx D:\proj\USER\STemWin.uvprojx -Target "STemWin MCULCD"
+```
+
+### 14.2 参数
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `-Project` | 当前目录 | 工程根目录 |
+| `-CompileDb` | 自动查找 | `compile_commands.json` 或其 build 目录 |
+| `-GenerateCompileDb` | 关 | 找不到时运行 CMake 生成（需要 cmake 能读源码） |
+| `-BuildDir` | `<project>\build` | 配合 `-GenerateCompileDb` |
+| `-Keil` | 关 | 找不到 compile DB 时从 `.uvprojx` 生成 |
+| `-Uvprojx` | 自动查找 | Keil 工程文件路径 |
+| `-Target` | 第一个有源文件的 target | Keil target 名称 |
+| `-Python` | PATH 上的 python | 必须是加密机上被 DLP 放行的解释器 |
+| `-IndexDb` | `<project>\.cppgraph\graph.db` | 索引路径（注意不是 `-Db`，避免与 PowerShell 公共参数别名冲突） |
+| `-Jobs` | 0 | 0 表示用程序默认（CPU 数，上限 8） |
+| `-Force` | 关 | 强制全量重解析 |
+| `-Exclude` | 空 | 额外排除 glob，可重复 |
+| `-MaxFileMB` | 2.0 | 单文件大小上限 |
+| `-Sample` | 自动选第一个源文件 | 用于解密/解析自检的文件 |
+| `-Clients` | `print` | `none`/`print`/`claude`/`codex`/`dsh`/`all` |
+| `-Yes` | 关 | 写客户端配置时跳过确认 |
+| `-Wheels` | 空 | 离线 wheel 目录（`--no-index --find-links`） |
+| `-SkipInstall` | 关 | 跳过 libclang/editable 安装检查 |
+| `-SkipDoctor` | 关 | 跳过自检 |
+| `-SkipIndex` | 关 | 跳过建索引 |
+| `-SkipMcpProbe` | 关 | 跳过 MCP stdio 自测 |
+| `-Watch` | 关 | 索引完成后进入轮询同步（阻塞，Ctrl+C 退出） |
+| `-Interval` | 5 | watch 轮询秒数 |
+| `-DryRun` | 关 | 只打印命令，不做任何修改 |
+| `-ForceContinue` | 关 | doctor/MCP 自测失败时仍继续（不建议） |
+
+### 14.3 脚本做了什么
+
+1. 解析并校验 Python（≥ 3.11），打印真实 `sys.executable`。
+2. 解析 compile DB；没有时：`-Keil` 从 `.uvprojx` 生成，`-GenerateCompileDb` 运行 CMake。
+3. 从 compile DB 里选一个真实源文件（也可以用 `-Sample` 指定）。
+4. 检查 libclang；缺失则 `pip install libclang`（或离线 `-Wheels`）。
+5. 检查 `cppgraph` 是否能在**工程目录**里 import；不能则做 editable 安装。
+   > 这一步很关键：MCP 客户端从任意工作目录启动 `-m cppgraph.mcp_server`，
+   > 包必须已安装（editable 即可）。
+6. 运行 `doctor`，检查：libclang 加载、`NUL bytes: 0`、`parse: OK`、索引目录可写；
+   有问题默认停止（`-ForceContinue` 可强行继续）。
+7. 运行 `index`，打印摘要，再跑 `status`。
+8. 用两行 JSON 和 MCP 服务做 stdio 握手，确认 `tools/list` 返回 `cppgraph_path`。
+9. 按 `-Clients` 打印或写入客户端配置（默认只打印）。
+10. 可选 `-Watch` 进入轮询同步。
+
+退出码：成功 `0`，任一步失败 `1`。
+
+### 14.4 安全默认
+
+- 默认 `-Clients print`，**不会写任何客户端配置**。
+- `-Clients claude` 会写 `<project>\.mcp.json`；`codex` 会写 `~/.codex/config.toml`；
+  `dsh` 会写 `$DSH_HOME/cordis.patch.yml` 和 `AGENTS.md`；`all` 三者都写。
+- 写入前会提示确认；`-Yes` 跳过确认（适合无人值守/批处理）。
+- `-DryRun` 只打印命令，不安装、不索引、不写配置。
+- 脚本只启动 `python.exe` 和（可选）`cmake`；不调用 clang/git/rg 等可能被 DLP 拦截的程序。
+
+### 14.5 PowerShell 版本说明
+
+`.cmd` 包装器使用系统自带的 Windows PowerShell 5.1。脚本已针对 5.1 的原生 stderr
+行为做了兼容（索引器的进度输出不会被误判为致命错误）。如果执行策略被限制，直接用
+`.cmd` 即可；它内部使用 `-ExecutionPolicy Bypass`。
+
+---
+
+## 15. 交互式配置向导
+
+位置：根目录 `一键配置.cmd`（调用 `scripts\wizard.ps1`）；`scripts\wizard.cmd` 是等价入口。
+
+### 15.1 启动方式
+
+- 双击 `一键配置.cmd`；
+- 把项目文件夹拖到 `一键配置.cmd` 上（路径会作为第一个参数）；
+- 命令行：`一键配置.cmd -Project D:\proj`；
+- 高级/自动化：`powershell -File scripts\wizard.ps1 -Project D:\proj -Defaults`。
+
+向导会显示中文提示，按回车使用方括号里的默认值。`Ctrl+C` 退出。
+
+### 15.2 六个问题
+
+1. **代码目录**：拖入或粘贴项目路径；如果拖的是 `.uvprojx` 文件，会自动取它的上两级作为项目根。
+2. **Python**：自动找 `python` 并显示真实 `sys.executable`；直接回车使用，或输入被 DLP 放行的完整路径。
+3. **编译信息**：
+   - 已有 `compile_commands.json` → 默认直接使用；
+   - 没有但发现 Keil `.uvprojx` → 默认自动生成；
+   - 没有但发现 `CMakeLists.txt` → 默认用 CMake 生成；
+   - 都没有 → 要求手动输入 JSON 路径，或退出并让开发同事提供。
+4. **索引**：已有索引时选择“快速更新 / 全部重建 / 跳过”；没有索引时默认立即建立。
+5. **客户端**：
+   1. 只打印配置（默认，不写文件）
+   2. 全部写入（Claude + Codex + DSH）
+   3. 只写 Claude Code
+   4. 只写 Codex
+   5. 只写 DeepSeek Harness
+   6. 跳过
+6. **确认**：显示项目/Python/编译信息/索引/客户端的摘要，确认后调用 `scripts\setup.ps1`。
+
+### 15.3 安全默认
+
+- 默认只打印配置，**不修改任何客户端**；选 2/3/4/5 才会写。
+- 写入前会显示将修改的文件，并做最终确认。
+- 日志写在工具目录的 `wizard-log-*.txt`，失败时把最后几行或日志发给开发同事。
+- 不使用 `%TEMP%` 暂存源码；所有读取都在 `python.exe` 进程内完成。
+
+### 15.4 向导背后做了什么
+
+1. 解析/生成编译信息（Keil `.uvprojx` 或 CMake）。
+2. 调用 `scripts\setup.ps1`，参数与手动脚本一致：
+   - `-CompileDb` / `-Keil` / `-GenerateCompileDb`
+   - `-Force`（全部重建）/ `-SkipIndex`
+   - `-Clients ...`，写入时加 `-Yes`
+3. `setup.ps1` 再执行 doctor → index → status → MCP probe → 客户端配置。
+4. 返回成功/失败；失败时保留日志。
+
+### 15.5 高级用法
+
+- 只用默认答案（适合自动化/冒烟测试，不写客户端、不暂停）：
+  ```cmd
+  powershell -File scripts\wizard.ps1 -Project D:\proj -Defaults
+  ```
+- 已指定项目，跳过第一个问题：
+  ```cmd
+  "一键配置.cmd" "D:\proj"
+  ```
+- 不需要最后“按回车关闭窗口”：
+  ```cmd
+  powershell -File scripts\wizard.ps1 -Project D:\proj -NoPause
+  ```
+
+### 15.6 常见问题
+
+- **拖上去窗口一闪而过**：从 cmd 运行 `一键配置.cmd`，看完整报错。
+- **找不到 Python**：输入 graphify 实际使用的 `python.exe` 完整路径；不要用 Windows Store 别名。
+- **没有编译信息**：让开发同事提供 `compile_commands.json`，或 Keil 的 `.uvprojx`，或 CMake 工程。
+- **客户端没看到 cppgraph**：确认写入的是被放行 Python 的完整路径，然后重启客户端；
+  Claude 的 `.mcp.json` 是**项目级**，要在该项目目录启动 Claude Code。
+- **索引后查询为空**：先 `cppgraph status` 看 `stale files`；叶子函数下游为空是正常的。

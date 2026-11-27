@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Project>
+  <Targets>
+    <Target>
+      <TargetName>Demo</TargetName>
+      <TargetOption>
+        <TargetArmAds>
+          <Cads>
+            <VariousControls>
+              <IncludePath>..\src</IncludePath>
+              <Define>DEMO=1,__CC_ARM</Define>
+              <MiscControls></MiscControls>
+            </VariousControls>
+          </Cads>
+        </TargetArmAds>
+      </TargetOption>
+      <Groups>
+        <Group>
+          <GroupName>Src</GroupName>
+          <Files>
+            <File>
+              <FileName>main.c</FileName>
+              <FilePath>..\src\main.c</FilePath>
+            </File>
+            <File>
+              <FileName>helper.c</FileName>
+              <FilePath>..\src\helper.c</FilePath>
+            </File>
+          </Files>
+        </Group>
+      </Groups>
+    </Target>
+  </Targets>
+</Project>

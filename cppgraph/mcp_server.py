@@ -1,0 +1,477 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import traceback
+from typing import Any
+
+from . import __version__
+from .query import Query
+
+# The MCP stdio transport is newline-delimited JSON-RPC 2.0.  We implement the
+# small surface Claude Code / Codex / DeepSeek Harness actually use, with no
+# third-party dependency.  This matters on locked-down machines where installing
+# the mcp SDK's dependency tree may be impossible; the protocol is stable.
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "cppgraph_search",
+        "description": (
+            "Search indexed C++ symbols (functions, methods, classes, fields) by "
+            "name or qualified name. Use this before reading files."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Symbol name or fragment, e.g. Scope_Init or Foo::bar."},
+                "limit": {"type": "integer", "default": 15, "minimum": 1, "maximum": 100},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "cppgraph_node",
+        "description": (
+            "Show a symbol's definition, signature and direct callers/callees; "
+            "or read a project file with line numbers and dependents using "
+            "file/start/end."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol": {"type": "string", "description": "Function/method/class name."},
+                "file": {"type": "string", "description": "Project-relative or absolute file to read."},
+                "start": {"type": "integer", "minimum": 1},
+                "end": {"type": "integer", "minimum": 1},
+            },
+        },
+    },
+    {
+        "name": "cppgraph_callers",
+        "description": (
+            "Who calls this symbol (upstream). Follows virtual overrides. Use "
+            "before changing a function to see every call site. To ask what a "
+            "symbol calls, use cppgraph_callees or cppgraph_call_tree."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol": {"type": "string"},
+                "depth": {"type": "integer", "default": 1, "minimum": 1, "maximum": 8},
+                "limit": {"type": "integer", "default": 25, "minimum": 1, "maximum": 200},
+            },
+            "required": ["symbol"],
+        },
+    },
+    {
+        "name": "cppgraph_callees",
+        "description": (
+            "What this symbol calls (downstream), with call-site locations. "
+            "A leaf function legitimately has no callees; an empty result is "
+            "not an error. For a multi-level tree use cppgraph_call_tree."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol": {"type": "string"},
+                "depth": {"type": "integer", "default": 1, "minimum": 1, "maximum": 8},
+                "limit": {"type": "integer", "default": 25, "minimum": 1, "maximum": 200},
+            },
+            "required": ["symbol"],
+        },
+    },
+    {
+        "name": "cppgraph_call_tree",
+        "description": (
+            "Render a compact call tree from one symbol: direction=callees "
+            "answers 'what does X call', direction=callers answers 'who calls "
+            "X'. A one-line tree (only the root) means no calls in that "
+            "direction; leaf functions are normal."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol": {"type": "string"},
+                "direction": {"type": "string", "enum": ["callees", "callers"], "default": "callees"},
+                "depth": {"type": "integer", "default": 3, "minimum": 1, "maximum": 8},
+                "max_nodes": {"type": "integer", "default": 120, "minimum": 10, "maximum": 1000},
+                "max_children": {"type": "integer", "default": 25, "minimum": 1, "maximum": 500},
+            },
+            "required": ["symbol"],
+        },
+    },
+    {
+        "name": "cppgraph_path",
+        "description": (
+            "Find shortest call paths from one symbol to another, hop by hop. "
+            "Requires both 'from' and 'to'. For a single symbol's downstream "
+            "calls use cppgraph_callees or cppgraph_call_tree (direction="
+            "callees); cppgraph_path is for A -> B chains."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "from": {"type": "string", "description": "Caller symbol (start)."},
+                "to": {"type": "string", "description": "Callee symbol (target)."},
+                "max_paths": {"type": "integer", "default": 3, "minimum": 1, "maximum": 10},
+                "max_depth": {"type": "integer", "default": 8, "minimum": 1, "maximum": 20},
+            },
+            "required": ["from", "to"],
+        },
+    },
+    {
+        "name": "cppgraph_impact",
+        "description": (
+            "What can break if this symbol changes: direct/transitive callers, "
+            "virtual overrides, and header dependents that must recompile."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol": {"type": "string"},
+                "depth": {"type": "integer", "default": 2, "minimum": 1, "maximum": 8},
+                "limit": {"type": "integer", "default": 30, "minimum": 1, "maximum": 200},
+            },
+            "required": ["symbol"],
+        },
+    },
+    {
+        "name": "cppgraph_context",
+        "description": (
+            "Build a token-budgeted context pack for a task: matching symbols, "
+            "their source snippets, callers/callees, and short call paths. Use "
+            "when you need to understand an area before editing."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Task or symbol description."},
+                "max_files": {"type": "integer", "default": 6, "minimum": 1, "maximum": 20},
+                "max_tokens": {"type": "integer", "default": 12000, "minimum": 1000, "maximum": 60000},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "cppgraph_implementations",
+        "description": (
+            "List types that derive from/implement a class, or methods that "
+            "override a virtual method."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"symbol": {"type": "string"}},
+            "required": ["symbol"],
+        },
+    },
+    {
+        "name": "cppgraph_affected",
+        "description": (
+            "Find test files and dependents affected by changed source/header "
+            "files, using the include graph. Test paths are heuristic."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Changed files (relative or absolute). Omit to use files changed since the index.",
+                },
+                "tests_only": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "cppgraph_cycles",
+        "description": "List circular #include chains between project files.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "default": 50, "minimum": 1, "maximum": 500}
+            },
+        },
+    },
+    {
+        "name": "cppgraph_status",
+        "description": "Index freshness: symbol/edge counts, libclang version, stale files.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "cppgraph_unresolved",
+        "description": (
+            "List call sites whose target could not be resolved (function "
+            "pointers, undeclared externs, files not in the compile DB), with "
+            "file:line and TU. Use this to audit unresolved calls instead of "
+            "treating the status count as a black box."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "default": 100, "minimum": 1, "maximum": 1000},
+                "tu": {"type": "string", "description": "Filter by translation unit path."},
+                "file": {"type": "string", "description": "Filter by call-site file."},
+            },
+        },
+    },
+]
+
+
+def _as_int(value: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        n = int(value)
+    except Exception:
+        return default
+    return max(lo, min(hi, n))
+
+
+def call_tool(q: Query, name: str, args: dict[str, Any]) -> str:
+    if name in {
+        "cppgraph_callers",
+        "cppgraph_callees",
+        "cppgraph_call_tree",
+        "cppgraph_implementations",
+        "cppgraph_impact",
+    }:
+        symbol = str(args.get("symbol", "")).strip()
+        if not symbol:
+            return (
+                f"{name} needs a non-empty 'symbol' argument "
+                "(function/method/class name)."
+            )
+    if name == "cppgraph_node":
+        file = str(args.get("file", "")).strip()
+        if file:
+            try:
+                start = int(args["start"]) if args.get("start") is not None else None
+                end = int(args["end"]) if args.get("end") is not None else None
+            except (TypeError, ValueError):
+                return "cppgraph_node start/end must be integers."
+            return q.file_view(file, start, end)
+        symbol = str(args.get("symbol", "")).strip()
+        if not symbol:
+            return "cppgraph_node needs 'symbol' or 'file'."
+        return q.node(symbol)
+    if name == "cppgraph_search":
+        query = str(args.get("query", "")).strip()
+        if not query:
+            return "cppgraph_search needs a non-empty 'query'."
+        return q.search(query, _as_int(args.get("limit"), 15, 1, 100))
+    if name == "cppgraph_callers":
+        return q.callers(
+            symbol,
+            _as_int(args.get("depth"), 1, 1, 8),
+            _as_int(args.get("limit"), 25, 1, 200),
+        )
+    if name == "cppgraph_callees":
+        return q.callees(
+            symbol,
+            _as_int(args.get("depth"), 1, 1, 8),
+            _as_int(args.get("limit"), 25, 1, 200),
+        )
+    if name == "cppgraph_call_tree":
+        return q.call_tree(
+            symbol,
+            str(args.get("direction", "callees")),
+            _as_int(args.get("depth"), 3, 1, 8),
+            _as_int(args.get("max_nodes"), 120, 10, 1000),
+            _as_int(args.get("max_children"), 25, 1, 500),
+        )
+    if name == "cppgraph_path":
+        src = str(args.get("from", "")).strip()
+        dst = str(args.get("to", "")).strip()
+        if not src or not dst:
+            return (
+                "cppgraph_path needs both 'from' and 'to' (caller -> callee). "
+                "For a single symbol's calls use cppgraph_callees or "
+                "cppgraph_call_tree (direction=callees); for its callers use "
+                "cppgraph_callers."
+            )
+        return q.path(
+            src,
+            dst,
+            _as_int(args.get("max_paths"), 3, 1, 10),
+            _as_int(args.get("max_depth"), 8, 1, 20),
+        )
+    if name == "cppgraph_impact":
+        return q.impact(
+            symbol,
+            _as_int(args.get("depth"), 2, 1, 8),
+            _as_int(args.get("limit"), 30, 1, 200),
+        )
+    if name == "cppgraph_implementations":
+        return q.implementations(symbol)
+    if name == "cppgraph_affected":
+        files = args.get("files") or []
+        if isinstance(files, str):
+            files = [files]
+        return q.affected([str(f) for f in files] or None, bool(args.get("tests_only")))
+    if name == "cppgraph_cycles":
+        return q.cycles(_as_int(args.get("limit"), 50, 1, 500))
+    if name == "cppgraph_context":
+        return q.context(
+            str(args.get("query", "")),
+            _as_int(args.get("max_files"), 6, 1, 20),
+            _as_int(args.get("max_tokens"), 12000, 1000, 60000),
+        )
+    if name == "cppgraph_status":
+        return q.status()
+    if name == "cppgraph_unresolved":
+        tu = str(args.get("tu", "")).strip() or None
+        file = str(args.get("file", "")).strip() or None
+        return q.unresolved(_as_int(args.get("limit"), 100, 1, 1000), tu, file)
+    raise ValueError(f"unknown tool: {name}")
+
+
+def _write(msg: dict[str, Any]) -> None:
+    sys.stdout.buffer.write(json.dumps(msg, ensure_ascii=False).encode("utf-8") + b"\n")
+    sys.stdout.buffer.flush()
+
+
+def _error(msg_id: Any, code: int, message: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}}
+
+
+def _handle(q: Query, msg: dict[str, Any]) -> dict[str, Any] | None:
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    if method is None:
+        return None
+    if "id" not in msg:  # notification
+        return None
+    try:
+        if method == "initialize":
+            params = msg.get("params") or {}
+            requested = params.get("protocolVersion") if isinstance(params, dict) else None
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "protocolVersion": requested or "2024-11-05",
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "cppgraph", "version": __version__},
+                    "instructions": (
+                        "Compiler-accurate C++ call graph. Prefer cppgraph_* tools "
+                        "over reading files when tracing call chains. Tool choice: "
+                        "cppgraph_path (requires from + to) for 'how does A reach B'; "
+                        "cppgraph_callers for 'who calls X'; cppgraph_callees for "
+                        "'what does X call'; cppgraph_call_tree for a one-symbol "
+                        "up/down tree (direction=callees|callers); cppgraph_context "
+                        "to load an area. An empty callees/tree for a leaf function "
+                        "is a valid answer, not an error. Callback/task edges are "
+                        "tagged [registered]. Truncated trees say so; use "
+                        "cppgraph_callees for a flat list. Use cppgraph_unresolved "
+                        "to audit unresolved call sites."
+                    ),
+                },
+            }
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+        if method == "logging/setLevel":
+            return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+        if method == "tools/list":
+            return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}}
+        if method == "tools/call":
+            params = msg.get("params") or {}
+            name = params.get("name") if isinstance(params, dict) else None
+            arguments = params.get("arguments") if isinstance(params, dict) else None
+            if not isinstance(arguments, dict):
+                arguments = {}
+            try:
+                text = call_tool(q, str(name), arguments)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "content": [{"type": "text", "text": text}],
+                        "isError": False,
+                    },
+                }
+            except Exception as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "content": [
+                            {"type": "text", "text": f"cppgraph error: {type(exc).__name__}: {exc}"}
+                        ],
+                        "isError": True,
+                    },
+                }
+        if method == "resources/list":
+            return {"jsonrpc": "2.0", "id": msg_id, "result": {"resources": []}}
+        if method == "prompts/list":
+            return {"jsonrpc": "2.0", "id": msg_id, "result": {"prompts": []}}
+        if method in {"notifications/initialized", "initialized"}:
+            return None
+        return _error(msg_id, -32601, f"Method not found: {method}")
+    except Exception as exc:
+        return _error(msg_id, -32603, f"{type(exc).__name__}: {exc}")
+
+
+def _discover_db(project: str | None = None) -> tuple[str, str]:
+    from .project import find_project_root, load_config
+
+    root = os.path.abspath(project) if project else find_project_root()
+    cfg = load_config(root)
+    db = cfg.get("db_path") or os.path.join(root, ".cppgraph", "graph.db")
+    db = os.path.abspath(db)
+    if not os.path.isfile(db):
+        raise SystemExit(
+            f"No cppgraph index found for {root}. "
+            "Run `cppgraph init` and `cppgraph index` in the project."
+        )
+    return db, root
+
+
+def run_server(db_path: str | None = None, project: str | None = None) -> None:
+    root = os.path.abspath(project) if project else None
+    if not db_path:
+        db_path, root = _discover_db(project)
+    q = Query(db_path, project=root)
+    try:
+        while True:
+            line = sys.stdin.buffer.readline()
+            if not line:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line.decode("utf-8", "replace"))
+            except json.JSONDecodeError:
+                _write(_error(None, -32700, "Parse error"))
+                continue
+            if not isinstance(msg, dict):
+                _write(_error(None, -32600, "Invalid Request"))
+                continue
+            response = _handle(q, msg)
+            if response is not None:
+                _write(response)
+    finally:
+        q.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="cppgraph MCP stdio server")
+    parser.add_argument("--db", default=None, help="Path to .cppgraph/graph.db; omit to auto-discover from the current project")
+    parser.add_argument("--project", default=None, help="Project root (defaults to index metadata)")
+    parser.add_argument("--version", action="store_true")
+    args = parser.parse_args(argv)
+    if args.version:
+        print(f"cppgraph {__version__}")
+        return 0
+    try:
+        run_server(args.db, args.project)
+    except KeyboardInterrupt:
+        return 0
+    except Exception:
+        traceback.print_exc(file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

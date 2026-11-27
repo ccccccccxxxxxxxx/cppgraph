@@ -1,0 +1,353 @@
+from __future__ import annotations
+
+import hashlib
+import os
+import sys
+import time
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict
+from typing import Any
+
+from . import extract
+from .compdb import CompileEntry, find_compile_db, load_compile_db, select_entries
+from .config import (
+    EXTRACTION_VERSION,
+    app_dir,
+    default_db_path,
+    ensure_app_dir,
+    libclang_version,
+    setup_libclang,
+)
+from .store import Store
+
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+    except OSError:
+        return ""
+    return h.hexdigest()
+
+
+def _stat(path: str) -> os.stat_result | None:
+    try:
+        return os.stat(path)
+    except OSError:
+        return None
+
+
+def _load_entries(project: str, compile_db: str | None, excludes: list[str]) -> list[CompileEntry]:
+    db = compile_db or find_compile_db(project)
+    if not db:
+        raise RuntimeError(
+            "No compile_commands.json found. Pass --compile-db, or generate one with CMake:\n"
+            "  cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
+        )
+    entries = load_compile_db(db)
+    selected = select_entries(entries, project, excludes)
+    if not selected:
+        raise RuntimeError(
+            f"No translation units selected from {db}. "
+            "Check --project, --exclude, and that the database contains .c/.cpp files."
+        )
+    return selected
+
+
+def _run_tasks(
+    tasks: list[dict[str, Any]],
+    project: str,
+    excludes: list[str],
+    max_file_mb: float,
+    jobs: int,
+    libclang_path: str,
+) -> list[dict[str, Any]]:
+    if jobs <= 1 or len(tasks) <= 1:
+        extract.init_worker(libclang_path, project, excludes, max_file_mb)
+        return [extract.parse_and_extract(t) for t in tasks]
+    results: list[dict[str, Any]] = []
+    with ProcessPoolExecutor(
+        max_workers=jobs,
+        initializer=extract.init_worker,
+        initargs=(libclang_path, project, excludes, max_file_mb),
+    ) as ex:
+        for res in ex.map(extract.parse_and_extract, tasks, chunksize=1):
+            results.append(res)
+    return results
+
+
+def index_project(
+    project: str,
+    compile_db: str | None = None,
+    db_path: str | None = None,
+    jobs: int | None = None,
+    force: bool = False,
+    excludes: list[str] | None = None,
+    max_file_mb: float = 2.0,
+    source_encoding: str | None = None,
+    quiet: bool = False,
+) -> dict[str, Any]:
+    project = os.path.abspath(project)
+    if not os.path.isdir(project):
+        raise RuntimeError(f"project directory not found: {project}")
+    db_path = os.path.abspath(db_path or default_db_path(project))
+    excludes = list(excludes or [])
+    source_encoding = str(source_encoding or "").strip().lower()
+    ensure_app_dir(project)
+    libclang_path = setup_libclang()
+    libclang_ver = libclang_version()
+    started = time.time()
+
+    entries = _load_entries(project, compile_db, excludes)
+    entry_by_file = {os.path.normpath(e.file): e for e in entries}
+    jobs = jobs or min(max(1, os.cpu_count() or 4), 8)
+
+    store = Store(db_path, create=True)
+    try:
+        if not force:
+            old_enc = store.meta_get("source_encoding") or ""
+            if old_enc != source_encoding:
+                force = True
+                if not quiet:
+                    print(
+                        "cppgraph: source encoding changed "
+                        f"({old_enc or 'default'} -> {source_encoding or 'default'}); "
+                        "full reindex"
+                    )
+        if not force:
+            old_ver = store.meta_get("extraction_version")
+            if old_ver is not None and old_ver != str(EXTRACTION_VERSION):
+                force = True
+                if not quiet:
+                    print(
+                        "cppgraph: extraction semantics changed "
+                        f"({old_ver} -> {EXTRACTION_VERSION}); full reindex"
+                    )
+        existing = {row["path"]: row for row in store.files()}
+        dirty: dict[str, CompileEntry] = {}
+        deleted_tus: list[str] = []
+
+        for path, entry in entry_by_file.items():
+            st = _stat(path)
+            if st is None:
+                deleted_tus.append(path)
+                continue
+            row = existing.get(path)
+            if (
+                force
+                or row is None
+                or int(row["size"]) != int(st.st_size)
+                or abs(float(row["mtime"]) - float(st.st_mtime)) > 1e-6
+                or (row["args_digest"] or "") != entry.args_digest
+            ):
+                dirty[path] = entry
+
+        # Headers are not compilation entries but they drive re-indexing.
+        changed_headers: list[str] = []
+        for path, row in existing.items():
+            if path in entry_by_file:
+                continue
+            st = _stat(path)
+            if st is None:
+                changed_headers.append(path)
+                continue
+            if (
+                int(row["size"]) != int(st.st_size)
+                or abs(float(row["mtime"]) - float(st.st_mtime)) > 1e-6
+            ):
+                sha = _sha256_file(path)
+                if sha and sha != (row["sha"] or ""):
+                    changed_headers.append(path)
+
+        for header in changed_headers:
+            for tu in store.tus_including(header):
+                tu = os.path.normpath(tu)
+                if tu in entry_by_file and tu not in dirty:
+                    dirty[tu] = entry_by_file[tu]
+
+        # A deleted header also invalidates its dependents.
+        for header in list(changed_headers):
+            if not os.path.exists(header):
+                for tu in store.tus_including(header):
+                    tu = os.path.normpath(tu)
+                    if tu in entry_by_file and tu not in dirty:
+                        dirty[tu] = entry_by_file[tu]
+                store.delete_file(header)
+
+        for tu in deleted_tus:
+            store.delete_tu(tu)
+            store.delete_file(tu)
+
+        tasks = [
+            {
+                "tu": e.file,
+                "args": e.args,
+                "args_digest": e.args_digest,
+                "source_encoding": source_encoding,
+            }
+            for e in sorted(dirty.values(), key=lambda x: x.file)
+        ]
+        if not quiet:
+            print(
+                f"cppgraph: {len(entries)} translation units, "
+                f"{len(tasks)} to index, {jobs} worker(s)",
+                file=sys.stderr,
+            )
+
+        results = _run_tasks(tasks, project, excludes, max_file_mb, jobs, libclang_path)
+
+        now = time.time()
+        written_nodes = 0
+        written_edges = 0
+        failed: list[dict[str, Any]] = []
+        store.begin()
+        try:
+            for res in results:
+                tu = os.path.normpath(res["tu"])
+                if res.get("errors") and not res.get("nodes"):
+                    # Never replace a good index with ciphertext / a broken parse.
+                    failed.append(res)
+                    continue
+                store.delete_tu(tu)
+                for node in res.get("nodes", []):
+                    store.upsert_node(node)
+                    # Only source-owned nodes need a TU mapping.  Header nodes
+                    # are seen by every including TU; mapping them all made
+                    # node_tu 200k+ rows (and the DB ~79 MB) on the Keil test.
+                    node_file = os.path.normcase(os.path.normpath(node.get("file", "")))
+                    if node_file == os.path.normcase(tu):
+                        store.add_node_tu(node["id"], tu)
+                    written_nodes += 1
+                for edge in res.get("edges", []):
+                    store.insert_edge(edge)
+                    written_edges += 1
+                for inc in res.get("includes", []):
+                    store.insert_include(inc)
+                for unresolved in res.get("unresolved", []):
+                    store.insert_unresolved(unresolved)
+
+                seen = set(res.get("files", []))
+                seen.add(tu)
+                for f in seen:
+                    st = _stat(f)
+                    if st is None:
+                        continue
+                    old = existing.get(f)
+                    if (
+                        old
+                        and int(old["size"]) == int(st.st_size)
+                        and abs(float(old["mtime"]) - float(st.st_mtime)) <= 1e-6
+                        and old["sha"]
+                    ):
+                        sha = old["sha"]
+                    else:
+                        sha = _sha256_file(f)
+                    args_digest = entry_by_file[f].args_digest if f in entry_by_file else ""
+                    store.upsert_file(
+                        f, st.st_mtime, st.st_size, sha, args_digest, now
+                    )
+            store.gc()
+            store.meta_set("indexed_at", f"{now:.0f}")
+            store.meta_set("libclang", libclang_ver)
+            store.meta_set("project", project)
+            store.meta_set("source_encoding", source_encoding)
+            store.meta_set("extraction_version", str(EXTRACTION_VERSION))
+            store.commit()
+            if force:
+                # A forced rebuild is the natural point to compact the database;
+                # incremental runs avoid the extra rewrite.
+                try:
+                    store.con.execute("VACUUM")
+                except Exception:
+                    pass
+        except Exception:
+            store.rollback()
+            raise
+
+        stats = store.stats()
+        elapsed = time.time() - started
+        summary = {
+            "project": project,
+            "db": db_path,
+            "entries": len(entries),
+            "dirty": len(tasks),
+            "failed": len(failed),
+            "elapsed": round(elapsed, 2),
+            "nodes": stats.get("nodes", 0),
+            "edges": stats.get("edges", 0),
+            "files": stats.get("files", 0),
+            "unresolved": stats.get("unresolved", 0),
+            "source_encoding": source_encoding,
+            "errors": [e for res in failed for e in res.get("errors", [])][:10],
+        }
+        if not quiet:
+            print(
+                f"cppgraph: indexed {summary['dirty']} TU in {summary['elapsed']}s; "
+                f"graph now {summary['nodes']} nodes / {summary['edges']} edges "
+                f"({summary['files']} files).",
+                file=sys.stderr,
+            )
+            for err in summary["errors"]:
+                print(f"  warning: {err}", file=sys.stderr)
+        return summary
+    finally:
+        store.close()
+
+
+def status(project: str, db_path: str | None = None) -> dict[str, Any]:
+    project = os.path.abspath(project)
+    db_path = os.path.abspath(db_path or default_db_path(project))
+    store = Store(db_path, create=False)
+    try:
+        stats = store.stats()
+        stale: list[str] = []
+        missing: list[str] = []
+        for row in store.files():
+            st = _stat(row["path"])
+            if st is None:
+                missing.append(row["path"])
+                continue
+            if (
+                int(row["size"]) != int(st.st_size)
+                or abs(float(row["mtime"]) - float(st.st_mtime)) > 1e-6
+            ):
+                stale.append(row["path"])
+        stats["stale"] = len(stale)
+        stats["missing"] = len(missing)
+        stats["stale_sample"] = stale[:10]
+        stats["missing_sample"] = missing[:10]
+        return stats
+    finally:
+        store.close()
+
+
+def watch(
+    project: str,
+    compile_db: str | None = None,
+    db_path: str | None = None,
+    jobs: int | None = None,
+    excludes: list[str] | None = None,
+    max_file_mb: float = 2.0,
+    source_encoding: str | None = None,
+    interval: float = 5.0,
+) -> None:
+    print(f"cppgraph: watching {project} every {interval:.0f}s (Ctrl+C to stop)", file=sys.stderr)
+    while True:
+        try:
+            index_project(
+                project,
+                compile_db=compile_db,
+                db_path=db_path,
+                jobs=jobs,
+                excludes=excludes,
+                max_file_mb=max_file_mb,
+                source_encoding=source_encoding,
+                quiet=True,
+            )
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:
+            print(f"cppgraph: index failed: {exc}", file=sys.stderr)
+        time.sleep(max(1.0, interval))

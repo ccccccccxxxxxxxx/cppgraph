@@ -1,0 +1,2 @@
+libclang>=16
+pytest>=8

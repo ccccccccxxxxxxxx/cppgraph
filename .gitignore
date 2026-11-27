@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.pytest-tmp*/
+.tmp-*/
+.debug-proj/
+wizard-log-*.txt
+build/
+dist/
+.cppgraph/
+.venv/
+venv/
+.mcp.json
+.claude/
+.codegraph/
+*.log

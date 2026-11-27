@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cppgraph"
+version = "0.1.4"
+description = "Compiler-accurate C++ call graph for AI assistants, running fully inside the Python process."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "libclang>=16",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+cppgraph = "cppgraph.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["cppgraph*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
