@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cppgraph"
-version = "0.1.4"
+version = "0.1.5"
 description = "Compiler-accurate C++ call graph for AI assistants, running fully inside the Python process."
 readme = "README.md"
 requires-python = ">=3.11"

@@ -10,6 +10,7 @@ from typing import Any
 
 from . import extract
 from .compdb import CompileEntry, find_compile_db, load_compile_db, select_entries
+from .extra_sources import normalize_source_sets, source_set_roots, synthesize_entries
 from .config import (
     EXTRACTION_VERSION,
     app_dir,
@@ -39,21 +40,65 @@ def _stat(path: str) -> os.stat_result | None:
         return None
 
 
-def _load_entries(project: str, compile_db: str | None, excludes: list[str]) -> list[CompileEntry]:
-    db = compile_db or find_compile_db(project)
-    if not db:
+def _load_entries(
+    project: str,
+    compile_db: str | list[str] | None,
+    excludes: list[str],
+    source_sets: list[dict[str, Any]] | None = None,
+    global_macros: dict[str, Any] | None = None,
+) -> tuple[list[CompileEntry], list[str], list[str]]:
+    dbs: list[str] = []
+    if isinstance(compile_db, (list, tuple)):
+        dbs = [str(x) for x in compile_db if x]
+    elif compile_db:
+        dbs = [str(compile_db)]
+    if not dbs:
+        found = find_compile_db(project)
+        if found:
+            dbs = [found]
+    warnings: list[str] = []
+    real: list[CompileEntry] = []
+    for db in dbs:
+        try:
+            entries = load_compile_db(db)
+            selected = select_entries(entries, project, excludes)
+            if not selected:
+                warnings.append(f"no translation units selected from {db}")
+            real.extend(selected)
+        except Exception as exc:
+            warnings.append(f"cannot read compile DB {db}: {exc}")
+    deduped: list[CompileEntry] = []
+    seen: set[str] = set()
+    for e in real:
+        key = os.path.normcase(os.path.normpath(e.file))
+        if key not in seen:
+            seen.add(key)
+            deduped.append(e)
+    real = deduped
+
+    specs = normalize_source_sets(source_sets or [], project)
+    extra, extra_warnings = synthesize_entries(
+        project,
+        real,
+        specs,
+        excludes,
+        global_macros or {},
+    )
+    warnings.extend(extra_warnings)
+    merged = list(real)
+    for e in extra:
+        key = os.path.normcase(os.path.normpath(e.file))
+        if key not in seen:
+            seen.add(key)
+            merged.append(e)
+    extra_roots = source_set_roots(project, specs)
+    if not merged:
+        detail = "\n".join(f"  - {w}" for w in warnings[:5])
         raise RuntimeError(
-            "No compile_commands.json found. Pass --compile-db, or generate one with CMake:\n"
-            "  cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
+            "No translation units selected. Pass a compile DB or configure source_sets.\n"
+            + detail
         )
-    entries = load_compile_db(db)
-    selected = select_entries(entries, project, excludes)
-    if not selected:
-        raise RuntimeError(
-            f"No translation units selected from {db}. "
-            "Check --project, --exclude, and that the database contains .c/.cpp files."
-        )
-    return selected
+    return merged, extra_roots, warnings
 
 
 def _run_tasks(
@@ -63,15 +108,16 @@ def _run_tasks(
     max_file_mb: float,
     jobs: int,
     libclang_path: str,
+    extra_roots: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     if jobs <= 1 or len(tasks) <= 1:
-        extract.init_worker(libclang_path, project, excludes, max_file_mb)
+        extract.init_worker(libclang_path, project, excludes, max_file_mb, extra_roots)
         return [extract.parse_and_extract(t) for t in tasks]
     results: list[dict[str, Any]] = []
     with ProcessPoolExecutor(
         max_workers=jobs,
         initializer=extract.init_worker,
-        initargs=(libclang_path, project, excludes, max_file_mb),
+        initargs=(libclang_path, project, excludes, max_file_mb, extra_roots),
     ) as ex:
         for res in ex.map(extract.parse_and_extract, tasks, chunksize=1):
             results.append(res)
@@ -87,6 +133,8 @@ def index_project(
     excludes: list[str] | None = None,
     max_file_mb: float = 2.0,
     source_encoding: str | None = None,
+    source_sets: list[dict[str, Any]] | None = None,
+    global_macros: dict[str, Any] | None = None,
     quiet: bool = False,
 ) -> dict[str, Any]:
     project = os.path.abspath(project)
@@ -100,7 +148,12 @@ def index_project(
     libclang_ver = libclang_version()
     started = time.time()
 
-    entries = _load_entries(project, compile_db, excludes)
+    entries, extra_roots, entry_warnings = _load_entries(
+        project, compile_db, excludes, source_sets, global_macros
+    )
+    if not quiet:
+        for warning in entry_warnings[:10]:
+            print(f"  warning: {warning}", file=sys.stderr)
     entry_by_file = {os.path.normpath(e.file): e for e in entries}
     jobs = jobs or min(max(1, os.cpu_count() or 4), 8)
 
@@ -126,6 +179,23 @@ def index_project(
                         f"({old_ver} -> {EXTRACTION_VERSION}); full reindex"
                     )
         existing = {row["path"]: row for row in store.files()}
+        selected_keys = {
+            os.path.normcase(os.path.normpath(p)) for p in entry_by_file
+        }
+        for row in list(existing.values()):
+            if not (int(row.get("synthetic", 0) or 0) or row.get("source_set")):
+                continue
+            path = row["path"]
+            if os.path.normcase(os.path.normpath(path)) in selected_keys:
+                continue
+            store.delete_tu(path)
+            if store.file_referenced(path):
+                store.set_file_synthetic(path, False, clear_args=True)
+            else:
+                store.delete_nodes_in_file(path)
+                store.delete_file(path)
+            existing.pop(path, None)
+        store.commit()
         dirty: dict[str, CompileEntry] = {}
         deleted_tus: list[str] = []
 
@@ -141,6 +211,8 @@ def index_project(
                 or int(row["size"]) != int(st.st_size)
                 or abs(float(row["mtime"]) - float(st.st_mtime)) > 1e-6
                 or (row["args_digest"] or "") != entry.args_digest
+                or int(row.get("synthetic", 0) or 0) != (1 if entry.synthetic else 0)
+                or (row.get("source_set", "") or "") != entry.source_set
             ):
                 dirty[path] = entry
 
@@ -186,6 +258,8 @@ def index_project(
                 "args": e.args,
                 "args_digest": e.args_digest,
                 "source_encoding": source_encoding,
+                "synthetic": e.synthetic,
+                "source_set": e.source_set,
             }
             for e in sorted(dirty.values(), key=lambda x: x.file)
         ]
@@ -196,7 +270,9 @@ def index_project(
                 file=sys.stderr,
             )
 
-        results = _run_tasks(tasks, project, excludes, max_file_mb, jobs, libclang_path)
+        results = _run_tasks(
+            tasks, project, excludes, max_file_mb, jobs, libclang_path, extra_roots
+        )
 
         now = time.time()
         written_nodes = 0
@@ -245,14 +321,27 @@ def index_project(
                     else:
                         sha = _sha256_file(f)
                     args_digest = entry_by_file[f].args_digest if f in entry_by_file else ""
+                    f_entry = entry_by_file.get(os.path.normpath(f))
                     store.upsert_file(
-                        f, st.st_mtime, st.st_size, sha, args_digest, now
+                        f,
+                        st.st_mtime,
+                        st.st_size,
+                        sha,
+                        args_digest,
+                        now,
+                        synthetic=bool(f_entry and f_entry.synthetic),
+                        source_set=(f_entry.source_set if f_entry else ""),
                     )
             store.gc()
             store.meta_set("indexed_at", f"{now:.0f}")
             store.meta_set("libclang", libclang_ver)
             store.meta_set("project", project)
             store.meta_set("source_encoding", source_encoding)
+            store.meta_set("source_sets", str(len(source_sets or [])))
+            store.meta_set(
+                "compile_dbs",
+                str(len(compile_db) if isinstance(compile_db, (list, tuple)) else (1 if compile_db else 0)),
+            )
             store.meta_set("extraction_version", str(EXTRACTION_VERSION))
             store.commit()
             if force:
@@ -280,6 +369,9 @@ def index_project(
             "files": stats.get("files", 0),
             "unresolved": stats.get("unresolved", 0),
             "source_encoding": source_encoding,
+            "source_sets": len(source_sets or []),
+            "synthetic": sum(1 for e in entries if e.synthetic),
+            "extra": sum(1 for e in entries if e.source_set),
             "errors": [e for res in failed for e in res.get("errors", [])][:10],
         }
         if not quiet:
@@ -331,6 +423,8 @@ def watch(
     excludes: list[str] | None = None,
     max_file_mb: float = 2.0,
     source_encoding: str | None = None,
+    source_sets: list[dict[str, Any]] | None = None,
+    global_macros: dict[str, Any] | None = None,
     interval: float = 5.0,
 ) -> None:
     print(f"cppgraph: watching {project} every {interval:.0f}s (Ctrl+C to stop)", file=sys.stderr)
@@ -344,6 +438,8 @@ def watch(
                 excludes=excludes,
                 max_file_mb=max_file_mb,
                 source_encoding=source_encoding,
+                source_sets=source_sets,
+                global_macros=global_macros,
                 quiet=True,
             )
         except KeyboardInterrupt:

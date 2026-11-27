@@ -66,13 +66,13 @@ python -m pip install -e .
 :: 开发机需要先装 libclang（用来复制原生库）
 python -m pip install libclang
 python scriptsuild_bundled_wheel.py
-:: 产物: dist\cppgraph-0.1.4-py3-none-win_amd64.whl（约 26 MB）
+:: 产物: dist\cppgraph-0.1.5-py3-none-win_amd64.whl（约 26 MB）
 ```
 
 新电脑只需要：
 
 ```cmd
-python -m pip install cppgraph-0.1.4-py3-none-win_amd64.whl
+python -m pip install cppgraph-0.1.5-py3-none-win_amd64.whl
 cppgraph -h
 ```
 
@@ -105,6 +105,11 @@ cppgraph index
 cppgraph status
 cppgraph agent --local        :: 当前项目
 cppgraph agent --global       :: 全局（固定 DB）
+
+:: 补充主 compile DB 之外的源码
+cppgraph extra add --name foo --source-dir "libs/foo/src" --include "libs/foo/include"
+cppgraph extra list
+cppgraph index
 ```
 
 `init` 会写 `<project>\.cppgraph\config.json`（compile DB、索引路径、exclude、jobs、sample）；
@@ -378,6 +383,9 @@ args = ["-m", "cppgraph.mcp_server", "--db", "<db>"]
   `node_tu`/`edges.tu` 支持按 TU 替换；`includes` 递归 CTE 找头文件依赖。
 - **MCP**：内置 stdio JSON-RPC（newline-delimited），实现 `initialize`、`tools/list`、
   `tools/call`、`ping`；无第三方依赖。
+- **补充源码集**：`cppgraph extra add` 可把主 compile DB 之外的源码纳入索引；
+  支持精确额外 compile DB、显式 profile、主工程模板、每套独立 include/define/macro；
+  项目外目录需 `--allow-external`；`status`/`files` 标记额外 TU。
 
 ## 已知限制
 

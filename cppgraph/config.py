@@ -41,6 +41,30 @@ DEFAULT_EXCLUDE_DIRS = {
     "subprojects",
 }
 
+# Explicitly selected source sets may live under vendor/third_party/external.
+# Only tool/build/cache directories are always skipped for them.
+EXTRA_SOURCE_SKIP_DIRS = {
+    ".git",
+    ".svn",
+    ".hg",
+    ".idea",
+    ".vs",
+    ".vscode",
+    ".cppgraph",
+    ".codegraph",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "env",
+    "node_modules",
+    "build",
+    "out",
+    "dist",
+    "cmake-build-debug",
+    "cmake-build-release",
+    "cmake-build-relwithdebinfo",
+}
+
 
 def project_root(path: str | os.PathLike[str]) -> str:
     return os.path.abspath(os.fspath(path))
