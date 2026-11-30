@@ -207,13 +207,13 @@ cppgraph --version
 ```cmd
 python -m pip install libclang
 python scriptsuild_bundled_wheel.py
-:: dist\cppgraph-0.1.5-py3-none-win_amd64.whl（约 26 MB）
+:: dist\cppgraph-0.2.0-py3-none-win_amd64.whl（约 26 MB）
 ```
 
 新电脑：
 
 ```cmd
-python -m pip install cppgraph-0.1.5-py3-none-win_amd64.whl
+python -m pip install cppgraph-0.2.0-py3-none-win_amd64.whl
 cppgraph -h
 ```
 
@@ -850,6 +850,45 @@ cppgraph unresolved --tu HARDWARE/RS422/rs422.c     :: 相对 TU
 
 ---
 
+### 5.14 `dataflow`：变量定义/赋值/使用链
+
+```cmd
+cppgraph dataflow local --function bump --depth 2
+cppgraph dataflow A::x --depth 3
+cppgraph dataflow g_total --depth 2
+```
+
+输出包括：
+
+- `Timeline`：按源码顺序列出 declare/init/write/read/readwrite/address/arg/return；
+- `Sources`：哪些变量/字面量/调用返回值流入了这个变量；
+- `Outgoing`：这个变量流向了哪些变量/字段/参数/返回值；
+- `Upstream` / `Downstream`：按 `--depth` 展开变量链。
+
+支持：
+
+- 局部变量、参数、全局变量、结构体/类字段；
+- 直接调用的实参 → 形参、return → 调用者赋值（`[inferred]`）；
+- 字面量/表达式来源（例如 `literal/expr 3 -> bump::x`）；
+- 地址/解引用事件；`*p` 会标 `[unresolved pointee]`。
+
+限制：
+
+- 静态源码顺序，不是执行顺序；不做 CFG/reaching definitions；
+- 不做 points-to/alias；`p=&x; *p=5` 不会推出 `x=5`；
+- 只展开直接调用；虚函数/函数指针/回调不展开；
+- 字段按类符号聚合，不区分具体对象实例；
+- 宏、模板、动态派发近似；
+- dataflow 需要额外 AST 遍历，大项目索引会变慢；7 寸屏 80 TU 约 48 秒。
+
+```text
+note: static source-order references, not execution order; no CFG/reaching-definition analysis.
+note: pointer/alias analysis is not performed; *p and indirect pointees are marked unresolved.
+note: cross-function flows are limited to direct calls.
+```
+
+---
+
 ## 6. 典型工作流
 
 ### 6.1 做一次代码评审（读改动 + 看链路）
@@ -1023,7 +1062,7 @@ python -m cppgraph.mcp_server --db D:\proj\.cppgraph\graph.db
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cppgraph_path","arguments":{"from":"main","to":"SomeFunction"}}}
 ```
 
-应分别看到 initialize 结果、13 个工具、路径文本。
+应分别看到 initialize 结果、14 个工具、路径文本。
 
 ### 7.7 MCP 工具速查
 
@@ -1041,6 +1080,7 @@ python -m cppgraph.mcp_server --db D:\proj\.cppgraph\graph.db
 | `cppgraph_affected` | `files`（可选数组）, `tests_only` |
 | `cppgraph_cycles` | `limit` |
 | `cppgraph_unresolved` | `limit`, `tu`, `file` |
+| `cppgraph_dataflow` | `variable`, `function`, `depth`, `limit` |
 | `cppgraph_status` | 无 |
 
 给 AI 的提示词示例：
@@ -1160,7 +1200,7 @@ python -m pytest -q --basetemp .pytest-tmp
 1. **已启动的 MCP 服务进程不会加载新代码**。升级 wheel/源码后，必须重启 Claude Code、
    Codex、dsh，或结束旧的 `cppgraph.mcp_server` 进程。
 2. **旧索引没有新的 `registers` 边**。`cppgraph status` 的 `edges` 里没有 `registers`，
-   说明索引还是旧的；运行 `cppgraph index`（0.1.5 会检测 extraction 版本变化，如 1/2→3，并自动全量重建）
+   说明索引还是旧的；运行 `cppgraph index`（0.2.0 会检测 extraction 版本变化，如 1/2→3，并自动全量重建）
    或 `cppgraph index --force`。
 3. 确认实际使用的是哪个包：
 
@@ -1169,7 +1209,7 @@ python -c "import cppgraph; print(cppgraph.__version__, cppgraph.__file__)"
 cppgraph status
 ```
 
-期望看到 `0.1.5`、`cppgraph: 0.1.5`，以及 `{'calls': ..., 'registers': ...}`。
+期望看到 `0.2.0`、`cppgraph: 0.2.0`，以及 `{'calls': ..., 'registers': ...}`。
 
 查找旧 MCP 进程（Windows）：
 
@@ -1251,6 +1291,8 @@ python -m cppgraph implementations SYMBOL [--project P] [--db DB]
 python -m cppgraph affected [FILES...] [--tests-only] [--project P] [--db DB]
 python -m cppgraph cycles   [--limit N] [--project P] [--db DB]
 python -m cppgraph unresolved [--limit N] [--tu TU] [--file FILE] [--project P] [--db DB]
+python -m cppgraph dataflow VARIABLE [--function FUNC] [--depth N] [--limit N]
+                           [--project P] [--db DB]
 python -m cppgraph context QUERY [--max-files N] [--max-tokens N] [--project P] [--db DB]
 python -m cppgraph explore QUERY... [--max-files N] [--max-tokens N] [--project P] [--db DB]
                            (alias of context; takes multiple words)

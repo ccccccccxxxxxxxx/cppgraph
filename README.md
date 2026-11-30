@@ -36,6 +36,7 @@
 | `cppgraph_affected` | 改文件影响的测试/依赖/TU（include 图 + 测试路径启发式） |
 | `cppgraph_cycles` | 头文件循环包含 |
 | `cppgraph_unresolved` | 列出无法解析目标的调用点（file:line + TU），审计用 |
+| `cppgraph_dataflow` | 变量定义/初始化/赋值/使用链，含直接调用参数/返回值；静态近似 |
 | `cppgraph_status` | 索引状态与待同步文件 |
 
 CLI 同名命令均可直接使用。
@@ -47,6 +48,9 @@ CLI 同名命令均可直接使用。
 > `[decl]` 并提示检查 compile DB；`call_tree` 受 `--max-nodes` / `--max-children`
 > 限制，截断会明确写出“not exhaustive”，完整下游请用 `cppgraph_callees --depth N`。
 > 无法解析的调用用 `cppgraph unresolved` 审计。
+> 变量来源链用 `cppgraph dataflow VARIABLE`（同名局部变量加 `--function`）。
+> 它是静态源码顺序引用链，不是 CFG/reaching-definition/alias 分析；`*p` 会标
+> `[unresolved pointee]`。
 > `cppgraph_path` 也会遍历 `[registered]` 边（与 callers/call_tree/impact 一致），
 > 因此“任务入口 → 业务函数”的链路可以直接查；输出会标 `[registered]`。
 
@@ -66,13 +70,13 @@ python -m pip install -e .
 :: 开发机需要先装 libclang（用来复制原生库）
 python -m pip install libclang
 python scriptsuild_bundled_wheel.py
-:: 产物: dist\cppgraph-0.1.5-py3-none-win_amd64.whl（约 26 MB）
+:: 产物: dist\cppgraph-0.2.0-py3-none-win_amd64.whl（约 26 MB）
 ```
 
 新电脑只需要：
 
 ```cmd
-python -m pip install cppgraph-0.1.5-py3-none-win_amd64.whl
+python -m pip install cppgraph-0.2.0-py3-none-win_amd64.whl
 cppgraph -h
 ```
 

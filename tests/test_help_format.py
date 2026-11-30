@@ -21,6 +21,7 @@ def test_top_level_help_format():
     assert "cppgraph path main send_data" in out
     assert "Supplemental sources:" in out
     assert "cppgraph extra add" in out
+    assert "cppgraph dataflow" in out
 
 
 def _help(command):

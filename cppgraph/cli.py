@@ -581,6 +581,13 @@ def cmd_node(args: argparse.Namespace) -> int:
     return _with_query(args, lambda q: q.node(args.symbol))
 
 
+def cmd_dataflow(args: argparse.Namespace) -> int:
+    return _with_query(
+        args,
+        lambda q: q.dataflow(args.variable, args.function, args.depth, args.limit),
+    )
+
+
 def cmd_cycles(args: argparse.Namespace) -> int:
     q = Query(_find_db(args), project=getattr(args, "project", None))
     try:
@@ -690,6 +697,7 @@ Supplemental sources:
   cppgraph callers send_data --depth 2
   cppgraph node --file USER/main.c --start 1 --end 120
   cppgraph unresolved --file rs422.c
+  cppgraph dataflow local --function bump --depth 2
   cppgraph extra add --name foo --source-dir libs/foo/src --include libs/foo/include
   cppgraph agent --local
 
@@ -808,6 +816,32 @@ Run `cppgraph <subcommand> -h` for subcommand-specific options.""",
     pn.add_argument("--project", default=None)
     pn.add_argument("--db", default=None)
     pn.set_defaults(func=cmd_node)
+
+    pdf = sub.add_parser(
+        "dataflow",
+        help="Trace a variable's static declare/init/read/write chain",
+        description=(
+            "Trace a variable's static definition, initialization, writes, reads, "
+            "and direct-call argument/return flows.\n\n"
+            "Tracks locals, parameters, globals, and fields. Source ordering is static, "
+            "not execution order; pointers/aliases, virtual dispatch, macros and templates "
+            "are approximate or unresolved."
+        ),
+        epilog="""Examples:
+  cppgraph dataflow local --function bump --depth 2
+  cppgraph dataflow A::x --depth 3
+  cppgraph dataflow g_total --depth 2
+  cppgraph dataflow v --function main --limit 100
+""",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    pdf.add_argument("variable")
+    pdf.add_argument("--function", default=None, help="Disambiguate a local/parameter by owner function")
+    pdf.add_argument("--depth", type=int, default=1, help="Flow hops to follow upstream/downstream (0 = timeline only)")
+    pdf.add_argument("--limit", type=int, default=50, help="Max timeline/flow entries (0 = all)")
+    pdf.add_argument("--project", default=None)
+    pdf.add_argument("--db", default=None)
+    pdf.set_defaults(func=cmd_dataflow)
 
     for name, help_text in (("callers", "Who calls a symbol"), ("callees", "What a symbol calls")):
         sp = sub.add_parser(name, help=help_text)

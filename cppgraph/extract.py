@@ -347,6 +347,8 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
         "edges": [],
         "includes": [],
         "unresolved": [],
+        "variable_events": [],
+        "variable_flows": [],
         "files": [],
         "errors": [],
         "error_count": 0,
@@ -735,6 +737,14 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
         result["files"] = sorted(seen_files)
         result["errors"] = errors
         result["error_count"] = error_count
+        try:
+            from .dataflow_extract import extract_dataflow
+
+            result["variable_events"], result["variable_flows"] = extract_dataflow(
+                tu, tu_path, _PROJECT, _EXCLUDES
+            )
+        except Exception as exc:  # dataflow must not break call-graph extraction
+            result["errors"].append(f"dataflow extraction failed: {type(exc).__name__}: {exc}")
     except Exception as exc:  # never let one TU kill the batch
         result["errors"].append(f"{type(exc).__name__}: {exc}")
         result["error_count"] = 1

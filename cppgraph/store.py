@@ -70,6 +70,47 @@ CREATE TABLE IF NOT EXISTS files(
   source_set  TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS variable_events(
+  var        TEXT NOT NULL,
+  name       TEXT NOT NULL,
+  qualified  TEXT NOT NULL DEFAULT '',
+  scope      TEXT NOT NULL DEFAULT '',
+  kind       TEXT NOT NULL,
+  func       TEXT NOT NULL DEFAULT '',
+  cls        TEXT NOT NULL DEFAULT '',
+  file       TEXT NOT NULL DEFAULT '',
+  line       INTEGER NOT NULL DEFAULT 0,
+  col        INTEGER NOT NULL DEFAULT 0,
+  is_def     INTEGER NOT NULL DEFAULT 0,
+  expr       TEXT NOT NULL DEFAULT '',
+  confidence REAL NOT NULL DEFAULT 1.0,
+  tu         TEXT NOT NULL DEFAULT '',
+  UNIQUE(var, kind, file, line, col, tu)
+);
+CREATE INDEX IF NOT EXISTS ix_ve_var ON variable_events(var, line);
+CREATE INDEX IF NOT EXISTS ix_ve_func ON variable_events(func, line);
+CREATE INDEX IF NOT EXISTS ix_ve_name ON variable_events(name);
+CREATE INDEX IF NOT EXISTS ix_ve_qualified ON variable_events(qualified);
+CREATE INDEX IF NOT EXISTS ix_ve_tu ON variable_events(tu);
+
+CREATE TABLE IF NOT EXISTS variable_flows(
+  src        TEXT NOT NULL,
+  dst        TEXT NOT NULL,
+  src_name   TEXT NOT NULL DEFAULT '',
+  dst_name   TEXT NOT NULL DEFAULT '',
+  kind       TEXT NOT NULL,
+  file       TEXT NOT NULL DEFAULT '',
+  line       INTEGER NOT NULL DEFAULT 0,
+  col        INTEGER NOT NULL DEFAULT 0,
+  confidence REAL NOT NULL DEFAULT 1.0,
+  tu         TEXT NOT NULL DEFAULT '',
+  UNIQUE(src, dst, kind, file, line, col, tu)
+);
+CREATE INDEX IF NOT EXISTS ix_vf_src ON variable_flows(src, line);
+CREATE INDEX IF NOT EXISTS ix_vf_dst ON variable_flows(dst, line);
+CREATE INDEX IF NOT EXISTS ix_vf_kind ON variable_flows(kind);
+CREATE INDEX IF NOT EXISTS ix_vf_tu ON variable_flows(tu);
+
 CREATE TABLE IF NOT EXISTS node_tu(
   node_id TEXT NOT NULL,
   tu      TEXT NOT NULL,
@@ -316,6 +357,8 @@ class Store:
             self.con.execute("DELETE FROM edges WHERE tu=?", (tu,))
             self.con.execute("DELETE FROM includes WHERE tu=?", (tu,))
             self.con.execute("DELETE FROM unresolved_calls WHERE tu=?", (tu,))
+            self.con.execute("DELETE FROM variable_events WHERE tu=?", (tu,))
+            self.con.execute("DELETE FROM variable_flows WHERE tu=?", (tu,))
             self.con.execute("DELETE FROM node_tu WHERE tu=?", (tu,))
 
     def upsert_file(
@@ -406,6 +449,157 @@ class Store:
                     (1 if synthetic else 0, os.path.normpath(path)),
                 )
 
+    def insert_variable_events(self, recs: Iterable[dict[str, Any]]) -> None:
+        self._require_write()
+        rows = [
+            (
+                r["var"], r.get("name", ""), r.get("qualified", ""), r.get("scope", ""),
+                r.get("kind", ""), r.get("func", ""), r.get("cls", ""),
+                r.get("file", ""), _clamp_int(r.get("line")), _clamp_int(r.get("col")),
+                _clamp_int(r.get("is_def")), r.get("expr", ""),
+                float(r.get("confidence", 1.0)), r.get("tu", ""),
+            )
+            for r in recs
+        ]
+        if not rows:
+            return
+        with self._lock:
+            self.con.executemany(
+                "INSERT OR IGNORE INTO variable_events"
+                "(var,name,qualified,scope,kind,func,cls,file,line,col,is_def,expr,confidence,tu)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                rows,
+            )
+
+    def insert_variable_flows(self, recs: Iterable[dict[str, Any]]) -> None:
+        self._require_write()
+        rows = [
+            (
+                r["src"], r["dst"], r.get("src_name", ""), r.get("dst_name", ""),
+                r.get("kind", ""), r.get("file", ""), _clamp_int(r.get("line")),
+                _clamp_int(r.get("col")), float(r.get("confidence", 1.0)),
+                r.get("tu", ""),
+            )
+            for r in recs
+        ]
+        if not rows:
+            return
+        with self._lock:
+            self.con.executemany(
+                "INSERT OR IGNORE INTO variable_flows"
+                "(src,dst,src_name,dst_name,kind,file,line,col,confidence,tu)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                rows,
+            )
+
+    def _has_table(self, table: str) -> bool:
+        row = self.con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone()
+        return row is not None
+
+    def variable_events_for(self, var: str, limit: int = 200) -> list[dict[str, Any]]:
+        if not self._has_table("variable_events"):
+            return []
+        sql = (
+            "SELECT var,name,qualified,scope,kind,func,cls,file,line,col,is_def,expr,"
+            "confidence,tu FROM variable_events WHERE var=? "
+            "ORDER BY file,line,col,kind"
+        )
+        params: list[Any] = [var]
+        if limit:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        seen: set[tuple[Any, ...]] = set()
+        out: list[dict[str, Any]] = []
+        for r in self._rows(sql, params):
+            key = (r["var"], r["kind"], r["file"], r["line"], r["col"])
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(dict(r))
+        return out
+
+    def variable_flows_for(
+        self, var: str, direction: str = "both", limit: int = 500
+    ) -> list[dict[str, Any]]:
+        if not self._has_table("variable_flows"):
+            return []
+        where = {
+            "up": "dst=?",
+            "down": "src=?",
+            "both": "(src=? OR dst=?)",
+        }.get(direction, "(src=? OR dst=?)")
+        params: list[Any] = [var] if direction in {"up", "down"} else [var, var]
+        sql = (
+            "SELECT src,dst,src_name,dst_name,kind,file,line,col,confidence,tu "
+            f"FROM variable_flows WHERE {where} ORDER BY file,line,col,kind"
+        )
+        if limit:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        seen: set[tuple[Any, ...]] = set()
+        out: list[dict[str, Any]] = []
+        for r in self._rows(sql, params):
+            key = (r["src"], r["dst"], r["kind"], r["file"], r["line"], r["col"])
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(dict(r))
+        return out
+
+    def resolve_variable(
+        self, text: str, function: str | None = None, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        if not self._has_table("variable_events"):
+            return []
+        raw = (text or "").strip()
+        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+            raw = raw[1:-1]
+        if not raw:
+            return []
+        name = raw.split("::")[-1]
+        func_ids: set[str] = set()
+        if function:
+            funcs = self.resolve(function, limit=20)
+            func_ids = {f["id"] for f in funcs}
+            if not func_ids:
+                return []
+        sql = (
+            "SELECT var, MIN(name) name, MIN(qualified) qualified, MIN(scope) scope, "
+            "MIN(func) func, MIN(cls) cls, MIN(file) file, MIN(line) line, "
+            "MIN(col) col, MAX(is_def) is_def, COUNT(*) events "
+            "FROM variable_events WHERE (name=? OR qualified=? OR qualified LIKE ?) "
+        )
+        params: list[Any] = [name, raw, "%::" + raw]
+        if func_ids:
+            ph = ",".join("?" for _ in func_ids)
+            sql += f" AND func IN ({ph})"
+            params.extend(sorted(func_ids))
+        sql += " GROUP BY var ORDER BY is_def DESC, events DESC, qualified LIMIT ?"
+        params.append(int(limit))
+        out = [dict(r) for r in self._rows(sql, params)]
+        # Reorder to prefer exact qualified/name.
+        out.sort(
+            key=lambda r: (
+                0 if r.get("qualified") == raw else 1,
+                0 if r.get("name") == name else 1,
+                0 if r.get("is_def") else 1,
+                -int(r.get("events") or 0),
+            )
+        )
+        return out[:limit]
+
+    def variable_label(self, var: str, events: list[dict[str, Any]] | None = None) -> str:
+        if var.startswith("r:"):
+            return "<return>"
+        if var.startswith("expr:"):
+            return var
+        if events:
+            e = events[0]
+            return e.get("qualified") or e.get("name") or var
+        return var
+
     def delete_file(self, path: str) -> None:
         self._require_write()
         with self._lock:
@@ -434,6 +628,14 @@ class Store:
                 "DELETE FROM edges WHERE src NOT IN (SELECT id FROM nodes) "
                 "OR dst NOT IN (SELECT id FROM nodes)"
             )
+            if self._has_table("variable_events"):
+                self.con.execute(
+                    "DELETE FROM variable_events WHERE tu NOT IN (SELECT path FROM files)"
+                )
+            if self._has_table("variable_flows"):
+                self.con.execute(
+                    "DELETE FROM variable_flows WHERE tu NOT IN (SELECT path FROM files)"
+                )
 
     # ------------------------------------------------------------------ reads
     def _rows(self, sql: str, params: Iterable[Any] = ()) -> list[sqlite3.Row]:
@@ -480,7 +682,9 @@ class Store:
         return [dict(r) for r in rows]
 
     def resolve(self, text: str, limit: int = 10) -> list[dict[str, Any]]:
-        raw = (text or "").strip().strip("\"'")
+        raw = (text or "").strip()
+        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+            raw = raw[1:-1]
         if not raw:
             return []
         raw = re.sub(r"\s*\(.*\)\s*$", "", raw).strip()  # Foo::bar(int)
@@ -845,6 +1049,26 @@ class Store:
         else:
             out["synthetic_tus"] = 0
             out["source_sets"] = []
+        if self._has_table("variable_events"):
+            out["variable_events"] = self.con.execute(
+                "SELECT COUNT(*) FROM variable_events"
+            ).fetchone()[0]
+            out["variables"] = self.con.execute(
+                "SELECT COUNT(DISTINCT var) FROM variable_events"
+            ).fetchone()[0]
+            out["variable_unresolved"] = self.con.execute(
+                "SELECT COUNT(*) FROM variable_events WHERE kind='unresolved'"
+            ).fetchone()[0]
+        else:
+            out["variable_events"] = 0
+            out["variables"] = 0
+            out["variable_unresolved"] = 0
+        if self._has_table("variable_flows"):
+            out["variable_flows"] = self.con.execute(
+                "SELECT COUNT(*) FROM variable_flows"
+            ).fetchone()[0]
+        else:
+            out["variable_flows"] = 0
         for key in ("indexed_at", "libclang", "project", "extraction_version", "source_encoding"):
             val = self.meta_get(key)
             if val is not None:

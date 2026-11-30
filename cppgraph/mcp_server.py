@@ -195,6 +195,26 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "cppgraph_dataflow",
+        "description": (
+            "Trace a variable's static declaration, initialization, writes, reads, and "
+            "direct-call argument/return flows. Tracks locals, parameters, globals, and "
+            "fields. Static source order only: no CFG/reaching definitions/points-to; "
+            "pointer pointees, virtual dispatch, macros and templates are approximate or "
+            "unresolved. Use 'function' to disambiguate same-named locals/parameters."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "variable": {"type": "string", "description": "Variable name, qualified name, or field (e.g. A::x)."},
+                "function": {"type": "string", "description": "Owner function for ambiguous locals/parameters."},
+                "depth": {"type": "integer", "default": 1, "minimum": 0, "maximum": 8},
+                "limit": {"type": "integer", "default": 50, "minimum": 1, "maximum": 500},
+            },
+            "required": ["variable"],
+        },
+    },
+    {
         "name": "cppgraph_status",
         "description": "Index freshness: symbol/edge counts, libclang version, stale files.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -316,6 +336,17 @@ def call_tool(q: Query, name: str, args: dict[str, Any]) -> str:
             _as_int(args.get("max_files"), 6, 1, 20),
             _as_int(args.get("max_tokens"), 12000, 1000, 60000),
         )
+    if name == "cppgraph_dataflow":
+        variable = str(args.get("variable", "")).strip()
+        if not variable:
+            return "cppgraph_dataflow needs a non-empty 'variable' argument."
+        function = str(args.get("function", "")).strip() or None
+        return q.dataflow(
+            variable,
+            function,
+            _as_int(args.get("depth"), 1, 0, 8),
+            _as_int(args.get("limit"), 50, 1, 500),
+        )
     if name == "cppgraph_status":
         return q.status()
     if name == "cppgraph_unresolved":
@@ -363,7 +394,9 @@ def _handle(q: Query, msg: dict[str, Any]) -> dict[str, Any] | None:
                         "is a valid answer, not an error. Callback/task edges are "
                         "tagged [registered]. Truncated trees say so; use "
                         "cppgraph_callees for a flat list. Use cppgraph_unresolved "
-                        "to audit unresolved call sites."
+                        "to audit unresolved call sites. Use cppgraph_dataflow for a "
+                        "variable's static definition/assignment/use chain; it is not "
+                        "a CFG or alias analysis, and pointer pointees are unresolved."
                     ),
                 },
             }

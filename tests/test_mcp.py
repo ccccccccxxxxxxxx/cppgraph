@@ -56,6 +56,7 @@ def test_mcp_handshake_and_path(tmp_path):
         assert "cppgraph_path" in names
         assert "cppgraph_callers" in names
         assert "cppgraph_unresolved" in names
+        assert "cppgraph_dataflow" in names
 
         _send(
             proc,

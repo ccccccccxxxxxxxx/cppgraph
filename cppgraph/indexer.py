@@ -303,6 +303,8 @@ def index_project(
                     store.insert_include(inc)
                 for unresolved in res.get("unresolved", []):
                     store.insert_unresolved(unresolved)
+                store.insert_variable_events(res.get("variable_events", []))
+                store.insert_variable_flows(res.get("variable_flows", []))
 
                 seen = set(res.get("files", []))
                 seen.add(tu)
@@ -368,6 +370,9 @@ def index_project(
             "edges": stats.get("edges", 0),
             "files": stats.get("files", 0),
             "unresolved": stats.get("unresolved", 0),
+            "variable_events": stats.get("variable_events", 0),
+            "variable_flows": stats.get("variable_flows", 0),
+            "variables": stats.get("variables", 0),
             "source_encoding": source_encoding,
             "source_sets": len(source_sets or []),
             "synthetic": sum(1 for e in entries if e.synthetic),
