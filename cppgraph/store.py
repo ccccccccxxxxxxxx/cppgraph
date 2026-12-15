@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
@@ -111,12 +112,34 @@ CREATE INDEX IF NOT EXISTS ix_vf_dst ON variable_flows(dst, line);
 CREATE INDEX IF NOT EXISTS ix_vf_kind ON variable_flows(kind);
 CREATE INDEX IF NOT EXISTS ix_vf_tu ON variable_flows(tu);
 
-CREATE TABLE IF NOT EXISTS node_tu(
-  node_id TEXT NOT NULL,
-  tu      TEXT NOT NULL,
-  PRIMARY KEY(node_id, tu)
+CREATE TABLE IF NOT EXISTS translation_units(
+  id INTEGER PRIMARY KEY,
+  path TEXT NOT NULL UNIQUE,
+  state TEXT NOT NULL,
+  diagnostics TEXT NOT NULL DEFAULT '[]'
 );
-CREATE INDEX IF NOT EXISTS ix_node_tu_tu ON node_tu(tu);
+
+-- Intern identical header records across TUs. Both sides of the many-to-many
+-- relation are integers, so long paths and USRs are not repeated per include.
+CREATE TABLE IF NOT EXISTS node_variants(
+  id INTEGER PRIMARY KEY,
+  node_id TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  UNIQUE(node_id, payload)
+);
+CREATE TABLE IF NOT EXISTS node_owners(
+  unit INTEGER NOT NULL REFERENCES translation_units(id) ON DELETE CASCADE,
+  variant INTEGER NOT NULL REFERENCES node_variants(id),
+  PRIMARY KEY(unit, variant)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ix_owner_variant ON node_owners(variant);
+
+-- Clang no longer reports an include edge while its target is missing.
+CREATE TABLE IF NOT EXISTS missing_headers(
+  tu TEXT NOT NULL REFERENCES translation_units(path) ON DELETE CASCADE,
+  path TEXT NOT NULL,
+  PRIMARY KEY(tu,path)
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS meta(
   key   TEXT PRIMARY KEY,
@@ -199,29 +222,11 @@ class Store:
                 self.con.execute(
                     "ALTER TABLE files ADD COLUMN source_set TEXT NOT NULL DEFAULT ''"
                 )
-            # Older indexes mapped every header node to every TU that included
-            # it.  Keep only source-owned mappings; header nodes are retained by
-            # gc() through file existence instead.
-            if self.meta_get("node_tu_compact") != "1":
-                self.con.execute(
-                    """
-                    DELETE FROM node_tu
-                    WHERE NOT EXISTS (
-                      SELECT 1 FROM nodes n
-                      WHERE n.id = node_tu.node_id
-                        AND n.file = node_tu.tu COLLATE NOCASE
-                    )
-                    """
-                )
-                self.con.execute(
-                    "INSERT INTO meta(key,value) VALUES('node_tu_compact','1') "
-                    "ON CONFLICT(key) DO UPDATE SET value='1'"
-                )
-                self.con.commit()
+            self.con.execute("CREATE TEMP TABLE changed_nodes(id TEXT PRIMARY KEY)")
         else:
             if not os.path.isfile(self.db_path):
                 raise FileNotFoundError(f"index not found: {self.db_path}")
-            uri = "file:" + Path(self.db_path).as_posix() + "?mode=ro"
+            uri = Path(self.db_path).as_uri() + "?mode=ro"
             self.con = sqlite3.connect(uri, uri=True, timeout=60, check_same_thread=False)
             self.con.row_factory = sqlite3.Row
             self.con.execute("PRAGMA query_only=ON")
@@ -344,12 +349,30 @@ class Store:
                 ),
             )
 
-    def add_node_tu(self, node_id: str, tu: str) -> None:
-        self._require_write()
-        with self._lock:
-            self.con.execute(
-                "INSERT OR IGNORE INTO node_tu(node_id,tu) VALUES(?,?)", (node_id, tu)
-            )
+    def record_unit(self, tu: str, state: str, errors: list[str]) -> None:
+        # A failed parse updates diagnostics only, retaining the previous graph.
+        self.con.execute(
+            "INSERT INTO translation_units(path,state,diagnostics) VALUES(?,?,?) "
+            "ON CONFLICT(path) DO UPDATE SET state=excluded.state, diagnostics=excluded.diagnostics",
+            (tu, state, json.dumps(errors)),
+        )
+
+    def add_unit_nodes(self, tu: str, nodes: list[dict[str, Any]]) -> None:
+        unit = self.con.execute(
+            "SELECT id FROM translation_units WHERE path=?", (tu,)
+        ).fetchone()[0]
+        rows = [(n["id"], json.dumps(n, sort_keys=True, separators=(",", ":"))) for n in nodes]
+        self.con.executemany(
+            "INSERT OR IGNORE INTO node_variants(node_id,payload) VALUES(?,?)", rows
+        )
+        self.con.executemany(
+            "INSERT INTO node_owners(unit,variant) "
+            "SELECT ?,id FROM node_variants WHERE node_id=? AND payload=?",
+            ((unit, nid, payload) for nid, payload in rows),
+        )
+        self.con.executemany(
+            "INSERT OR IGNORE INTO changed_nodes VALUES(?)", ((nid,) for nid, _ in rows)
+        )
 
     def delete_tu(self, tu: str) -> None:
         self._require_write()
@@ -359,7 +382,12 @@ class Store:
             self.con.execute("DELETE FROM unresolved_calls WHERE tu=?", (tu,))
             self.con.execute("DELETE FROM variable_events WHERE tu=?", (tu,))
             self.con.execute("DELETE FROM variable_flows WHERE tu=?", (tu,))
-            self.con.execute("DELETE FROM node_tu WHERE tu=?", (tu,))
+            self.con.execute(
+                "INSERT OR IGNORE INTO changed_nodes "
+                "SELECT v.node_id FROM translation_units t JOIN node_owners o ON o.unit=t.id "
+                "JOIN node_variants v ON v.id=o.variant WHERE t.path=?", (tu,)
+            )
+            self.con.execute("DELETE FROM translation_units WHERE path=?", (tu,))
 
     def upsert_file(
         self,
@@ -418,20 +446,6 @@ class Store:
             os.path.normcase(os.path.normpath(r[0]))
             for r in self._rows("SELECT path FROM files WHERE synthetic=1")
         }
-
-    def file_referenced(self, path: str) -> bool:
-        rows = self._rows(
-            "SELECT 1 FROM includes WHERE dst_file=? LIMIT 1",
-            (os.path.normpath(path),),
-        )
-        return bool(rows)
-
-    def delete_nodes_in_file(self, path: str) -> None:
-        self._require_write()
-        with self._lock:
-            self.con.execute(
-                "DELETE FROM nodes WHERE file=?", (os.path.normpath(path),)
-            )
 
     def set_file_synthetic(
         self, path: str, synthetic: bool, clear_args: bool = False
@@ -605,37 +619,42 @@ class Store:
         with self._lock:
             self.con.execute("DELETE FROM files WHERE path=?", (os.path.normpath(path),))
 
+    def reset_legacy_graph(self) -> None:
+        # Legacy node_tu omitted shared declarations and cannot be backfilled.
+        for table in ("edges", "includes", "unresolved_calls", "variable_events",
+                      "variable_flows", "translation_units", "node_variants", "nodes", "files"):
+            self.con.execute(f"DELETE FROM {table}")
+        self.con.execute("DROP TABLE IF EXISTS node_tu")
+
     def gc(self) -> None:
         self._require_write()
         with self._lock:
-            # Header nodes are intentionally not mapped to every TU.  A node is
-            # stale when its file has been deleted; nodes removed from a file
-            # that still exists are simply overwritten by the next parse.
-            rows = self.con.execute("SELECT id, file FROM nodes").fetchall()
-            dead = [
-                r["id"]
-                for r in rows
-                if not r["file"] or not os.path.isfile(r["file"])
-            ]
-            if dead:
-                self.con.executemany(
-                    "DELETE FROM nodes WHERE id=?", [(nid,) for nid in dead]
-                )
+            # Recompute affected USRs from their surviving declarations and
+            # definitions in the same order as a fresh, path-sorted index.
             self.con.execute(
-                "DELETE FROM node_tu WHERE node_id NOT IN (SELECT id FROM nodes)"
+                "DELETE FROM node_variants WHERE node_id IN (SELECT id FROM changed_nodes) "
+                "AND NOT EXISTS (SELECT 1 FROM node_owners WHERE variant=node_variants.id)"
             )
+            self.con.execute("DELETE FROM nodes WHERE id IN (SELECT id FROM changed_nodes)")
+            for row in self.con.execute("""
+                SELECT v.payload FROM changed_nodes c
+                JOIN node_variants v ON v.node_id=c.id
+                JOIN node_owners o ON o.variant=v.id
+                JOIN translation_units t ON t.id=o.unit
+                GROUP BY v.id ORDER BY MAX(t.path)
+            """):
+                self.upsert_node(json.loads(row[0]))
+            self.con.execute("DELETE FROM changed_nodes")
             self.con.execute(
                 "DELETE FROM edges WHERE src NOT IN (SELECT id FROM nodes) "
                 "OR dst NOT IN (SELECT id FROM nodes)"
             )
-            if self._has_table("variable_events"):
-                self.con.execute(
-                    "DELETE FROM variable_events WHERE tu NOT IN (SELECT path FROM files)"
+            self.con.execute("""
+                DELETE FROM files WHERE path NOT IN (
+                    SELECT path FROM translation_units UNION SELECT dst_file FROM includes
+                    UNION SELECT src_file FROM includes UNION SELECT file FROM nodes
                 )
-            if self._has_table("variable_flows"):
-                self.con.execute(
-                    "DELETE FROM variable_flows WHERE tu NOT IN (SELECT path FROM files)"
-                )
+            """)
 
     # ------------------------------------------------------------------ reads
     def _rows(self, sql: str, params: Iterable[Any] = ()) -> list[sqlite3.Row]:
@@ -1017,9 +1036,24 @@ class Store:
         out["nodes"] = self.con.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
         out["edges"] = self.con.execute("SELECT COUNT(*) FROM edges").fetchone()[0]
         out["files"] = self.con.execute("SELECT COUNT(*) FROM files").fetchone()[0]
-        out["tus"] = self.con.execute(
-            "SELECT COUNT(DISTINCT tu) FROM node_tu"
-        ).fetchone()[0]
+        if self.meta_get("unit_ownership") == "1":
+            counts = dict(self.con.execute(
+                "SELECT state,COUNT(*) FROM translation_units GROUP BY state"
+            ))
+            out["tus"] = sum(counts.values())
+            for state in ("success", "partial", "failed"):
+                out[state] = counts.get(state, 0)
+            out["errors"] = [
+                f"{path}: {error}"
+                for path, errors in self.con.execute(
+                    "SELECT path,diagnostics FROM translation_units WHERE state!='success' "
+                    "ORDER BY state,path LIMIT 10"
+                ) for error in json.loads(errors)
+            ][:10]
+        elif self._has_table("node_tu"):
+            out["tus"] = self.con.execute("SELECT COUNT(DISTINCT tu) FROM node_tu").fetchone()[0]
+        else:
+            out["tus"] = 0
         out["edge_kinds"] = {
             r[0]: r[1]
             for r in self.con.execute(

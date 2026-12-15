@@ -208,7 +208,17 @@ def test_cleanup_when_source_set_removed(tmp_path):
     db = _index(proj, None)
     q = Query(str(db), project=str(proj))
     try:
-        assert "No symbols" in q.search("foo")
+        # main.c still includes foo.h, so a clean build keeps its declaration.
+        result = q.search("foo")
+        assert "foo.h:1" in result and "[decl]" in result
+        assert "foo.c" not in result
+        fresh = proj / "fresh.db"
+        index_project(str(proj), db_path=str(fresh), jobs=1, quiet=True)
+        reference = Query(str(fresh), project=str(proj))
+        try:
+            assert result == reference.search("foo")
+        finally:
+            reference.close()
         assert "extra TUs" not in q.status()
     finally:
         q.close()

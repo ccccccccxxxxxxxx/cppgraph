@@ -375,7 +375,7 @@ def _gcc_system_include_dirs(compiler: str, target: str | None) -> list[str]:
     return dirs
 
 
-def load_compile_db(path: str | os.PathLike[str]) -> list[CompileEntry]:
+def load_compile_db(path: str | os.PathLike[str], *, strict: bool = False) -> list[CompileEntry]:
     p = Path(path)
     if p.is_dir():
         p = p / "compile_commands.json"
@@ -442,6 +442,10 @@ def load_compile_db(path: str | os.PathLike[str]) -> list[CompileEntry]:
                 warnings=warnings,
             )
         )
+    if strict and len(entries) != len(raw):
+        # Indexing treats absent entries as removals. Never silently discard
+        # malformed rows when constructing that authoritative list.
+        raise ValueError(f"{len(raw) - len(entries)} invalid compile command(s) in {p}")
     return entries
 
 

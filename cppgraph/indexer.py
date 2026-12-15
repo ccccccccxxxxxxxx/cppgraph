@@ -36,7 +36,7 @@ def _sha256_file(path: str) -> str:
 def _stat(path: str) -> os.stat_result | None:
     try:
         return os.stat(path)
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return None
 
 
@@ -60,13 +60,13 @@ def _load_entries(
     real: list[CompileEntry] = []
     for db in dbs:
         try:
-            entries = load_compile_db(db)
+            entries = load_compile_db(db, strict=True)
             selected = select_entries(entries, project, excludes)
             if not selected:
                 warnings.append(f"no translation units selected from {db}")
             real.extend(selected)
         except Exception as exc:
-            warnings.append(f"cannot read compile DB {db}: {exc}")
+            raise RuntimeError(f"cannot read compile DB {db}: {exc}") from exc
     deduped: list[CompileEntry] = []
     seen: set[str] = set()
     for e in real:
@@ -92,7 +92,7 @@ def _load_entries(
             seen.add(key)
             merged.append(e)
     extra_roots = source_set_roots(project, specs)
-    if not merged:
+    if not merged and not dbs:
         detail = "\n".join(f"  - {w}" for w in warnings[:5])
         raise RuntimeError(
             "No translation units selected. Pass a compile DB or configure source_sets.\n"
@@ -126,7 +126,7 @@ def _run_tasks(
 
 def index_project(
     project: str,
-    compile_db: str | None = None,
+    compile_db: str | list[str] | None = None,
     db_path: str | None = None,
     jobs: int | None = None,
     force: bool = False,
@@ -179,34 +179,21 @@ def index_project(
                         f"({old_ver} -> {EXTRACTION_VERSION}); full reindex"
                     )
         existing = {row["path"]: row for row in store.files()}
-        selected_keys = {
-            os.path.normcase(os.path.normpath(p)) for p in entry_by_file
-        }
-        for row in list(existing.values()):
-            if not (int(row.get("synthetic", 0) or 0) or row.get("source_set")):
-                continue
-            path = row["path"]
-            if os.path.normcase(os.path.normpath(path)) in selected_keys:
-                continue
-            store.delete_tu(path)
-            if store.file_referenced(path):
-                store.set_file_synthetic(path, False, clear_args=True)
-            else:
-                store.delete_nodes_in_file(path)
-                store.delete_file(path)
-            existing.pop(path, None)
-        store.commit()
+        migrate = store.meta_get("unit_ownership") != "1"
+        force = force or (migrate and bool(existing))
+        previous = dict(store.con.execute("SELECT path,state FROM translation_units"))
+        deleted_tus = previous.keys() - entry_by_file.keys()
         dirty: dict[str, CompileEntry] = {}
-        deleted_tus: list[str] = []
 
         for path, entry in entry_by_file.items():
             st = _stat(path)
             if st is None:
-                deleted_tus.append(path)
+                deleted_tus.add(path)
                 continue
             row = existing.get(path)
             if (
                 force
+                or previous.get(path) in (None, "failed")
                 or row is None
                 or int(row["size"]) != int(st.st_size)
                 or abs(float(row["mtime"]) - float(st.st_mtime)) > 1e-6
@@ -216,14 +203,27 @@ def index_project(
             ):
                 dirty[path] = entry
 
+        # Keep lost include dependencies separate from the live include graph.
+        # A restored header must invalidate partial parses even if no TU changed.
+        missing: dict[str, set[str]] = {}
+        for tu, header in store.con.execute("SELECT tu,path FROM missing_headers"):
+            if tu in deleted_tus:
+                continue
+            if _stat(header) is None:
+                missing.setdefault(tu, set()).add(header)
+            else:
+                dirty[tu] = entry_by_file[tu]
+
         # Headers are not compilation entries but they drive re-indexing.
         changed_headers: list[str] = []
+        deleted_headers: set[str] = set()
         for path, row in existing.items():
             if path in entry_by_file:
                 continue
             st = _stat(path)
             if st is None:
                 changed_headers.append(path)
+                deleted_headers.add(path)
                 continue
             if (
                 int(row["size"]) != int(st.st_size)
@@ -236,21 +236,10 @@ def index_project(
         for header in changed_headers:
             for tu in store.tus_including(header):
                 tu = os.path.normpath(tu)
-                if tu in entry_by_file and tu not in dirty:
+                if tu in entry_by_file and tu not in deleted_tus:
                     dirty[tu] = entry_by_file[tu]
-
-        # A deleted header also invalidates its dependents.
-        for header in list(changed_headers):
-            if not os.path.exists(header):
-                for tu in store.tus_including(header):
-                    tu = os.path.normpath(tu)
-                    if tu in entry_by_file and tu not in dirty:
-                        dirty[tu] = entry_by_file[tu]
-                store.delete_file(header)
-
-        for tu in deleted_tus:
-            store.delete_tu(tu)
-            store.delete_file(tu)
+                    if header in deleted_headers:
+                        missing.setdefault(tu, set()).add(header)
 
         tasks = [
             {
@@ -275,30 +264,39 @@ def index_project(
         )
 
         now = time.time()
-        written_nodes = 0
-        written_edges = 0
-        failed: list[dict[str, Any]] = []
+        failed = [r for r in results if r.get("errors") and not r.get("nodes")]
+        partial = [r for r in results if r.get("errors") and r.get("nodes")]
+        if migrate and existing and failed:
+            raise RuntimeError(
+                "Cannot migrate incomplete index; previous graph retained: "
+                + str(failed[0]["errors"][0])
+            )
         store.begin()
         try:
+            if migrate:
+                store.reset_legacy_graph()
+                store.meta_set("unit_ownership", "1")
+            for tu in deleted_tus:
+                store.delete_tu(tu)
+                store.set_file_synthetic(tu, False, clear_args=True)
+            for header in deleted_headers:
+                store.delete_file(header)
             for res in results:
                 tu = os.path.normpath(res["tu"])
-                if res.get("errors") and not res.get("nodes"):
-                    # Never replace a good index with ciphertext / a broken parse.
-                    failed.append(res)
+                errors = res.get("errors", [])
+                if errors and not res.get("nodes"):
+                    store.record_unit(tu, "failed", errors)
                     continue
                 store.delete_tu(tu)
-                for node in res.get("nodes", []):
-                    store.upsert_node(node)
-                    # Only source-owned nodes need a TU mapping.  Header nodes
-                    # are seen by every including TU; mapping them all made
-                    # node_tu 200k+ rows (and the DB ~79 MB) on the Keil test.
-                    node_file = os.path.normcase(os.path.normpath(node.get("file", "")))
-                    if node_file == os.path.normcase(tu):
-                        store.add_node_tu(node["id"], tu)
-                    written_nodes += 1
+                store.record_unit(tu, "partial" if errors else "success", errors)
+                if errors and tu in missing:
+                    store.con.executemany(
+                        "INSERT INTO missing_headers(tu,path) VALUES(?,?)",
+                        ((tu, path) for path in missing[tu]),
+                    )
+                store.add_unit_nodes(tu, res.get("nodes", []))
                 for edge in res.get("edges", []):
                     store.insert_edge(edge)
-                    written_edges += 1
                 for inc in res.get("includes", []):
                     store.insert_include(inc)
                 for unresolved in res.get("unresolved", []):
@@ -334,7 +332,12 @@ def index_project(
                         synthetic=bool(f_entry and f_entry.synthetic),
                         source_set=(f_entry.source_set if f_entry else ""),
                     )
-            store.gc()
+            if migrate or results or deleted_tus:
+                store.gc()
+                incomplete = store.con.execute(
+                    "SELECT COUNT(*) FROM translation_units WHERE state!='success'"
+                ).fetchone()[0]
+                store.meta_set("incomplete_units", str(incomplete))
             store.meta_set("indexed_at", f"{now:.0f}")
             store.meta_set("libclang", libclang_ver)
             store.meta_set("project", project)
@@ -365,6 +368,8 @@ def index_project(
             "entries": len(entries),
             "dirty": len(tasks),
             "failed": len(failed),
+            "partial": len(partial),
+            "success": len(results) - len(failed) - len(partial),
             "elapsed": round(elapsed, 2),
             "nodes": stats.get("nodes", 0),
             "edges": stats.get("edges", 0),
@@ -377,11 +382,14 @@ def index_project(
             "source_sets": len(source_sets or []),
             "synthetic": sum(1 for e in entries if e.synthetic),
             "extra": sum(1 for e in entries if e.source_set),
-            "errors": [e for res in failed for e in res.get("errors", [])][:10],
+            "errors": [
+                f"{res['tu']}: {e}" for res in failed + partial for e in res["errors"]
+            ][:10],
         }
         if not quiet:
             print(
                 f"cppgraph: indexed {summary['dirty']} TU in {summary['elapsed']}s; "
+                f"{len(partial)} partial, {len(failed)} failed; "
                 f"graph now {summary['nodes']} nodes / {summary['edges']} edges "
                 f"({summary['files']} files).",
                 file=sys.stderr,
@@ -422,7 +430,7 @@ def status(project: str, db_path: str | None = None) -> dict[str, Any]:
 
 def watch(
     project: str,
-    compile_db: str | None = None,
+    compile_db: str | list[str] | None = None,
     db_path: str | None = None,
     jobs: int | None = None,
     excludes: list[str] | None = None,

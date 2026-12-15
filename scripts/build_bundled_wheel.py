@@ -159,9 +159,9 @@ clang = ["native/*"]
 from setuptools import setup
 
 try:
+    from setuptools.command.bdist_wheel import bdist_wheel
+except ImportError:  # setuptools < 70.1
     from wheel.bdist_wheel import bdist_wheel
-except Exception:  # pragma: no cover
-    bdist_wheel = None
 
 
 class BinaryWheel(bdist_wheel):
@@ -175,7 +175,7 @@ class BinaryWheel(bdist_wheel):
         return "py3", "none", self.plat_name
 
 
-setup(cmdclass={"bdist_wheel": BinaryWheel} if bdist_wheel else {})
+setup(cmdclass={"bdist_wheel": BinaryWheel})
 '''
     (stage / "setup.py").write_text(setup_py, encoding="utf-8")
 

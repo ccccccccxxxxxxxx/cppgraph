@@ -414,6 +414,12 @@ def _handle(q: Query, msg: dict[str, Any]) -> dict[str, Any] | None:
                 arguments = {}
             try:
                 text = call_tool(q, str(name), arguments)
+                incomplete = int(q.store.meta_get("incomplete_units") or 0)
+                if incomplete and name != "cppgraph_status":
+                    text += (
+                        f"\nWarning: index has {incomplete} partial or failed translation unit(s). "
+                        "Results may be incomplete or stale. See cppgraph_status."
+                    )
                 return {
                     "jsonrpc": "2.0",
                     "id": msg_id,

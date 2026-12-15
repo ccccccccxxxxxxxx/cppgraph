@@ -1048,6 +1048,12 @@ class Query:
                     else ""
                 )
             )
+        if "partial" in stats:
+            lines.append(
+                f"  translation units: {stats['success']} successful, "
+                f"{stats['partial']} partial, {stats['failed']} failed"
+            )
+            lines.extend(f"  warning: {error}" for error in stats["errors"])
         if stats.get("source_sets"):
             lines.append("  source sets: " + ", ".join(stats.get("source_sets", [])))
         if stats.get("synthetic_tus"):

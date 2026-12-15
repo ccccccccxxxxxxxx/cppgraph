@@ -354,10 +354,10 @@ def synthesize_entries(
             if not os.path.isfile(db):
                 warnings.append(f"source set {spec['name']}: compile DB not found: {db}")
                 if not spec.get("fallback_to_synthetic"):
-                    continue
+                    raise RuntimeError(warnings[-1])
             else:
                 try:
-                    for e in load_compile_db(db):
+                    for e in load_compile_db(db, strict=True):
                         key = _normkey(e.file)
                         if key in {_normkey(f) for f in files}:
                             exact_by_file[key] = e
@@ -366,7 +366,7 @@ def synthesize_entries(
                         f"source set {spec['name']}: cannot read compile DB: {exc}"
                     )
                     if not spec.get("fallback_to_synthetic"):
-                        continue
+                        raise RuntimeError(warnings[-1]) from exc
         spec_macro_args, spec_warnings = macro_args(
             project,
             defines=spec.get("defines"),

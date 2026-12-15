@@ -2,7 +2,7 @@
 
 > 适用环境：**Windows x64 + Python 3.11+**，分析 C/C++ 工程；也适用于只有 `python.exe` 能透明解密的加密电脑。
 >
-> 当前版本：`0.2.0`
+> 当前版本：`0.2.1`
 
 ---
 
@@ -66,14 +66,14 @@ python -c "import sys; print(sys.executable)"
 开发机产物：
 
 ```text
-dist\cppgraph-0.2.0-py3-none-win_amd64.whl
+dist\cppgraph-0.2.1-py3-none-win_amd64.whl
 ```
 
 复制到新电脑后：
 
 ```cmd
 cd /d C:\path\to\wheel
-python -m pip install cppgraph-0.2.0-py3-none-win_amd64.whl
+python -m pip install cppgraph-0.2.1-py3-none-win_amd64.whl
 ```
 
 验证：
@@ -88,7 +88,7 @@ python -c "import cppgraph, clang.cindex as ci; ci.Config.set_compatibility_chec
 期望输出：
 
 ```text
-cppgraph 0.2.0
+cppgraph 0.2.1
 libclang (bundled)
 ```
 
@@ -205,7 +205,7 @@ python -m pip install --no-index --find-links wheels --find-links dist cppgraph
 1. 使用被放行的 `python.exe` 安装：
 
    ```cmd
-   "C:\Users\<user>\AppData\Local\Programs\Python\Python313\python.exe" -m pip install cppgraph-0.2.0-py3-none-win_amd64.whl
+   "C:\Users\<user>\AppData\Local\Programs\Python\Python313\python.exe" -m pip install cppgraph-0.2.1-py3-none-win_amd64.whl
    ```
 
 2. 工具可以放在普通路径（如 `C:\Tools\CodeReview`）；**项目索引**放在项目内：
@@ -645,7 +645,7 @@ dir "E:\...\CtrlSW\.cppgraph"
 | `cycles` 返回 1 | 有循环 include，属正常；CI 可据此拦截 |
 | `affected` 没找到测试 | 测试路径是启发式（`tests/`、`test_*`、`*_test`）；可先用 dependents/TU 结果 |
 | 客户端看不到工具 | 重新 `cppgraph install --client ...`；重启客户端；确认 Python 路径和 DB 路径 |
-| 升级后 AI 仍看到旧行为 | 已运行的 MCP 进程不会热更新。升级包后重启 Claude/Codex/dsh；`cppgraph status` 应显示 `cppgraph: 0.2.0` 和 `registers` 边；`cppgraph index` 会自动全量重建（extraction 版本变化，如 1/2→3） |
+| 升级后 AI 仍看到旧行为 | 已运行的 MCP 进程不会热更新。升级包后重启 Claude/Codex/dsh；`cppgraph status` 应显示 `cppgraph: 0.2.1` 和 `registers` 边；`cppgraph index` 会自动全量重建（extraction 版本变化，如 1/2→3） |
 | 多台 Python/虚拟环境 | 用 `python -c "import sys; print(sys.executable)"` 找到实际环境，在那边装/卸 |
 | wheel 安装被拒（平台） | 单文件 wheel 是 `win_amd64`；Linux/macOS 需在对应平台构建 |
 | 需要双击向导但只有 wheel | wheel 不含 `scripts/`；复制整个 `CodeReview` 目录并用方式 B |
@@ -676,7 +676,7 @@ context explore mcp watch keil doctor extra dataflow agent install uninstall ver
   "jobs": 0,
   "source_encoding": "",
   "sample": "D:\\proj\\src\\a.cpp",
-  "version": "0.2.0"
+  "version": "0.2.1"
 }
 ```
 
@@ -693,7 +693,7 @@ python scripts\build_bundled_wheel.py
 产物：
 
 ```text
-dist\cppgraph-0.2.0-py3-none-win_amd64.whl
+dist\cppgraph-0.2.1-py3-none-win_amd64.whl
 ```
 
 安装后 `libclang_version()` 显示 `libclang (bundled)`。
@@ -711,7 +711,7 @@ dist\cppgraph-0.2.0-py3-none-win_amd64.whl
 
 ```cmd
 :: 安装（单文件 wheel）
-python -m pip install cppgraph-0.2.0-py3-none-win_amd64.whl
+python -m pip install cppgraph-0.2.1-py3-none-win_amd64.whl
 
 :: 初始化 + 索引
 cd /d D:\proj

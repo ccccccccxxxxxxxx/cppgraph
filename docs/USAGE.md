@@ -207,13 +207,13 @@ cppgraph --version
 ```cmd
 python -m pip install libclang
 python scriptsuild_bundled_wheel.py
-:: dist\cppgraph-0.2.0-py3-none-win_amd64.whl（约 26 MB）
+:: dist\cppgraph-0.2.1-py3-none-win_amd64.whl（约 26 MB）
 ```
 
 新电脑：
 
 ```cmd
-python -m pip install cppgraph-0.2.0-py3-none-win_amd64.whl
+python -m pip install cppgraph-0.2.1-py3-none-win_amd64.whl
 cppgraph -h
 ```
 
@@ -1200,7 +1200,7 @@ python -m pytest -q --basetemp .pytest-tmp
 1. **已启动的 MCP 服务进程不会加载新代码**。升级 wheel/源码后，必须重启 Claude Code、
    Codex、dsh，或结束旧的 `cppgraph.mcp_server` 进程。
 2. **旧索引没有新的 `registers` 边**。`cppgraph status` 的 `edges` 里没有 `registers`，
-   说明索引还是旧的；运行 `cppgraph index`（0.2.0 会检测 extraction 版本变化，如 1/2→3，并自动全量重建）
+   说明索引还是旧的；运行 `cppgraph index`（0.2.1 会检测 extraction 版本变化，如 1/2→3，并自动全量重建）
    或 `cppgraph index --force`。
 3. 确认实际使用的是哪个包：
 
@@ -1209,7 +1209,7 @@ python -c "import cppgraph; print(cppgraph.__version__, cppgraph.__file__)"
 cppgraph status
 ```
 
-期望看到 `0.2.0`、`cppgraph: 0.2.0`，以及 `{'calls': ..., 'registers': ...}`。
+期望看到 `0.2.1`、`cppgraph: 0.2.1`，以及 `{'calls': ..., 'registers': ...}`。
 
 查找旧 MCP 进程（Windows）：
 

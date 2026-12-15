@@ -70,13 +70,13 @@ python -m pip install -e .
 :: 开发机需要先装 libclang（用来复制原生库）
 python -m pip install libclang
 python scriptsuild_bundled_wheel.py
-:: 产物: dist\cppgraph-0.2.0-py3-none-win_amd64.whl（约 26 MB）
+:: 产物: dist\cppgraph-0.2.1-py3-none-win_amd64.whl（约 26 MB）
 ```
 
 新电脑只需要：
 
 ```cmd
-python -m pip install cppgraph-0.2.0-py3-none-win_amd64.whl
+python -m pip install cppgraph-0.2.1-py3-none-win_amd64.whl
 cppgraph -h
 ```
 
@@ -205,6 +205,16 @@ python -m cppgraph context "scope initialization" --project D:\proj
 
 索引默认写到 `<project>/.cppgraph/graph.db`，目录内自带 `.gitignore`。
 增量：`.cpp` 变更只重解析该 TU；头文件变更会重解析所有（递归）包含它的 TU。
+
+升级后第一次执行 `index` 或 `sync` 会重建旧索引，以记录每个编译单元提供的符号。
+移除源文件或编译条目会清理对应的定义。其他文件仍引用的头文件声明会保留为 `[decl]`。
+有效的空编译库 `[]` 会移除该库的全部条目。主编译库读取失败或条目格式错误时，更新会中止并保留原索引。
+
+`index` 汇报本次解析结果，`cppgraph status` 和 MCP 的 `cppgraph_status` 展示整个索引的状态和诊断样例。
+`partial` 表示解析有错误但仍提取到了符号，查询可能不完整。
+`failed` 表示解析失败，已有结果会保留，下次同步会重试。
+已索引的头文件被删除后，若解析结果为 `partial`，恢复该头文件会在下次同步时触发重试。
+首次建库时就缺失的头文件没有历史依赖记录，补齐后可用 `cppgraph index --force` 重新解析。
 
 ### Keil 工程（.uvprojx）
 

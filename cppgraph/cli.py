@@ -113,7 +113,8 @@ def cmd_index(args: argparse.Namespace) -> int:
     if args.quiet:
         print(
             f"indexed {summary['dirty']} TU -> {summary['db']} "
-            f"({summary['nodes']} nodes, {summary['edges']} edges)"
+            f"({summary['nodes']} nodes, {summary['edges']} edges, "
+            f"{summary['partial']} partial, {summary['failed']} failed)"
         )
     return 0
 
