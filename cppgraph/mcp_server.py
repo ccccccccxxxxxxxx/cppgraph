@@ -198,24 +198,20 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "cppgraph_dataflow",
+        "name": "cppgraph_references",
         "description": (
-            "Trace a variable's static declaration, initialization, writes, reads, and "
-            "direct-call argument/return flows. Tracks locals, parameters, globals, and "
-            "fields. Estimates reaching writes in local branches and simple address bindings. "
-            "Use access or group_by for paged events, shared=true for shared variables. "
-            "Pointer pointees, virtual dispatch, macros and templates are approximate or "
-            "unresolved. Use 'function' to disambiguate same-named locals/parameters."
+            "Find All References: list indexed use sites of a symbol (function, method, "
+            "class/type, field, global or local variable), with file:line and a source "
+            "snippet. This is semantic reference lookup, not variable dataflow. Use it "
+            "to find where a struct field is assigned, passed by address or read."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "variable": {"type": "string", "description": "Variable name, qualified name, or field (e.g. A::x)."},
-                "function": {"type": "string", "description": "Owner function for ambiguous locals/parameters."},
-                "depth": {"type": "integer", "default": 1, "minimum": 0, "maximum": 8},
+                "symbol": {"type": "string", "description": "Qualified name (e.g. A::member), local name, or id:<USR>."},
                 "limit": {"type": "integer", "default": 50, "minimum": 1, "maximum": 500},
             },
-
+            "required": ["symbol"],
         },
     },
     {
@@ -406,14 +402,13 @@ def _dispatch(q, name, args, opts):
             _as_int(args.get("max_tokens"), 12000, 1000, 60000),
             max_chars=args.get("max_chars", 12000),
         )
-    if name == "cppgraph_dataflow":
-        variable = str(args.get("variable", "")).strip()
-        function = str(args.get("function", "")).strip() or None
-        return q.dataflow(
-            variable,
-            function,
-            _as_int(args.get("depth"), 1, 0, 8),
-            _as_int(args.get("limit"), 50, 1, 500), **opts,
+    if name == "cppgraph_references":
+        symbol = str(args.get("symbol", "")).strip()
+        if not symbol:
+            return "cppgraph_references needs a non-empty 'symbol' argument."
+        return q.references(
+            symbol,
+            limit=_as_int(args.get("limit"), 50, 1, 500), **opts,
         )
     if name == "cppgraph_status":
         return q.status(**opts)
@@ -456,7 +451,7 @@ def _handle(q: Query, msg: dict[str, Any]) -> dict[str, Any] | None:
                     "instructions": (
                         "Read-only C/C++ navigation. Check cppgraph_status for index mode, "
                         "coverage and stale files. Mode basic provides graph queries, standard adds "
-                        "indirect candidates and C++ evidence. Use cppgraph index --mode full for cppgraph_dataflow. "
+                        "indirect candidates and C++ evidence. Use cppgraph_references for Find All References. "
                         "Missing analysis or partial parses can leave gaps. Use cppgraph_help "
                         "for CLI commands, modes, performance (--jobs, --memory-limit, --timeout, --log), recovery and troubleshooting "
                         "(language=cn for Chinese). Indexing requires the CLI. Prefer cppgraph_* tools "
@@ -469,9 +464,9 @@ def _handle(q: Query, msg: dict[str, Any]) -> dict[str, Any] | None:
                         "is a valid answer, not an error. Callback/task edges are "
                         "tagged [registered]. Truncated trees say so; use "
                         "cppgraph_callees for a flat list. Use cppgraph_unresolved "
-                        "to audit unresolved call sites. Use cppgraph_dataflow for a "
-                        "variable's static definition/assignment/use chain with local "
-                        "branch and pointer estimates. Use cppgraph_diagnostics to inspect related TUs."
+                        "to audit unresolved call sites. Use cppgraph_references to find every "
+                        "indexed use site of a symbol (fields and locals included). "
+                        "Use cppgraph_diagnostics to inspect related TUs."
                     ),
                 },
             }

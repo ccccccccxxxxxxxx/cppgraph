@@ -9,7 +9,7 @@ from cppgraph.query import Query
 
 
 @contextmanager
-def indexed(root, files, mode="full"):
+def indexed(root, files, mode="standard"):
     project = root / "src"
     project.mkdir(exist_ok=True)
     entries = []
@@ -52,11 +52,9 @@ void dynamic(int i) {table[i]();}
         assert "candidate beta" in fixed and "candidate alpha" not in fixed
         assert "candidate alpha" in dynamic and "candidate beta" in dynamic
         assert "candidate" not in q.callees("dispatch")
-        assert "unresolved pointee" not in q.dataflow("i", "dynamic")
 
 
-@pytest.mark.parametrize("mode", ["standard", "full"])
-def test_cross_file_parameter_field_return_and_incremental(tmp_path, mode):
+def test_cross_file_parameter_field_return_and_incremental(tmp_path):
     files = {"a.c": """
 typedef void (*Action)(void);
 struct Box { Action run; };
@@ -70,12 +68,12 @@ typedef void (*Action)(void);
 Action select_action(void){return first;}
 void setup(struct Box *box){set(box,select_action());}
 """}
-    with indexed(tmp_path, files, mode) as q:
+    with indexed(tmp_path, files) as q:
         text = q.unresolved(category="indirect")
         assert "candidate first" in text and "a.c:" in text and "b.c:" in text
         assert "registered" not in q.callers("select_action")
     files["b.c"] = files["b.c"].replace("first", "secondAction")
-    with indexed(tmp_path, files, mode) as q:
+    with indexed(tmp_path, files) as q:
         text = q.unresolved(category="indirect")
         assert "candidate secondAction" in text and "candidate first" not in text
 
@@ -97,23 +95,6 @@ void copy(int *unknown) {
         external = q.unresolved(category="external")
         assert "outside" in external and "public.h" in external and "inside" not in external
         assert "__builtin_clz" in q.unresolved(category="builtin")
-        assert "memory_copy" in q.dataflow("to", "copy")
-        assert "*p pointee unknown" in q.status()
-
-
-def test_local_reaching_writes(tmp_path):
-    with indexed(tmp_path, {"flow.c": """int flow(int condition){
-    int value=0;
-    if(condition) value=1;
-    else value=2;
-    int save=value;
-    value=4;
-    return value+save;
-}"""}) as q:
-        reads = [r["expr"] for r in q.store.variable_events_for(
-            q.store.resolve_variable("value", "flow")[0]["var"]) if r["kind"] == "read"]
-        assert "3:" in reads[0] and "4:" in reads[0] and "2:" not in reads[0]
-        assert "6:" in reads[1] and "3:" not in reads[1]
 
 
 def test_callback_initializers_and_exiting_branch(tmp_path):

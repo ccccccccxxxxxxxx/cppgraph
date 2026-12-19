@@ -4,8 +4,8 @@ import argparse
 GROUPS = {
     "Project and index": "init keil index status diagnostics check files watch uninit",
     "Supplemental sources": "sources",
-    "Code navigation": "search show context implementations",
-    "Calls and data flow": "callers callees tree path dataflow",
+    "Code navigation": "search show references context implementations",
+    "Calls and references": "callers callees tree path",
     "Change analysis": "impact affected cycles unresolved",
     "MCP and tools": "agent install uninstall mcp doctor version",
 }
@@ -13,7 +13,6 @@ GROUPS = {
 MODES = """Index modes
   basic      Symbols, includes, calls, inheritance and diagnostics.
   standard   Adds indirect targets and C++ call evidence. Default for new CLI indexes.
-  full       Adds variable reads, writes and dataflow.
 
 Check the current mode with cppgraph status. Existing indexes keep their mode.
 Switching modes rebuilds the index. Use --db to keep separate indexes."""
@@ -28,8 +27,8 @@ K, M and G use powers of 1024. Native allocations may exceed the sampled budget.
 --log appends to PROJECT/.cppgraph/index.log. Use --log FILE for a custom path.
 --quiet suppresses terminal progress while keeping requested file logs.
 
-Use basic for graph navigation, standard for callback evidence and full for
-variable analysis. Try cppgraph help recovery after an interruption."""
+Use basic for graph navigation and standard for callback evidence and C++
+references. Try cppgraph help recovery after an interruption."""
 
 RECOVERY = """Incremental updates and recovery
   cppgraph index --log
@@ -57,12 +56,12 @@ trusting an empty query. See cppgraph help performance or cppgraph help recovery
 GUIDES = {"modes": MODES, "performance": PERFORMANCE, "recovery": RECOVERY,
           "troubleshooting": TROUBLESHOOTING}
 
-EVIDENCE = "Indirect candidates require standard or full mode and are estimates."
-FLOW = "Requires full mode. Run cppgraph index --mode full to enable variable analysis."
+EVIDENCE = "Indirect candidates require standard mode and are estimates."
+REFERENCES = "Lists indexed semantic references (use sites) with file:line and context. Not variable dataflow."
 NOTES = {
     "show": "Select overloads with a quoted qualified signature or id:<USR> from the candidate list.",
     "callers": EVIDENCE, "callees": EVIDENCE, "unresolved": EVIDENCE,
-    "dataflow": FLOW,
+    "references": REFERENCES,
     "status": "Use one cppgraph mcp --target NAME server per build. Check the mode and clean parse rate before interpreting missing results.",
     "watch": "Uses the current index mode by default. See cppgraph help performance.",
     "mcp": 'Use cppgraph_help with {"topic":"index","language":"cn"} for Chinese CLI help.',

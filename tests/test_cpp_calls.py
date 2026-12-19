@@ -11,7 +11,7 @@ from cppgraph.query import Query
 
 
 @contextmanager
-def indexed(root, sources, mode="full"):
+def indexed(root, sources, mode="standard"):
     entries = []
     for file, source in sources.items():
         path = root / file
@@ -73,8 +73,7 @@ template<class T> void test(T& v, T* p) {
         assert "[unknown] dependent_member" in q.unresolved(group_by="reason")
 
 
-@pytest.mark.parametrize("mode", ["standard", "full"])
-def test_dependent_objects_and_template_bindings(tmp_path, mode):
+def test_dependent_objects_and_template_bindings(tmp_path):
     source = """struct Task {int operator()(int v) const {return v;}};
 int process(int v) { return v+1; }
 template<class F> int run(F fn,int v){return fn(v);}
@@ -89,7 +88,7 @@ int start(){
  return run(process,1)+run(job,2)+run(action,3);
 }
 """
-    with indexed(tmp_path, {"callback.cpp": source}, mode) as q:
+    with indexed(tmp_path, {"callback.cpp": source}) as q:
         result = q.unresolved(reason="callable_parameter")
         for label in ("candidate process", "candidate Task::operator()", "candidate <lambda@"):
             assert label in result
@@ -114,7 +113,7 @@ def test_group_locations_preserves_tu_records(tmp_path):
         assert "Next cursor: 1" in report and "start" in report
         assert "stop" in q.unresolved(group_by="location", cursor=1)
         assert "2 matching" in q.unresolved(tu="a.cpp", file="lib/api.h")
-        for table in ("unresolved_calls", "nodes", "edges", "variable_events", "variable_flows"):
+        for table in ("unresolved_calls", "nodes", "edges", "symbol_refs"):
             for (path,) in q.store.con.execute(f"select distinct file from {table}"):
                 assert not path or os.path.normpath(path) == path
 

@@ -32,14 +32,15 @@ def test_modes_and_cli_persistence(tmp_path):
     q = Query(db)
     try:
         assert "mode: standard" in q.status()
-        assert "--mode full" in q.dataflow("x")
         assert "helper" in q.context("helper")
+        assert "main.cpp:" in q.references("helper")
         assert main([*args, "--mode", "basic"]) == 0
         assert "--mode standard" in q.callees("main", relation="candidate")
         assert main(args) == 0 and "mode: basic" in q.status()
-        assert main([*args, "--mode", "full"]) == 0
-        assert q.store.stats()["variable_events"] > 0
-        assert main(args) == 0 and "mode: full" in q.status()
+        with pytest.raises(SystemExit) as exc:
+            main([*args, "--mode", "full"])
+        assert exc.value.code == 2
+        assert main(args) == 0 and "mode: basic" in q.status()
     finally:
         q.close()
 

@@ -891,228 +891,78 @@ class Query(Reports):
                 queue.append((flow["src"], evidence + [step]))
         return targets, bool(queue) or truncated, stops
 
-    def dataflow(
-        self,
-        variable: str | None = None,
-        function: str | None = None,
-        depth: int = 1,
-        limit: int = 50, *, access=None, scope=None, shared=False, group_by=None,
-        direction="both", cursor=0, max_chars=0, detail="normal", include_diagnostics=True,
+    def references(
+        self, symbol: str, *, limit: int = 50, cursor: int = 0,
+        detail: str = "normal", max_chars: int = 0,
     ) -> str:
-        if self.store.meta_get("mode", "full") != "full":
-            return "Variable dataflow was not indexed. Run `cppgraph index --mode full`."
-        if not variable and not (shared or function or scope):
-            return "Specify a variable, function, scope or shared access."
-        if not self.store._has_table("variable_events"):
-            return (
-                "This index has no variable dataflow data. "
-                "Run `cppgraph index` (full reindex) to populate it."
-            )
-        if (access or shared or group_by or scope or cursor
-                or detail == "summary" or not variable):
-            if direction != "both":
-                return "Direction applies to a variable trace. Remove event filters to trace flows."
-            group_by = group_by or ("variable" if shared or detail == "summary" else "none")
-            return self.access_report(variable, function, access or "all", scope, shared, group_by,
-                                      detail, limit, cursor, max_chars, include_diagnostics)
-        return bounded(self._trace(variable, function, depth, limit, direction, include_diagnostics), max_chars)
-
-    def _trace(self, variable, function, depth, limit, flow_direction, include_diagnostics):
-        candidates = self.store.resolve_variable(variable, function, limit=20)
-        if not candidates:
-            hint = ""
-            if function:
-                hint = f" for function {function!r}"
-            return (
-                f"No variable found for {variable!r}{hint} in the dataflow index.\n"
-                "Dataflow tracks variables (locals, parameters, globals, fields), not functions."
-            )
-        if len(candidates) > 1:
-            lines = [f"{variable!r} matches {len(candidates)} variables:"]
-            for c in candidates:
-                owner = self._func_label(c.get("func", ""))
-                if not owner and c.get("scope") == "parameter":
-                    parent = c.get("qualified", "").rpartition("::")[0]
-                    owner = (parent or "?") + " [declaration not indexed]"
-                lines.append(
-                    f"- {c.get('qualified') or c.get('name')} [{c.get('scope')}]"
-                    f"  {self._rel(c.get('file', ''))}:{c.get('line', 0)}"
-                    + (f"  in {owner}" if owner else "")
-                    + f"  ({c.get('events', 0)} events)"
-                )
-            lines.append(
-                "Use --function FUNC or a qualified name to disambiguate."
-            )
-            return "\n".join(lines)
-
-        c = candidates[0]
-        var = c["var"]
-        events = self.store.variable_events_for(var, limit=0 if limit <= 0 else max(1000, limit))
-        if not events:
-            return f"No dataflow events found for {c.get('qualified') or variable!r}."
-        flows = self.store.variable_flows_for(var, "both", limit=max(500, limit) if limit > 0 else 0)
-        root_name = c.get("qualified") or c.get("name") or var
-        lines = [
-            f"Dataflow for {root_name} [{c.get('scope') or 'variable'}]  "
-            f"{self._rel(c.get('file', ''))}:{c.get('line', 0)}",
-        ]
-        if include_diagnostics:
-            note = self.unit_note("SELECT DISTINCT tu FROM variable_events WHERE var=?", [var])
-            if note:
-                lines.append(note)
-        if c.get("is_def"):
-            lines.append("  definition: indexed definition")
+        """List every indexed reference site for a symbol (IDE Find All References)."""
+        raw = (symbol or "").strip()
+        if not raw:
+            return "references needs a symbol name."
+        if not self.store._has_table("symbol_refs"):
+            return ("This index has no reference data. Run `cppgraph index` to rebuild "
+                    "it with references.")
+        nodes, err = self._resolve(raw)
+        targets: list[str] = []
+        label = raw
+        kind = ""
+        defs: list[str] = []
+        if nodes and not err:
+            targets = [n["id"] for n in nodes]
+            label = nodes[0].get("qualified") or nodes[0].get("name") or raw
+            kind = nodes[0].get("kind") or ""
+            defs = [f"{self._rel(n['file'])}:{n['line']}:{n['col']}"
+                    for n in nodes if n.get("is_def")]
         else:
-            lines.append("  definition: declaration/indexed reference only")
+            rts = self.store.find_ref_targets(raw, 20)
+            if not rts:
+                return bounded(err or f"No symbol or reference target found for {raw!r}.", max_chars)
+            if len(rts) > 1:
+                lines = [f"{raw!r} matches {len(rts)} reference targets:"]
+                for t in rts:
+                    qn = t.get("qualified") or t.get("name") or t.get("id")
+                    lines.append(
+                        f"- {qn} [{t.get('kind') or 'variable'}]  {t.get('refs', 0)} "
+                        f"reference(s)  id:{t['id']}"
+                    )
+                lines.append("Use a qualified name or id:<...> to select one.")
+                return bounded("\n".join(lines), max_chars)
+            t = rts[0]
+            targets = [t["id"]]
+            label = t.get("qualified") or t.get("name") or raw
+            kind = t.get("kind") or ""
 
-        lines.append("")
-        lines.append(f"Timeline (static source order; {len(events)} event(s)):")
-        shown_events = events if limit <= 0 else events[:limit]
-        for e in shown_events:
-            tag = {
-                "declare": "[def]" if e.get("is_def") else "[decl]",
-                "init": "[init]",
-                "write": "[write]",
-                "read": "[read]",
-                "readwrite": "[read/write]",
-                "address": "[address]",
-                "deref": "[deref]",
-                "arg": "[arg]",
-                "return": "[return]",
-                "unresolved": "[unresolved pointee]",
-            }.get(e.get("kind", ""), f"[{e.get('kind', '?')}]")
-            if e["kind"] == "unresolved" and "array" in e["expr"]:
-                tag = "[unresolved element]"
-            elif e["kind"] != "unresolved" and e["confidence"] < 1:
-                tag += " [inferred]"
-            owner = self._func_label(e.get("func", ""))
-            where = f"{self._rel(e.get('file', ''))}:{e.get('line', 0)}:{e.get('col', 0)}"
-            expr = f"  {_short(e.get('expr', ''), 100)}" if e.get("expr") else ""
-            extra = " [extra]" if os.path.normcase(os.path.normpath(e.get("file", ""))) in self._synthetic_paths() else ""
-            prefix = f"[{owner}] " if owner else ""
-            lines.append(f"  {tag:<20} {prefix}{where}{extra}{expr}")
-        if limit > 0 and len(events) > limit:
-            lines.append(f"  ... {len(events) - limit} more event(s) (increase limit or page access=all with cursor)")
-
-        incoming = [f for f in flows if f.get("dst") == var]
-        outgoing = [f for f in flows if f.get("src") == var]
-        if flow_direction == "upstream":
-            outgoing = []
-        elif flow_direction == "downstream":
-            incoming = []
-        if incoming or outgoing:
-            lines.append("")
-        if incoming:
-            lines.append("Sources (static):")
-            for f in incoming[:limit or None]:
-                kind = f.get("kind", "")
-                tag = " [inferred]" if float(f.get("confidence", 1.0)) < 1.0 else ""
-                lines.append(
-                    f"  {self._flow_src_label(f)} -> {root_name} [{kind}]{tag}"
-                    f"  {self._rel(f.get('file', ''))}:{f.get('line', 0)}"
-                )
-            if limit > 0 and len(incoming) > limit:
-                lines.append(f"  ... {len(incoming) - limit} more")
-        if outgoing:
-            lines.append("Outgoing (static):")
-            for f in outgoing[:limit or None]:
-                kind = f.get("kind", "")
-                tag = " [inferred]" if float(f.get("confidence", 1.0)) < 1.0 else ""
-                lines.append(
-                    f"  {root_name} -> {self._flow_dst_label(f)} [{kind}]{tag}"
-                    f"  {self._rel(f.get('file', ''))}:{f.get('line', 0)}"
-                )
-            if limit > 0 and len(outgoing) > limit:
-                lines.append(f"  ... {len(outgoing) - limit} more")
-
-        if depth > 0:
-            for direction, title in (("up", "Upstream"), ("down", "Downstream")):
-                if flow_direction != "both" and flow_direction != direction + "stream":
-                    continue
-                levels = self._dataflow_levels(var, direction, depth, limit)
-                if any(levels):
-                    lines.append("")
-                    lines.append(f"{title} (depth {depth}):")
-                    for level, rows in enumerate(levels, 1):
-                        if not rows:
-                            continue
-                        lines.append(f"  [depth {level}] {len(rows)} hop(s)")
-                        for src, flow, other in rows[:limit or None]:
-                            if direction == "up":
-                                a, b = self._flow_src_label(flow), self._flow_dst_label(flow)
-                            else:
-                                a, b = self._flow_src_label(flow), self._flow_dst_label(flow)
-                            tag = " [inferred]" if float(flow.get("confidence", 1.0)) < 1.0 else ""
-                            lines.append(
-                                f"    {a} -> {b} [{flow.get('kind', '')}]{tag}"
-                                f"  {self._rel(flow.get('file', ''))}:{flow.get('line', 0)}"
-                            )
-                        if limit > 0 and len(rows) > limit:
-                            lines.append(f"    ... {len(rows) - limit} more")
-
-        lines.append("")
-        lines.append(
-            "note: static source-order references, not execution order; "
-            "reaching writes are local estimates for straight-line code and branches; "
-            "reads after a loop/switch boundary are marked unknown."
-        )
-        lines.append(
-            "note: simple local address bindings are inferred; other pointees "
-            "are marked unresolved."
-        )
-        lines.append(
-            "note: cross-function flows are limited to direct calls; virtual/function-pointer "
-            "dispatch is not expanded."
-        )
-        return "\n".join(lines)
+        total = self.store.symbol_refs_count(targets)
+        lines = [f"References to {label} [{kind or 'symbol'}]: {total} reference site(s)"]
+        if defs:
+            lines.append("Definition: " + ", ".join(defs[:3]))
+        if not total:
+            lines.append("No references found in the indexed project files.")
+            return bounded("\n".join(lines), max_chars)
+        lim = int(limit) if limit > 0 else total
+        rows = self.store.symbol_refs_for(targets, lim, max(0, int(cursor)))
+        if cursor:
+            lines.append(f"Showing from cursor {cursor}.")
+        cache: dict[str, list[str]] = {}
+        for row in rows:
+            path = row["file"]
+            line = int(row["line"])
+            lines.append(f"  {self._rel(path)}:{line}:{row['col']}")
+            if detail != "summary":
+                snippet, snip_err = self._read_snippet(path, line, line, max_lines=1, cache=cache)
+                if not snip_err and snippet:
+                    text = snippet.split("  ", 1)[-1].rstrip()
+                    lines.append("    " + text.strip())
+        shown = max(0, int(cursor)) + len(rows)
+        if limit > 0 and shown < total:
+            lines.append(f"  ... {total - shown} more; next cursor: {shown}")
+        return bounded("\n".join(lines), max_chars)
 
     def _func_label(self, func_id: str) -> str:
         if not func_id:
             return ""
         node = self.store.get_node(func_id)
         return (node.get("qualified") or node.get("name")) if node else func_id
-
-    def _flow_src_label(self, flow: dict[str, Any]) -> str:
-        src = flow.get("src", "")
-        if src.startswith("expr:"):
-            return flow.get("src_name") or "literal/expression"
-        if src.startswith("r:"):
-            return flow.get("src_name") or ("return of " + self._func_label(src[2:]))
-        return flow.get("src_name") or src
-
-    def _flow_dst_label(self, flow: dict[str, Any]) -> str:
-        dst = flow.get("dst", "")
-        if dst.startswith("expr:"):
-            return flow.get("dst_name") or "literal/expression"
-        if dst.startswith("r:"):
-            return flow.get("dst_name") or ("return of " + self._func_label(dst[2:]))
-        return flow.get("dst_name") or dst
-
-    def _dataflow_levels(
-        self, root: str, direction: str, depth: int, limit: int
-    ) -> list[list[tuple[str, dict[str, Any], str]]]:
-        visited = {root}
-        frontier = [root]
-        levels: list[list[tuple[str, dict[str, Any], str]]] = []
-        for _ in range(max(1, depth)):
-            rows: list[tuple[str, dict[str, Any], str]] = []
-            next_frontier: list[str] = []
-            for nid in frontier:
-                for flow in self.store.variable_flows_for(
-                    nid, "up" if direction == "up" else "down",
-                    limit=max(500, limit) if limit > 0 else 0,
-                ):
-                    other = flow.get("src") if direction == "up" else flow.get("dst")
-                    if not other or other in visited:
-                        continue
-                    visited.add(other)
-                    next_frontier.append(other)
-                    rows.append((nid, flow, other))
-            levels.append(rows)
-            frontier = next_frontier
-            if not frontier:
-                break
-        return levels
 
     def status(self, *, detail="normal", max_chars=0) -> str:
         stats = self.store.stats()
@@ -1144,7 +994,7 @@ class Query(Reports):
             f"  project: {self.project or '(unknown)'}",
             f"  indexed at: {indexed_at}",
             f"  cppgraph: {__version__}",
-            f"  mode: {stats.get('mode', 'full')}",
+            f"  mode: {stats.get('mode') or 'standard'}",
             f"  source encoding: {stats.get('source_encoding') or 'default/auto'}",
             f"  libclang: {stats.get('libclang', '?')}",
             f"  nodes: {stats.get('nodes', 0)}",
@@ -1164,21 +1014,8 @@ class Query(Reports):
             lines.insert(1, "  Build target: " + self.store.meta_get("build_target"))
             inputs = json.loads(self.store.meta_get("target_inputs"))
             lines.insert(2, f"  Compile DB: {inputs['compile_db']} (output={inputs['output_glob'] or '*'})")
-        if stats.get("variables"):
-            lines.append(
-                f"  variable dataflow: {stats.get('variables')} variable(s), "
-                f"{stats.get('variable_events', 0)} events, "
-                f"{stats.get('variable_flows', 0)} flows"
-                + (
-                    f" ({stats.get('variable_unresolved')} unresolved)"
-                    if stats.get("variable_unresolved")
-                    else ""
-                )
-            )
-        for title, key in (("Call classes", "call_categories"), ("Call evidence", "call_reasons"),
-                           ("Unresolved dataflow events", "variable_reasons")):
-            if stats.get(key):
-                lines.append(f"  {title}: " + ", ".join(f"{k}={v}" for k, v in stats[key].items()))
+        if stats.get("symbol_refs"):
+            lines.append(f"  symbol references: {stats.get('symbol_refs')} site(s)")
         if "partial" in stats:
             lines.append(
                 f"  translation units: {stats['success']} successful, "

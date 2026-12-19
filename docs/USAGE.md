@@ -488,7 +488,7 @@ python -m cppgraph index --project D:\proj --compile-db D:\proj\build --jobs 4
 | `--compile-db` | 目录或 `compile_commands.json` |
 | `--db` | 自定义索引路径（默认 `<project>/.cppgraph/graph.db`） |
 | `--jobs` | 解析进程数（默认 CPU 数，最多 8） |
-| `--mode basic/standard/full` | 选择分析范围。新 CLI 索引默认 standard，后续沿用已有模式 |
+| `--mode basic/standard` | 选择分析范围。新 CLI 索引默认 standard，后续沿用已有模式 |
 | `--memory-limit 8G` | 解析和写入进程的采样软预算，支持 K、M、G，按 1024 换算 |
 | `--timeout 600` | 单个解析任务限时，单位秒，默认 0 表示不限制 |
 | `--force` | 忽略缓存与恢复检查点，全量重解析 |
@@ -515,12 +515,10 @@ cppgraph status         :: 读配置，查看状态
 |---|---|
 | `basic` | 符号、包含、直接调用、注册、继承、基础未解析记录和诊断 |
 | `standard` | 增加重载、依赖成员、可调用对象和函数指针候选，保留推断所需的值传递证据 |
-| `full` | 增加变量事件、共享访问和完整的静态数据流提取 |
 
-`init --index`、`index` 和 `watch` 都支持上述模式与预算。旧索引升级时按 `full` 处理。
-Python 调用 `index_project` 省略模式时沿用原 API 的 `full` 默认值，传 `mode=None` 使用 CLI 选择规则。
+`init --index`、`index` 和 `watch` 都支持上述模式与预算。`index_project` 省略模式时使用 `standard`，传 `mode=None` 使用已有索引的模式或 CLI 默认规则。
+原 `full` 变量数据流模式已移除；旧 full 索引下一次 `cppgraph index` 会按 `standard` 重建。
 `status` 显示当前模式。切换模式需要重新解析所有选定的编译单元。
-查询不会隐式启动编译。需要变量查询时运行 `cppgraph index --mode full`。
 要并存多个分析范围，可通过 `--db` 指定各自的数据库路径。
 
 每个工作进程最多处理一个在途任务。主进程逐个消费压缩结果，每 8 个完整解析的单元提交一次独立检查点。
@@ -903,38 +901,23 @@ cppgraph unresolved --tu HARDWARE/RS422/rs422.c     :: 相对 TU
 
 ---
 
-### 5.14 `dataflow`：变量定义/赋值/使用链
+### 5.14 `references`：查找符号被引用的位置
 
 ```cmd
-cppgraph index --mode full
-cppgraph dataflow local --function bump --depth 2
-cppgraph dataflow A::x --depth 3
-cppgraph dataflow g_total --depth 2
+cppgraph references A::member
+cppgraph references local --limit 20
+cppgraph references Holder::ptr --detail full
 ```
 
-输出包括：
+类似 IDE 的 Find All References。索引时会记录 AST 中的语义引用位置，按符号返回：
 
-- `Timeline`：按源码顺序列出 declare/init/write/read/readwrite/address/arg/return；
-- `Sources`：哪些变量/字面量/调用返回值流入了这个变量；
-- `Outgoing`：这个变量流向了哪些变量/字段/参数/返回值；
-- `Upstream` / `Downstream`：按 `--depth` 展开变量链。
+- 相对路径、行号、列号与所在行源码（`--detail summary` 关闭片段）；
+- 符号定义位置（索引中有定义时）；
+- 函数、方法、类型、字段、全局变量和局部变量均可查。
 
-支持：
-
-- 局部变量、参数、全局变量、结构体/类字段；
-- 直接调用的实参 → 形参、return → 调用者赋值（`[inferred]`）；
-- 字面量/表达式来源（例如 `literal/expr 3 -> bump::x`）；
-- 简单局部绑定如 `p=&x; *p=5`，以及 `int *q=p; *q=5`、`q=p` 后的指针副本，可推断对目标变量的写入；有分支、多个候选或未知 pointee 时不传播。可识别的外部
-  `memcpy` 和 `memmove` 调用会记录复制关系。用 `status` 查看未解析事件的原因分布。
-
-限制：
-
-- 时间线保留静态引用历史。局部赋值来源估计覆盖顺序语句和简单分支；循环和 switch 后的读取显示 `after loop/switch boundary; reaching writes unknown`，不把循环体里的赋值当成确定来源；
-- 复杂别名和动态数组下标仍可能无法解析；
-- 只展开直接调用；虚函数/函数指针/回调不展开；
-- 字段按类符号聚合，不区分具体对象实例；
-- 宏、模板、动态派发近似；
-- dataflow 需要额外 AST 遍历，大项目索引会变慢。
+`--limit N` 控制每页条数，`--cursor` 翻页。局部变量同名时用限定名（例如 `attach::local`）或 id 精确选择。
+结果只包含已索引的项目文件中的引用；它不是数据流分析，不表示值从哪里来、到哪里去。
+原 `--mode full` 与 `cppgraph dataflow` 变量数据流功能已移除。`standard` 模式保留的 pointer-only flow 仅用于间接调用候选（`unresolved --category indirect`）。
 
 ---
 
@@ -1149,7 +1132,7 @@ cppgraph help troubleshooting --cn
 | `cppgraph_affected` | `files`（可选数组）, `tests_only` |
 | `cppgraph_cycles` | `limit` |
 | `cppgraph_unresolved` | `limit`, `tu`, `file`, `category`, `reason`, `function`, `group_by`, `cursor` |
-| `cppgraph_dataflow` | `variable`, `function`, `depth`, `limit`, `access`, `scope`, `direction`, `shared`, `group_by`, `cursor` |
+| `cppgraph_references` | `symbol`, `limit`, `cursor`, `detail`, `max_chars` |
 | `cppgraph_help` | `topic`（默认 overview）、`language`（en 或 cn）、`max_chars` |
 | `cppgraph_status` | `detail`, `max_chars` |
 | `cppgraph_diagnostics` | `file`, `tu`, `function`, `severity`, `message`, `origin`, `group_by`, `limit`, `cursor` |
@@ -1159,9 +1142,6 @@ cppgraph help troubleshooting --cn
 同名类型可在 CLI 和 MCP 的符号参数中加类型前缀，例如 `cppgraph show "struct Item"` 和
 `cppgraph show "typedef Item"`。同样支持 `enum`、`union` 和 `class`。反向调用树会展开相关虚方法，
 `impact` 单独列出推断的重写关系和基类方法。路径数量按不同的符号序列统计，同一对函数的多处调用只计一次。
-
-变量访问的 `scope` 支持 `local`、`parameter`、`global`、`field`、`array`、`return` 和 `pointer`。
-查看完整访问记录时，CLI 可用 `--access all --limit 0`，MCP 使用 `access="all"` 并按 `cursor` 翻页。
 
 升级后执行一次 `cppgraph index`，让旧索引补齐诊断和变量短名。索引覆盖率的分母是本次配置选中的去重翻译单元数，分子包括成功和部分解析的单元。无错误解析率只计成功单元。两项指标都不衡量测试执行覆盖率。
 
@@ -1179,22 +1159,20 @@ cppgraph unresolved --reason overloaded_reference --detail full
 cppgraph unresolved --reason callable_parameter
 cppgraph unresolved --category indirect --detail full --max-chars 4000
 cppgraph callees main --relation all --include-candidates
-cppgraph dataflow state --access write --group-by function
-cppgraph dataflow --function main --scope global --access read
-cppgraph dataflow --shared --limit 20
-cppgraph dataflow state --direction upstream
+cppgraph references A::member
+cppgraph references Holder::ptr --limit 20
 ```
 
 - `diagnostics` 默认合并位置、级别和消息相同的记录，显示受影响的翻译单元数。`--function` 选取索引中包含该函数的翻译单元，诊断也可能来自头文件或同一单元内的其他函数。支持关联诊断的查询可加 `--no-include-diagnostics` 关闭提示，MCP 中传 `include_diagnostics=false`。
 - 诊断的 `--group-by none --detail full` 额外显示 libclang 的 category、option、ranges、notes 和 fix-its；这些修复建议不会自动应用。默认分组输出保持原样。
  - 诊断按来源分为 `project` 和 `toolchain`。来自系统头或因 GCC/MSVC 等目标工具链与 libclang 内建不兼容产生的诊断归为 `toolchain`；它们只作警告，不计入项目错误数，也不会让只有该告警的 TU 变成 partial。`diagnostics` 默认只看 `project`，并在有隐藏项时显示数量和 `--origin toolchain` 提示；`--origin all` 显示全部，`--group-by origin` 汇总。`status` 会显示 `Toolchain diagnostics: N in M TU(s)`。libclang 解析使用 `-ferror-limit=0`，工具链诊断再多也不会提前停止。
-- `diagnostics`、`unresolved` 和变量访问列表支持分页。看到 `Next cursor: 20` 时，在相同查询上加 `--cursor 20`。游标表示记录偏移量，重建索引或变更过滤条件后从第一页重新查询。预算容不下单条记录时提高 `--max-chars`，最低 256。普通树和追踪输出按行截断，需调整预算或深度。
+- `diagnostics`、`unresolved` 支持分页；`references` 使用 `--limit` / `--cursor` 翻页。看到 `Next cursor: 20` 时，在相同查询上加 `--cursor 20`。游标表示记录偏移量，重建索引或变更过滤条件后从第一页重新查询。预算容不下单条记录时提高 `--max-chars`，最低 256。普通树和追踪输出按行截断，需调整预算或深度。
 - 所有 MCP 工具的 `max_chars` 默认值为 12000 字符，显式设置可提高预算。`context` 还受 `max_tokens` 限制。支持 `detail` 的工具可选 `summary`、`normal` 或 `full`。未解析调用的普通模式最多列出每个调用点的前三个候选，完整模式显示证据链。分组和摘要查询跳过候选遍历。
 - `--group-by location` 按文件、行、列合并不同翻译单元中的记录，显示原始记录数和翻译单元数。同一位置可能有多个宏展开或嵌套表达式。取消分组可查看每条记录。
 - `--group-by reason` 按调用分类和 AST 证据汇总。`dependent_member` 给出能提取的成员名称、接收对象和类型。`overloaded_reference` 显示可见声明数量，最多保存 32 条签名及位置。即使只看到一个声明，模板实例化时的最终选择仍可能变化。零候选的引用仍保留在 `unknown`。
 - 间接调用可按 `lambda`、`functor`、`callable_parameter`、`dependent_callable` 和 `function_pointer` 筛选。模板参数的候选可能来自不同实例，仅用于追查来源。工具不会把推断候选写成直接调用边。`unclassified` 表示没有更细的原因标记，可配合 `--category unknown` 查看。
 - `relation` 可选 `direct`、`virtual`、`registered`、`indirect`、`candidate` 和 `all`。`virtual` 筛选声明为虚方法的调用，无法证明运行期发生了动态派发。间接调用和候选仅查询根符号的一跳，不参与确定调用图的递归展开。反向查询需要检查索引中的间接调用点。
-- 变量追踪支持 `upstream`、`downstream` 和 `both`。指定 `access`、`scope`、`shared` 或 `group_by` 时改查访问事件。复合赋值和自增同时算作读写，初始化单独用 `init` 查询。`shared` 按符号识别多个函数访问的全局变量或字段，字段可能属于不同实例，共享访问不能证明存在并发竞争。
+- `references` 返回符号的语义引用位置（字段读写、取地址、传参、类型使用等），带文件和行列；同名局部变量可用限定名或 id 选择。它不是完整数据流，也不追踪指针的指向对象。
 
 给 AI 的提示词示例：
 
@@ -1398,8 +1376,7 @@ python -m cppgraph implementations SYMBOL [--project P] [--db DB]
 python -m cppgraph affected [FILES...] [--tests-only] [--project P] [--db DB]
 python -m cppgraph cycles   [--limit N] [--project P] [--db DB]
 python -m cppgraph unresolved [--limit N] [--tu TU] [--file FILE] [--project P] [--db DB]
-python -m cppgraph dataflow VARIABLE [--function FUNC] [--depth N] [--limit N]
-                           [--project P] [--db DB]
+python -m cppgraph references SYMBOL [--limit N] [--cursor N] [--project P] [--db DB]
 python -m cppgraph context QUERY [--max-files N] [--max-tokens N] [--project P] [--db DB]
                            (alias of context; takes multiple words)
 python -m cppgraph mcp     [--db DB] [--project P]

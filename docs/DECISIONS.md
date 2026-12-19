@@ -18,7 +18,7 @@ Python 工作进程内加载 libclang，满足部分环境只有 Python 能读�
 
 ## 03　索引分层，失败与未启用要可见
 
-`basic`、`standard`、`full` 分别服务轻量查询、调用证据和变量分析。默认模式保留回调候选所需的关系，避免所有项目都承担完整变量分析成本。模式不足时返回启用方式。检查点用于恢复，读者看到的是已提交的主图。
+`basic` 和 `standard` 分别服务轻量查询与调用证据。默认模式保留回调候选所需的关系；旧的 `full` 变量数据流模式已移除，变量位置查询改用基于 AST 引用的 `references`（Find All References）。模式不足时返回启用方式。检查点用于恢复，读者看到的是已提交的主图。
 
 覆盖率用已选 TU 为分母，分子为 success 加 partial。完整解析率只计 success。不存在的源文件、失败 TU 和有错误的部分解析分别报告。失败 TU 可能仍有旧图，不要把它作为最新证据。见 [资源和恢复测试](../tests/test_scaling.py)、[增量测试](../tests/test_incremental.py)。
 

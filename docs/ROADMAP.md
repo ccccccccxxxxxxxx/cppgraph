@@ -2,7 +2,7 @@
 
 [交接入口](HANDOFF.md) · [决策](DECISIONS.md) · [验证方法](BENCHMARKS.md)
 
-这里是截至 0.5.2 的候选优先级，供用户选择下一项工作。当前请求和实际缺陷优先。旧文档中的 `index --dataflow` 是早期设想，已由 `--mode basic|standard|full` 取代。不要重复引入该开关。
+这里是截至 0.5.2 的候选优先级，供用户选择下一项工作。当前请求和实际缺陷优先。旧文档中的 `index --dataflow` 是早期设想，已由 `--mode basic|standard` 取代。`feat/references` 分支已移除 `full` 变量数据流功能（`cppgraph dataflow`），改为实现基于 AST 引用的 `cppgraph references`（Find All References）。
 
 ## 已有实现
 
@@ -30,7 +30,7 @@
 ## P1　消除已测退化并扩大数据流验证
 
 1. **首次汇总与真实删除成本。** 上次单轮汇总从 26.30 秒增至 39.39 秒，删除一个 TU 从 1.65 秒增至 1.88 秒。先在相同副本上重复测量，区分排序、磁盘和缓存影响。复测高扇出共享头真实变化、组合筛选深分页及极大单位置。验收时核对原始计数、变体、TU 数、游标边界、回滚和空间代价。
-2. **控制流与到达定义。** 保留标准模式下回调候选追踪，先验证函数内覆盖赋值、分支合流、提前返回和循环，再扩大别名、结构体与数组、跨函数参数和返回值。区分来源候选与确定读写，核对 standard 与 full 的共同结果及模式切换后的全量一致性。用 [数据流测试](../tests/test_dataflow.py) 和 [间接调用测试](../tests/test_indirect.py) 做起点。
+2. **控制流与到达定义（已停止）。** `feat/references` 已移除 `full` 数据流模式；保留 standard 下回调候选所需的 pointer-only flow。相关回归改为 [引用查询测试](../tests/test_references.py) 和 [间接调用测试](../tests/test_indirect.py)。
 
 ## 维护方式
 

@@ -17,7 +17,9 @@ OPTIONS_CN = {
     'Sample source for cppgraph check': '供 cppgraph check 检查的样例源文件',
     'Default exclude glob (repeatable)': '默认排除模式，可重复指定',
     'Maximum source size in MB': '源文件大小上限，单位 MB',
-    'Graph only, callable evidence (default for new indexes), or full dataflow': 'basic 基础图，standard 增加调用证据（新库默认），full 增加变量数据流',
+    'Graph only, or callable evidence (default for new indexes)': 'basic 基础图，standard 增加调用证据（新库默认）',
+    'Symbol name, e.g. A::member or a local variable name': '符号名，例如 A::member 或局部变量名',
+    'Max reference sites to show (default: %(default)s)': '最多显示的引用位置数，默认为 %(default)s',
     'Soft parser and writer memory budget (default: 8G)': '解析和写库进程的内存软预算，默认 8G',
     'Timeout per parser task (default: disabled)': '单个解析任务的超时秒数，默认不限时',
     'Number of parallel parser workers': '并行解析进程数',
@@ -127,7 +129,6 @@ GUIDES_CN = {
     "modes": """索引模式
   basic      提取符号、包含关系、调用图、继承和基础诊断。
   standard   在 basic 基础上增加间接调用候选和 C++ 调用证据。新建 CLI 索引默认使用此模式。
-  full       在 standard 基础上增加变量读写和数据流分析。
 
 用 cppgraph status 查看当前模式。已有索引沿用上一次的模式。
 切换模式会重建索引。如需保留多个模式，可用 --db 分别指定数据库。""",
@@ -141,7 +142,7 @@ GUIDES_CN = {
 --log 默认追加到工程下的 .cppgraph/index.log，也可用 --log FILE 指定文件。
 --quiet 只在终端显示摘要，可同时使用 --log。
 
-只查调用图可用 basic，需要函数指针候选时用 standard，分析变量时用 full。
+只查调用图可用 basic，需要函数指针候选时用 standard。
 中断恢复请查看 cppgraph help recovery --cn。""",
     "recovery": """增量更新和断点恢复
   cppgraph index --log
@@ -187,7 +188,7 @@ COMMANDS = {
     "callees": "查找该符号调用了谁",
     "tree": "以树形显示上游或下游调用关系",
     "path": "查找两个符号之间的最短调用路径",
-    "dataflow": "追踪变量声明、初始化、读写、传参和返回值",
+    "references": "查找符号被引用的位置（类似 IDE 的查找所有引用）",
     "impact": "评估修改符号的影响范围",
     "affected": "查找文件变更影响的测试及依赖项",
     "cycles": "检查循环包含关系，发现循环时退出码为 1",
@@ -202,18 +203,19 @@ COMMANDS = {
 
 TITLES = {
     "Project and index": "工程与索引", "Supplemental sources": "补充源文件",
-    "Code navigation": "代码导航", "Calls and data flow": "调用与数据流",
+    "Code navigation": "代码导航", "Calls and references": "调用与引用",
     "Change analysis": "变更分析", "MCP and tools": "MCP 与工具",
     "positional arguments": "位置参数", "options": "选项", "optional arguments": "选项",
     "Progress and logs": "进度与日志", "Indexing": "索引设置", "Project and files": "工程与文件",
 }
 
-EVIDENCE_CN = "间接调用候选需要 standard 或 full 模式。候选是静态推断结果。"
+EVIDENCE_CN = "间接调用候选需要 standard 模式。候选是静态推断结果。"
+REFERENCES_CN = "列出已索引的语义引用位置（含 file:line 和上下文）。这不是变量数据流分析。"
 NOTES_CN = {
     "show": "重载可用带引号的限定签名或候选项中的 id:<USR> 精确选择。",
     "index": "扫描、解析和写库分别计数，等待较长时每 10 秒提示一次进度。\n\n" + GUIDES_CN["modes"],
     "init": "--compile-db 指定编译参数来源，--project 决定索引范围。索引设置在使用 --index 时生效。",
-    "dataflow": "需要 full 模式，请先运行 cppgraph index --mode full。\n用 --function 区分同名变量。源码顺序不代表实际执行顺序，指针和别名分析存在局限。",
+    "references": REFERENCES_CN,
     "callers": EVIDENCE_CN, "callees": EVIDENCE_CN, "unresolved": EVIDENCE_CN,
     "sources": "参数优先级依次为主编译库、文件集编译库、手动配置、模板、最近的主编译单元。",
     "sources add": "头文件目录用 --include 指定，头文件通过包含它的编译单元解析。",
@@ -244,8 +246,8 @@ def render_cn(parser, topic):
               for line in ["", TITLES[group], *(f"  {n:17} {COMMANDS[n]}" for n in names.split())]),
             "", "常用示例",
             "  cppgraph path main send_data",
-            "  cppgraph index --mode full",
-            "  cppgraph dataflow local --function bump",
+            "  cppgraph index --mode standard",
+            "  cppgraph references A::member",
             "  cppgraph help sources add --cn",
             "", "专题帮助",
             "  cppgraph help performance --cn       并发、内存、超时和日志",

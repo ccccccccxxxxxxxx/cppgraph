@@ -24,7 +24,7 @@ TU 是按某套编译参数解析的翻译单元。一个头文件可能同时�
 | 增量调度 | [indexer.py](../cppgraph/indexer.py) 的 `_load_entries`、`index_project`、`_index_project` | 文件状态、参数变化、缺失头恢复、失败重试、模式和提取版本变化 |
 | 执行和恢复 | [stream.py](../cppgraph/stream.py) 的 `scheduled`、`stream`、`restore` 和 [progress.py](../cppgraph/progress.py) | 进程资源、超时、检查点有效性、进度与日志 |
 | 语义提取 | [extract.py](../cppgraph/extract.py) 的 `parse_and_extract`、`_overridden_methods` | 符号 USR、引用、声明来源、原生 override、诊断、包含边 |
-| 间接调用和变量 | [call_details.py](../cppgraph/call_details.py)、[dataflow_extract.py](../cppgraph/dataflow_extract.py) | 调用对象、候选、参数与返回值、别名及跨 TU 的近似关系 |
+| 间接调用与引用 | [call_details.py](../cppgraph/call_details.py)、[callable_flow.py](../cppgraph/callable_flow.py) | 调用对象、候选、参数与返回值；standard 的 pointer-only flow 只用于间接调用候选；引用索引记录语义引用位置 |
 | 存储与读取 | [store.py](../cppgraph/store.py) 的 `Store` | 建表、迁移、归属、删除、合并、聚合、遍历和只读访问 |
 | 查询与呈现 | [query.py](../cppgraph/query.py) 的 `Query`、[reports.py](../cppgraph/reports.py) 的 `Reports` | 歧义、证据路径、分页、预算、完整性提示 |
 | 对外接口 | [cli.py](../cppgraph/cli.py)、[mcp_server.py](../cppgraph/mcp_server.py)、[report_options.py](../cppgraph/report_options.py) | CLI 参数、MCP schema、默认值和校验、共享查询逻辑 |
@@ -34,10 +34,9 @@ TU 是按某套编译参数解析的翻译单元。一个头文件可能同时�
 | 模式 | 保留的数据 | 常见用途 |
 |---|---|---|
 | basic | 符号、包含、调用、继承、编译诊断和基础未解析记录 | 降低分析成本 |
-| standard | basic 加调用证据、函数指针候选所需的关系 | 新 CLI 索引默认值 |
-| full | standard 能力及变量访问和数据流分析 | 变量读写、跨函数追踪 |
+| standard | basic 加调用证据、函数指针候选所需的关系、引用索引 | 新 CLI 索引默认值 |
 
-CLI 未显式选模式时优先沿用已有索引模式。直接调用 Python 的 `index_project` 默认参数为 `"full"`，传 `mode=None` 才进入自动选择。测试和基准应显式指定模式。切换模式会重建图。
+CLI 未显式选模式时优先沿用已有索引模式。直接调用 Python 的 `index_project` 默认参数为 `"standard"`，传 `mode=None` 才进入自动选择。`full` 变量数据流模式已移除。测试和基准应显式指定模式。切换模式会重建图。
 
 ## 数据库与一致性
 
@@ -50,7 +49,7 @@ CLI 未显式选模式时优先沿用已有索引模式。直接调用 Python �
 | `edges`、`includes` | 记录源、目标、类别、位置与所属 TU。反向包含遍历保持同一 TU，避免把互斥的宏配置拼在一起 |
 | `unresolved_calls` | 原始调用记录，保留 TU、源码位置、类别、原因和候选相关信息 |
 | `uc_facts`、`uc_locations`、`uc_seek`、`meta.call_catalog` | 证据聚合、位置聚合、原始分页起点和计数缓存。`call_catalog` 是 meta 表中的键。改动后核对原始行数、分组权重与不同 TU 数 |
-| `variable_events`、`variable_flows` | 变量事件和流关系，standard 只保留可调用对象分析所需的部分信息 |
+| `symbol_refs`、`ref_targets` | 语义引用位置（Find All References）与目标符号名称；按 TU 归属，增量删除只清对应 TU。`callable_flows`、`callable_owners` 只保存 standard 的间接调用候选证据 |
 
 主图通过一次事务对外发布。恢复日志独立提交，每个工作进程不直接写主图。中断时允许复用通过输入与文件状态校验的成功结果。`--force` 用于跳过恢复并重解析。失败 TU 可能保留上一次的图，查询需提示旧证据风险。索引模式迁移失败时检查回滚路径。
 

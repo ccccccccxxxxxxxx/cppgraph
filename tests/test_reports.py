@@ -116,14 +116,6 @@ void take(void (*f)(void)) { f(); }
 void start(void) { take(target); }
 """
     with build(tmp_path, {"a.c": code}) as q:
-        writes = call_tool(q, "cppgraph_dataflow", {"access": "write", "variable": "state"})
-        assert "target" in writes and "read_state" not in writes
-        assert "target" in q.dataflow("state", access="read")
-        assert "read_state" in q.dataflow("state", access="read", group_by="function")
-        assert "state" in call_tool(q, "cppgraph_dataflow", {"shared": True})
-        assert "state" in q.dataflow(None, scope="global", function="target")
-        assert "Next cursor: 1" in q.dataflow("state", access="read", limit=1)
-        assert "read_state" in q.dataflow("state", access="read", cursor=1)
         assert "candidate target" in q.callees("take", relation="candidate")
         assert "candidate caller take" in q.callers("target", relation="candidate")
         assert "candidate" not in q.callees("take", relation="direct")

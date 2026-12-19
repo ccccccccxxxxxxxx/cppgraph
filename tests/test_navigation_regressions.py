@@ -61,24 +61,6 @@ int operate(Device& v) {return v.read() + dispatch(v);}
         assert "operate" not in q.callers("Interface::read", relation="direct")
 
 
-def test_declaration_owner_and_access_scope(tmp_path):
-    code = """int grid[3];
-int zeta(int value) {return value + grid[value];}
-int other(int value) {return value;}
-int alpha(void) {return zeta(1) + other(2);}
-"""
-    with build(tmp_path, {"a.c": code}) as q:
-        text = q.dataflow("value")
-        assert " in zeta " in text and " in other " in text and " in alpha " not in text
-        assert "No variable found" in q.dataflow("value", "alpha")
-        assert "zeta::value" in q.dataflow("value", "zeta")
-        for scope in ("array", "return"):
-            result = call_tool(q, "cppgraph_dataflow", {"scope": scope})
-            assert "Variable access" in result
-        text = call_tool(q, "cppgraph_dataflow", {"variable":"value", "function":"zeta", "limit":1})
-        assert "--limit 0" not in text and "cursor" in text
-
-
 def test_path_spelling_and_source_without_includes(tmp_path):
     files = {"Types.h": "int run(void);", "Unit.c": '#include "Types.h"\nint run(void){return 1;}',
              "Solo.c": "int independent(void){return 3;}"}

@@ -18,13 +18,8 @@ OPTIONS = {
     "status": DISPLAY,
     "node": {**RELATED, "max_chars": DISPLAY["max_chars"]},
     "call_tree": {**RELATED, "max_chars": DISPLAY["max_chars"]},
-    "dataflow": {
-        **PAGED, **RELATED,
-        "access": (["all", "read", "write", "init", "address"], "Filter events (readwrite counts for both)"),
-        "scope": (["local", "parameter", "global", "field", "array", "return", "pointer"], "Filter by variable scope"),
-        "direction": (["both", "upstream", "downstream"], "Direction for a variable trace"),
-        "shared": (bool, "Find globals or fields accessed in multiple functions"),
-        "group_by": (["none", "function", "file", "variable"], "Group access events"),
+    "references": {
+        **PAGED,
     },
     "unresolved": {
         "category": (["external", "builtin", "indirect", "ambiguous", "unknown"], "Filter by call classification"),

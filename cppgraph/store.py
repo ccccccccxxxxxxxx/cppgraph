@@ -80,50 +80,6 @@ CREATE TABLE IF NOT EXISTS files(
   source_set  TEXT NOT NULL DEFAULT ''
 );
 
-CREATE TABLE IF NOT EXISTS variable_events(
-  var        TEXT NOT NULL,
-  name       TEXT NOT NULL,
-  qualified  TEXT NOT NULL DEFAULT '',
-  scope      TEXT NOT NULL DEFAULT '',
-  kind       TEXT NOT NULL,
-  func       TEXT NOT NULL DEFAULT '',
-  cls        TEXT NOT NULL DEFAULT '',
-  file       TEXT NOT NULL DEFAULT '',
-  line       INTEGER NOT NULL DEFAULT 0,
-  col        INTEGER NOT NULL DEFAULT 0,
-  is_def     INTEGER NOT NULL DEFAULT 0,
-  expr       TEXT NOT NULL DEFAULT '',
-  confidence REAL NOT NULL DEFAULT 1.0,
-  tu         TEXT NOT NULL DEFAULT '',
-  UNIQUE(var, kind, file, line, col, tu)
-);
-CREATE INDEX IF NOT EXISTS ix_ve_var ON variable_events(var, line);
-CREATE INDEX IF NOT EXISTS ix_ve_func ON variable_events(func, line);
-CREATE INDEX IF NOT EXISTS ix_ve_name ON variable_events(name);
-CREATE INDEX IF NOT EXISTS ix_ve_qualified ON variable_events(qualified);
-CREATE INDEX IF NOT EXISTS ix_ve_tu ON variable_events(tu);
-CREATE INDEX IF NOT EXISTS ix_ve_shared ON variable_events(var,func)
-  WHERE scope IN ('global','field') AND func!=''
-    AND kind IN ('read','write','readwrite','address','init');
-CREATE INDEX IF NOT EXISTS ix_ve_unresolved ON variable_events(expr) WHERE kind='unresolved';
-
-CREATE TABLE IF NOT EXISTS variable_flows(
-  src        TEXT NOT NULL,
-  dst        TEXT NOT NULL,
-  src_name   TEXT NOT NULL DEFAULT '',
-  dst_name   TEXT NOT NULL DEFAULT '',
-  kind       TEXT NOT NULL,
-  file       TEXT NOT NULL DEFAULT '',
-  line       INTEGER NOT NULL DEFAULT 0,
-  col        INTEGER NOT NULL DEFAULT 0,
-  confidence REAL NOT NULL DEFAULT 1.0,
-  tu         TEXT NOT NULL DEFAULT '',
-  UNIQUE(src, dst, kind, file, line, col, tu)
-);
-CREATE INDEX IF NOT EXISTS ix_vf_src ON variable_flows(src, line);
-CREATE INDEX IF NOT EXISTS ix_vf_dst ON variable_flows(dst, line);
-CREATE INDEX IF NOT EXISTS ix_vf_kind ON variable_flows(kind);
-CREATE INDEX IF NOT EXISTS ix_vf_tu ON variable_flows(tu);
 
 CREATE TABLE IF NOT EXISTS translation_units(
   id INTEGER PRIMARY KEY,
@@ -147,6 +103,25 @@ CREATE TABLE IF NOT EXISTS callable_owners(
   PRIMARY KEY(unit,flow)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS ix_callable_flow ON callable_owners(flow);
+
+-- Find All References: one row per reference site; names are normalized per target
+-- so repeated references do not repeat long USRs and qualified names.
+CREATE TABLE IF NOT EXISTS ref_targets(
+  id        TEXT PRIMARY KEY,
+  name      TEXT NOT NULL,
+  qualified TEXT NOT NULL DEFAULT '',
+  kind      TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS symbol_refs(
+  target TEXT NOT NULL,
+  file   TEXT NOT NULL,
+  line   INTEGER NOT NULL,
+  col    INTEGER NOT NULL,
+  tu     TEXT NOT NULL,
+  UNIQUE(target, file, line, col, tu)
+);
+CREATE INDEX IF NOT EXISTS ix_ref_target ON symbol_refs(target, file, line);
+CREATE INDEX IF NOT EXISTS ix_ref_tu ON symbol_refs(tu);
 
 CREATE TABLE IF NOT EXISTS diagnostics(
   tu TEXT NOT NULL REFERENCES translation_units(path) ON DELETE CASCADE,
@@ -278,6 +253,11 @@ class Store:
             self.con.row_factory = sqlite3.Row
             self.con.executescript(SCHEMA)
             self.con.execute("PRAGMA foreign_keys=ON")
+            # The variable dataflow feature was removed in favour of references.
+            # Drop legacy tables when an old database is reopened for indexing.
+            for _legacy_table in ("variable_events", "variable_flows"):
+                if self._has_table(_legacy_table):
+                    self.con.execute("DROP TABLE " + _legacy_table)
             # Forward-compatible migration for indexes created before the
             # virtual-dispatch column existed.
             cols = {r[1] for r in self.con.execute("PRAGMA table_info(nodes)")}
@@ -343,7 +323,7 @@ class Store:
         """Only for an empty graph inside a transaction. Rollback restores DDL."""
         self._require_write()
         indexes = []
-        for table in ("edges", "includes", "unresolved_calls", "variable_events", "variable_flows"):
+        for table in ("edges", "includes", "unresolved_calls", "symbol_refs"):
             for name, sql in self.con.execute(
                 "SELECT name,sql FROM sqlite_master WHERE type='index' AND tbl_name=? "
                 "AND sql IS NOT NULL", (table,)
@@ -611,8 +591,7 @@ class Store:
                 if self.meta_get("call_reports"):
                     self.con.execute("INSERT OR IGNORE INTO changed_calls SELECT file FROM unresolved_calls WHERE tu=?", (tu,))
                 self.con.execute("DELETE FROM unresolved_calls WHERE tu=?", (tu,))
-            self.con.execute("DELETE FROM variable_events WHERE tu=?", (tu,))
-            self.con.execute("DELETE FROM variable_flows WHERE tu=?", (tu,))
+            self.con.execute("DELETE FROM symbol_refs WHERE tu=?", (tu,))
             self.con.execute(
                 "INSERT OR IGNORE INTO changed_nodes "
                 "SELECT v.node_id FROM translation_units t JOIN node_owners o ON o.unit=t.id "
@@ -719,50 +698,11 @@ class Store:
         self.con.executemany("INSERT OR IGNORE INTO callable_owners VALUES(?,?)", owners)
 
     def callable_sources(self, var, limit):
-        if self.meta_get("mode") != "standard" or not self._has_table("callable_flows"):
-            return self.variable_flows_for(var, "up", limit)
+        if not self._has_table("callable_flows"):
+            return []
         return [dict(r) for r in self._rows(
             "SELECT * FROM callable_flows WHERE dst=? GROUP BY src,kind,file,line,col "
             "ORDER BY file,line,col,kind,src LIMIT ?", (var, limit))]
-
-    def insert_variable_events(self, recs: Iterable[dict[str, Any]]) -> None:
-        self._require_write()
-        rows = (
-            (
-                r["var"], r.get("name", ""), r.get("qualified", ""), r.get("scope", ""),
-                r.get("kind", ""), r.get("func", ""), r.get("cls", ""),
-                r.get("file", ""), _clamp_int(r.get("line")), _clamp_int(r.get("col")),
-                _clamp_int(r.get("is_def")), r.get("expr", ""),
-                float(r.get("confidence", 1.0)), r.get("tu", ""),
-            )
-            for r in recs
-        )
-        with self._lock:
-            self.con.executemany(
-                "INSERT OR IGNORE INTO variable_events"
-                "(var,name,qualified,scope,kind,func,cls,file,line,col,is_def,expr,confidence,tu)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                rows,
-            )
-
-    def insert_variable_flows(self, recs: Iterable[dict[str, Any]]) -> None:
-        self._require_write()
-        rows = (
-            (
-                r["src"], r["dst"], r.get("src_name", ""), r.get("dst_name", ""),
-                r.get("kind", ""), r.get("file", ""), _clamp_int(r.get("line")),
-                _clamp_int(r.get("col")), float(r.get("confidence", 1.0)),
-                r.get("tu", ""),
-            )
-            for r in recs
-        )
-        with self._lock:
-            self.con.executemany(
-                "INSERT OR IGNORE INTO variable_flows"
-                "(src,dst,src_name,dst_name,kind,file,line,col,confidence,tu)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?)",
-                rows,
-            )
 
     def _has_table(self, table: str) -> bool:
         row = self.con.execute(
@@ -770,117 +710,64 @@ class Store:
         ).fetchone()
         return row is not None
 
-    def variable_events_for(self, var: str, limit: int = 200) -> list[dict[str, Any]]:
-        if not self._has_table("variable_events"):
-            return []
-        sql = (
-            "SELECT var,name,qualified,scope,kind,func,cls,file,line,col,is_def,expr,"
-            "confidence,tu FROM variable_events WHERE var=? "
-            "ORDER BY file,line,col,kind"
-        )
-        params: list[Any] = [var]
-        if limit:
-            sql += " LIMIT ?"
-            params.append(int(limit))
-        seen: set[tuple[Any, ...]] = set()
-        out: list[dict[str, Any]] = []
-        for r in self._rows(sql, params):
-            key = (r["var"], r["kind"], r["file"], r["line"], r["col"])
-            if key in seen:
-                continue
-            seen.add(key)
-            out.append(dict(r))
-        return out
+    def insert_references(self, ref_targets, refs) -> None:
+        if not refs:
+            return
+        self._require_write()
+        targets = [
+            (str(t), v.get("name", ""), v.get("qualified", ""), v.get("kind", ""))
+            for t, v in (ref_targets or {}).items()
+        ]
+        rows = [
+            (r.get("target", ""), r.get("file", ""), _clamp_int(r.get("line")),
+             _clamp_int(r.get("col")), r.get("tu", ""))
+            for r in refs if r.get("target")
+        ]
+        with self._lock:
+            self.con.executemany(
+                "INSERT OR IGNORE INTO ref_targets(id,name,qualified,kind) "
+                "VALUES(?,?,?,?)", targets)
+            self.con.executemany(
+                "INSERT OR IGNORE INTO symbol_refs(target,file,line,col,tu) VALUES(?,?,?,?,?)",
+                rows)
 
-    def variable_flows_for(
-        self, var: str, direction: str = "both", limit: int = 500
-    ) -> list[dict[str, Any]]:
-        if not self._has_table("variable_flows"):
-            return []
-        where = {
-            "up": "dst=?",
-            "down": "src=?",
-            "both": "(src=? OR dst=?)",
-        }.get(direction, "(src=? OR dst=?)")
-        params: list[Any] = [var] if direction in {"up", "down"} else [var, var]
-        sql = (
-            "SELECT src,dst,src_name,dst_name,kind,file,line,col,confidence,tu "
-            f"FROM variable_flows WHERE {where} GROUP BY src,dst,kind,file,line,col "
-            "ORDER BY file,line,col,kind,src,dst"
-        )
-        if limit:
-            sql += " LIMIT ?"
-            params.append(int(limit))
-        return [dict(r) for r in self._rows(sql, params)]
-
-    def resolve_variable(
-        self, text: str, function: str | None = None, limit: int = 20
-    ) -> list[dict[str, Any]]:
-        if not self._has_table("variable_events"):
-            return []
-        raw = (text or "").strip()
-        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
-            raw = raw[1:-1]
+    def find_ref_targets(self, text: str, limit: int = 20) -> list[dict[str, Any]]:
+        """Find indexed reference targets (including locals) by name or qualified name."""
+        raw = (text or "").strip().strip('"').strip("'")
         if not raw:
             return []
+        if raw.startswith("id:"):
+            raw = raw[3:]
+            return [dict(r) for r in self._rows(
+                "SELECT t.*, (SELECT count(*) FROM symbol_refs r WHERE r.target=t.id) AS refs "
+                "FROM ref_targets t WHERE t.id=?", (raw,))]
         name = raw.split("::")[-1]
-        func_ids: set[str] = set()
-        if function:
-            funcs = self.resolve(function, limit=20)
-            func_ids = {f["id"] for f in funcs}
-            if not func_ids:
-                return []
-        # Choose one declaration row so location, scope and owner agree.
-        # Argument events carry the caller's ID, not the parameter's owner.
-        sql = """
-            WITH ranked AS (
-              SELECT *, count(*) OVER (PARTITION BY var) AS events,
-                     row_number() OVER (
-                       PARTITION BY var ORDER BY (kind='declare') DESC,
-                       is_def DESC, (kind='arg'), file,line,col,tu,rowid
-                     ) AS priority
-              FROM variable_events WHERE """
-        if self.meta_get("short_variable_names") == "1":
-            sql += "qualified=?" if "::" in raw else "name=?"
-            params = [raw]
-        else:
-            sql += "(name=? OR qualified=? OR qualified LIKE ?)"
-            params = [name, raw, "%::" + raw]
-        sql += """)
-            SELECT var,name,qualified,scope,
-                   CASE WHEN kind='declare' THEN func ELSE '' END AS func,
-                   cls,file,line,col,is_def,events
-            FROM ranked r WHERE priority=1"""
-        if func_ids:
-            ph = ",".join("?" for _ in func_ids)
-            sql += f""" AND CASE WHEN scope IN ('local','parameter','return')
-                THEN kind='declare' AND r.func IN ({ph})
-                ELSE EXISTS (SELECT 1 FROM variable_events e
-                             WHERE e.var=r.var AND e.func IN ({ph})) END"""
-            params.extend(sorted(func_ids) * 2)
-        sql += " ORDER BY is_def DESC, events DESC, qualified,var LIMIT ?"
-        params.append(int(limit))
-        out = [dict(r) for r in self._rows(sql, params)]
-        # Reorder to prefer exact qualified/name.
-        out.sort(
-            key=lambda r: (
-                0 if r.get("qualified") == raw else 1,
-                0 if r.get("name") == name else 1,
-                0 if r.get("is_def") else 1,
-                -int(r.get("events") or 0),
-            )
-        )
-        return out[:limit]
+        return [dict(r) for r in self._rows(
+            "SELECT t.*, (SELECT count(*) FROM symbol_refs r WHERE r.target=t.id) AS refs "
+            "FROM ref_targets t WHERE t.name=? OR t.qualified=? OR t.qualified LIKE ? "
+            "ORDER BY (t.qualified=?) DESC, refs DESC, t.qualified, t.id LIMIT ?",
+            (name, raw, "%::" + raw, raw, int(limit)))]
 
-    def variable_label(self, var: str, events: list[dict[str, Any]] | None = None) -> str:
-        if var.startswith("r:"):
-            return "<return>"
-        if var.startswith("expr:"):
-            return var
-        if events:
-            e = events[0]
-            return e.get("qualified") or e.get("name") or var
-        return var
+    def symbol_refs_count(self, targets) -> int:
+        ids = list(dict.fromkeys(str(t) for t in targets if t))
+        if not ids:
+            return 0
+        ph = ",".join("?" for _ in ids)
+        row = self.con.execute(
+            f"SELECT count(*) FROM (SELECT 1 FROM symbol_refs WHERE target IN ({ph}) "
+            "GROUP BY file,line,col)", ids).fetchone()
+        return int(row[0] if row else 0)
+
+    def symbol_refs_for(self, targets, limit: int = 50, cursor: int = 0) -> list[dict[str, Any]]:
+        """Reference sites for any target id, de-duplicated across translation units."""
+        ids = list(dict.fromkeys(str(t) for t in targets if t))
+        if not ids:
+            return []
+        ph = ",".join("?" for _ in ids)
+        sql = (f"SELECT file,line,col,min(tu) tu,count(distinct tu) units "
+               f"FROM symbol_refs WHERE target IN ({ph}) "
+               "GROUP BY file,line,col ORDER BY file,line,col LIMIT ? OFFSET ?")
+        return [dict(r) for r in self._rows(sql, [*ids, int(limit), int(cursor)])]
 
     def delete_file(self, path: str) -> None:
         self._path_spellings = None
@@ -891,8 +778,8 @@ class Store:
     def reset_legacy_graph(self) -> None:
         self._path_spellings = None
         # Legacy node_tu omitted shared declarations and cannot be backfilled.
-        for table in ("edges", "includes", "unresolved_calls", "variable_events",
-                      "variable_flows", "translation_units", "node_variants", "nodes", "files"):
+        for table in ("edges", "includes", "unresolved_calls", "symbol_refs", "ref_targets",
+                      "translation_units", "node_variants", "nodes", "files"):
             self.con.execute(f"DELETE FROM {table}")
         self.con.execute("DROP TABLE IF EXISTS node_tu")
 
@@ -904,6 +791,10 @@ class Store:
             self.con.execute(
                 "DELETE FROM callable_flows WHERE NOT EXISTS "
                 "(SELECT 1 FROM callable_owners WHERE flow=callable_flows.id)"
+            )
+            self.con.execute(
+                "DELETE FROM ref_targets WHERE NOT EXISTS "
+                "(SELECT 1 FROM symbol_refs r WHERE r.target=ref_targets.id)"
             )
             # Recompute affected USRs from their surviving declarations and
             # definitions in the same order as a fresh, path-sorted index.
@@ -1446,28 +1337,12 @@ class Store:
         else:
             out["synthetic_tus"] = 0
             out["source_sets"] = []
-        if self._has_table("variable_events"):
-            out["variable_events"] = self.con.execute(
-                "SELECT COUNT(*) FROM variable_events"
-            ).fetchone()[0]
-            out["variables"] = self.con.execute(
-                "SELECT COUNT(DISTINCT var) FROM variable_events"
-            ).fetchone()[0]
-            out["variable_reasons"] = dict(self.con.execute("""
-                SELECT expr,COUNT(*) FROM variable_events WHERE kind='unresolved'
-                GROUP BY expr ORDER BY COUNT(*) DESC
-            """))
-            out["variable_unresolved"] = sum(out["variable_reasons"].values())
-        else:
-            out["variable_events"] = 0
-            out["variables"] = 0
-            out["variable_unresolved"] = 0
-        if self._has_table("variable_flows"):
-            out["variable_flows"] = self.con.execute(
-                "SELECT COUNT(*) FROM variable_flows"
+        if self._has_table("symbol_refs"):
+            out["symbol_refs"] = self.con.execute(
+                "SELECT COUNT(*) FROM symbol_refs"
             ).fetchone()[0]
         else:
-            out["variable_flows"] = 0
+            out["symbol_refs"] = 0
         for key in ("indexed_at", "libclang", "project", "extraction_version", "source_encoding", "mode"):
             val = self.meta_get(key)
             if val is not None:

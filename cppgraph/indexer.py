@@ -134,7 +134,7 @@ def index_project(
     global_macros: dict[str, Any] | None = None,
     quiet: bool = False,
     log_path: str | None = None,
-    mode: str | None = "full",
+    mode: str | None = "standard",
     memory_limit: int = DEFAULT_BUDGET,
     timeout: float = 0,
     build_target: str | None = None,
@@ -218,10 +218,14 @@ def _index_project(
         progress.stage("Checking files and dependencies")
         resume = not force
         old_mode = store.meta_get("mode")
-        if old_mode is None and store.meta_get("indexed_at"):
-            old_mode = "full"
+        if mode == "full":
+            raise ValueError("the full/dataflow mode was removed; use standard")
+        if old_mode == "full":
+            progress.message("Dataflow mode was removed; rebuilding index in standard mode")
+            old_mode = "standard"
+            force = True
         mode = mode or old_mode or "standard"
-        if (mode not in {"basic", "standard", "full"} or not math.isfinite(timeout)
+        if (mode not in {"basic", "standard"} or not math.isfinite(timeout)
                 or timeout < 0 or memory_limit <= 0 or jobs < 1):
             raise ValueError("invalid mode, jobs, memory limit or timeout")
         if old_mode and mode != old_mode:
@@ -399,11 +403,9 @@ def _index_project(
                 store.insert_edges(res.get("edges", ()))
                 store.insert_includes(res.get("includes", ()))
                 store.insert_unresolved_calls(res.get("unresolved", ()), replace_tu=tu if replacing else None)
-                store.insert_variable_events(res.get("variable_events", []))
+                store.insert_references(res.get("ref_targets", {}), res.get("symbol_refs", ()))
                 if mode == "standard":
-                    store.add_callables(tu, res.get("variable_flows", []))
-                else:
-                    store.insert_variable_flows(res.get("variable_flows", []))
+                    store.add_callables(tu, res.get("callable_flows", []))
 
                 seen = set(res.get("files", []))
                 del res
@@ -540,9 +542,7 @@ def _index_project(
             "edges": stats.get("edges", 0),
             "files": stats.get("files", 0),
             "unresolved": stats.get("unresolved", 0),
-            "variable_events": stats.get("variable_events", 0),
-            "variable_flows": stats.get("variable_flows", 0),
-            "variables": stats.get("variables", 0),
+            "symbol_refs": stats.get("symbol_refs", 0),
             "source_encoding": source_encoding,
             "source_sets": len(source_sets or []),
             "synthetic": sum(1 for e in entries if e.synthetic),
@@ -561,8 +561,6 @@ def _index_project(
         )
         progress.message(f"cppgraph: mode={mode}, resumed={metrics['resumed']}, "
                          f"sampled peak={metrics['peak_bytes'] / 2**20:.0f} MiB")
-        if mode != "full":
-            progress.message("cppgraph: variable dataflow requires `cppgraph index --mode full`.")
         if summary["toolchain_diagnostics"]:
             progress.message(
                 f"cppgraph: warning: {summary['toolchain_diagnostics']} toolchain diagnostics "

@@ -33,7 +33,7 @@ def test_help_forms_match(args, capsys):
         assert capsys.readouterr().out == outputs[0]
 
 
-@pytest.mark.parametrize("name", ["query", "explore", "node", "extra", "sync"])
+@pytest.mark.parametrize("name", ["query", "explore", "node", "extra", "sync", "dataflow"])
 def test_removed_commands(name):
     with pytest.raises(SystemExit) as exc:
         main([name])
@@ -57,7 +57,7 @@ def test_top_level_help_format():
     assert "cppgraph path main send_data" in out
     assert "Supplemental sources:" in out
     assert "cppgraph sources add" in out
-    assert "cppgraph dataflow" in out
+    assert "cppgraph references" in out
 
 
 def _help(command):
@@ -96,7 +96,7 @@ def test_extra_source_help_is_explicit():
     assert "headers are parsed through source TUs" in out
 
 
-@pytest.mark.parametrize("topic", ["overview", "index", "dataflow", "sources add",
+@pytest.mark.parametrize("topic", ["overview", "index", "references", "sources add",
                                    "performance", "recovery", "modes", "troubleshooting"])
 @pytest.mark.parametrize("language", ["en", "cn"])
 def test_mcp_matches_cli_help(topic, language, capsys):

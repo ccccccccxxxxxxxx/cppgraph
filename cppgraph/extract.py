@@ -436,7 +436,7 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
     """Parse one translation unit and return plain dicts (picklable)."""
     started = time.time()
     tu_path = task["tu"]
-    mode = task.get("mode", "full")
+    mode = task.get("mode", "standard")
     args = list(task.get("args") or [])
     # Do not let the default 20-error limit stop parsing the rest of a TU:
     # compiler-header diagnostics are classified as toolchain warnings below.
@@ -448,8 +448,8 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
         "edges": [],
         "includes": [],
         "unresolved": [],
-        "variable_events": [],
-        "variable_flows": [],
+        "symbol_refs": [],
+        "ref_targets": {},
         "files": [],
         "errors": [],
         "error_count": 0,
@@ -541,6 +541,7 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
         unresolved: list[dict[str, Any]] = []
         includes: list[dict[str, Any]] = []
         seen_files: set[str] = {os.path.normpath(tu_path)}
+        ref_seen: set[tuple[str, str, int, int]] = set()
 
         def add_node(rec: dict[str, Any] | None) -> None:
             if not rec:
@@ -597,6 +598,45 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
             # has no file and must be traversed.
             if f is not None and not _included(f):
                 return
+
+            # Real (non-self) cursor references power Find All References.
+            # Declarations report themselves via .referenced; skip those.
+            try:
+                referenced = cur.referenced
+            except Exception:
+                referenced = None
+            if referenced is not None and f:
+                try:
+                    is_self = referenced.hash == cur.hash
+                except Exception:
+                    is_self = True
+                if not is_self:
+                    try:
+                        rf = (source_path(referenced.location.file.name)
+                              if referenced.location.file else None)
+                    except Exception:
+                        rf = None
+                    if rf and _included(rf):
+                        target = _nid(referenced)
+                        line = int(cur.location.line or 0)
+                        col = int(cur.location.column or 0)
+                        key = (target, f, line, col)
+                        if line and key not in ref_seen:
+                            ref_seen.add(key)
+                            result["symbol_refs"].append({
+                                "target": target, "file": f, "line": line, "col": col,
+                                "tu": os.path.normpath(tu_path),
+                            })
+                            if target not in result["ref_targets"]:
+                                rloc = referenced.location
+                                result["ref_targets"][target] = {
+                                    "name": referenced.spelling or "",
+                                    "qualified": _qualified(referenced),
+                                    "kind": KIND_MAP.get(referenced.kind, "symbol"),
+                                    "file": rf,
+                                    "line": int(rloc.line or 0),
+                                    "col": int(rloc.column or 0),
+                                }
 
             kind = KIND_MAP.get(cur.kind)
             me: str | None = None
@@ -822,14 +862,14 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
         result["errors"] = errors
         result["error_count"] = error_count
         try:
-            from .dataflow_extract import extract_dataflow
+            if mode == "standard":
+                from .callable_flow import extract_callable_flows
 
-            if mode != "basic":
-                result["variable_events"], result["variable_flows"] = extract_dataflow(
-                    tu, tu_path, _PROJECT, _EXCLUDES, unresolved, pointers_only=mode == "standard"
+                result["callable_flows"] = extract_callable_flows(
+                    tu, tu_path, _PROJECT, _EXCLUDES, unresolved
                 )
-        except Exception as exc:  # dataflow must not break call-graph extraction
-            result["errors"].append(f"dataflow extraction failed: {type(exc).__name__}: {exc}")
+        except Exception as exc:  # candidate evidence must not break call-graph extraction
+            result["errors"].append(f"callable flow extraction failed: {type(exc).__name__}: {exc}")
     except Exception as exc:  # never let one TU kill the batch
         result["errors"].append(f"{type(exc).__name__}: {exc}")
         result["error_count"] = 1

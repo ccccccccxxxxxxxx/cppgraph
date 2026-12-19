@@ -1053,40 +1053,42 @@ class DataflowExtractor:
         return self.events, self.flows
 
 
-def extract_dataflow(
+def extract_callable_flows(
     tu: Any, tu_path: str, project: str, excludes: list[str] | None = None, calls=(),
-    *, pointers_only=False
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+) -> list[dict[str, Any]]:
+    """Return the pointer-only flow evidence needed to resolve indirect callable targets.
+
+    Standard mode keeps only paths that lead to indirect call sites or start
+    at callable values. General variable dataflow is not part of the index.
+    """
     extractor = DataflowExtractor(tu, tu_path, project, list(excludes or []))
     extractor.indirect = {r.pop("cursor_hash"): r for r in calls if "cursor_hash" in r}
-    extractor.pointers_only = pointers_only
-    events, flows = extractor.run()
-    if pointers_only:
-        # Preserve the paths to indirect calls and from callable values.
-        # Keep cross-unit forwarding between parameters, returns and globals.
-        incoming, outgoing = {}, {}
-        for edge in flows:
-            src, dst = edge["src"], edge["dst"]
-            if not src.startswith("expr:"):
-                incoming.setdefault(dst, []).append(src)
-                outgoing.setdefault(src, []).append(dst)
+    extractor.pointers_only = True
+    _events, flows = extractor.run()
+    # Preserve the paths to indirect calls and from callable values.
+    # Keep cross-unit forwarding between parameters, returns and globals.
+    incoming, outgoing = {}, {}
+    for edge in flows:
+        src, dst = edge["src"], edge["dst"]
+        if not src.startswith("expr:"):
+            incoming.setdefault(dst, []).append(src)
+            outgoing.setdefault(src, []).append(dst)
 
-        def reach(graph, seeds):
-            seen = set(seeds)
-            todo = list(seen)
-            while todo:
-                for neighbor in graph.get(todo.pop(), ()):
-                    if neighbor not in seen:
-                        seen.add(neighbor)
-                        todo.append(neighbor)
-            return seen
+    def reach(graph, seeds):
+        seen = set(seeds)
+        todo = list(seen)
+        while todo:
+            for neighbor in graph.get(todo.pop(), ()):
+                if neighbor not in seen:
+                    seen.add(neighbor)
+                    todo.append(neighbor)
+        return seen
 
-        targets = reach(incoming, (root[0] for r in calls for root in r.get("roots", ())))
-        sources = reach(outgoing, (v for v in outgoing if v.startswith("fn:")))
-        boundary = ("g:", "p:", "r:", "f:")
-        through = reach(outgoing, (v for v in outgoing if v.startswith(boundary)))
-        exits = reach(incoming, (v for v in incoming if v.startswith(boundary)))
-        flows = [e for e in flows if not e["src"].startswith("expr:") and
-                 (e["src"] in sources or e["dst"] in targets or
-                  (e["src"] in through and e["dst"] in exits))]
-    return events, flows
+    targets = reach(incoming, (root[0] for r in calls for root in r.get("roots", ())))
+    sources = reach(outgoing, (v for v in outgoing if v.startswith("fn:")))
+    boundary = ("g:", "p:", "r:", "f:")
+    through = reach(outgoing, (v for v in outgoing if v.startswith(boundary)))
+    exits = reach(incoming, (v for v in incoming if v.startswith(boundary)))
+    return [e for e in flows if not e["src"].startswith("expr:") and
+            (e["src"] in sources or e["dst"] in targets or
+             (e["src"] in through and e["dst"] in exits))]

@@ -91,8 +91,8 @@ def _memory_size(value):
 
 
 def _index_options(parser):
-    parser.add_argument("--mode", choices=("basic", "standard", "full"),
-                        help="Graph only, callable evidence (default for new indexes), or full dataflow")
+    parser.add_argument("--mode", choices=("basic", "standard"),
+                        help="Graph only, or callable evidence (default for new indexes)")
     parser.add_argument("--memory-limit", type=_memory_size, default=DEFAULT_BUDGET,
                         help="Soft parser and writer memory budget (default: 8G)")
     parser.add_argument("--timeout", type=float, default=0, metavar="SECONDS",
@@ -651,10 +651,10 @@ def cmd_node(args: argparse.Namespace) -> int:
     return _with_query(args, lambda q: q.node(args.symbol, **options("node", vars(args))))
 
 
-def cmd_dataflow(args: argparse.Namespace) -> int:
+def cmd_references(args: argparse.Namespace) -> int:
     return _with_query(
         args,
-        lambda q: q.dataflow(args.variable, args.function, args.depth, args.limit, **options("dataflow", vars(args))),
+        lambda q: q.references(args.symbol, limit=args.limit, **options("references", vars(args))),
     )
 
 
@@ -819,7 +819,6 @@ Command format:
   cppgraph index --log
   cppgraph index --jobs 4 --log logs/build.log
   cppgraph index --mode standard --memory-limit 8G --timeout 600
-  cppgraph index --mode full
   cppgraph index --target debug --compile-db build/debug
   cppgraph index --quiet --log
   cppgraph index --compile-db D:/proj/build/compile_commands.json""",
@@ -888,33 +887,14 @@ Command format:
     _report_options(pn, "node")
     pn.set_defaults(func=cmd_node)
 
-    pdf = command(
-        "dataflow",
-        help="Trace a variable's static declare/init/read/write chain",
-        description=(
-            "Trace a variable's static definition, initialization, writes, reads, "
-            "and direct-call argument/return flows.\n\n"
-            "Tracks locals, parameters, globals, and fields. Source ordering is static, "
-            "not execution order; pointers/aliases, virtual dispatch, macros and templates "
-            "are approximate or unresolved."
-        ),
-        epilog="""Examples:
-  cppgraph index --mode full
-  cppgraph dataflow local --function bump --depth 2
-  cppgraph dataflow A::x --depth 3
-  cppgraph dataflow g_total --depth 2
-  cppgraph dataflow v --function main --limit 100
-""",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    _report_options(pdf, "dataflow")
-    pdf.add_argument("variable", nargs="?", help="Variable or field name")
-    pdf.add_argument("--function", default=None, help="Disambiguate a local/parameter by owner function")
-    pdf.add_argument("-d", "--depth", metavar="N", type=int, default=1, help="Flow hops to follow upstream/downstream (0 = timeline only)")
-    pdf.add_argument("-n", "--limit", metavar="N", type=int, default=50, help="Max timeline/flow entries (0 = all)")
-    pdf.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
-    pdf.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
-    pdf.set_defaults(func=cmd_dataflow)
+    pr = command("references", help="Find all references to a symbol (like IDE Find All References)")
+    pr.add_argument("symbol", help="Symbol name, e.g. A::member or a local variable name")
+    pr.add_argument("-n", "--limit", metavar="N", type=int, default=50,
+                    help="Max reference sites to show (default: %(default)s)")
+    pr.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
+    pr.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
+    _report_options(pr, "references")
+    pr.set_defaults(func=cmd_references)
 
     for name, help_text in (("callers", "Who calls a symbol"), ("callees", "What a symbol calls")):
         sp = command(name, help=help_text)
@@ -1166,7 +1146,7 @@ Command format:
     pver.set_defaults(func=cmd_version)
 
     for name in ("index search show callers callees tree path impact implementations affected cycles "
-                 "context unresolved diagnostics files status dataflow mcp watch").split():
+                 "context unresolved diagnostics files status references mcp watch").split():
         sub.choices[name].add_argument("--target", dest="build_target", metavar="NAME",
                                        help="Use a separate named build index (first index requires --compile-db)")
 
@@ -1175,7 +1155,7 @@ Command format:
         lines.append(f"\n{title}:")
         lines.extend(f"  {key:17} {descriptions[key]}" for key in names.split())
     lines.extend(["", "Examples:", "  cppgraph path main send_data",
-                  "  cppgraph index --mode full", "  cppgraph dataflow local --function bump",
+                  "  cppgraph index --mode standard", "  cppgraph references A::member",
                   "  cppgraph sources add --name foo --source-dir libs/foo/src"])
     lines.extend(["", "Help topics:", "  cppgraph help modes             Choose an index mode",
                   "  cppgraph help performance       Jobs, memory, timeouts and logging",

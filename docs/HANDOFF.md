@@ -1,6 +1,6 @@
 # 新会话从这里开始
 
-**交接基线为 cppgraph 0.5.3，提取器版本 15。** 本轮优化 `_operator_text()` 并复核 OpenCV 全量索引，记录见 [0.5.3 验证](VALIDATION-0.5.3.md)。先看用户当前请求，再决定需要阅读的文件。
+**当前分支 `feat/references`：cppgraph 0.5.3，提取器版本 16。** 本分支移除 `full` 变量数据流（`cppgraph dataflow`），新增基于 AST 引用的 `cppgraph references` / `cppgraph_references`；`standard` 保留间接调用候选所需的 pointer-only flow。0.5.3 的优化记录见 [0.5.3 验证](VALIDATION-0.5.3.md)。先看用户当前请求，再决定需要阅读的文件。
 
 ## 恢复现场
 
@@ -23,7 +23,7 @@ python -m cppgraph help index --cn
 ## 当前能力与最近验证
 
 - 工程范围为 C/C++，Python 3.11+，libclang、SQLite、CLI 和 stdio MCP。主要目标是可靠地向 AI 提供定位、调用、依赖、数据流及改动影响证据。禁止为外部评测工程设置特殊规则。
-- 新 CLI 索引默认 standard，变量数据流用 full。基础图、可调用对象证据和完整数据流分层。已实现流式解析、断点恢复、进度、日志、双语帮助与命名目标。旧的 `--dataflow` 只是历史草案。
+- 新 CLI 索引默认 standard（basic / standard 两种模式）。基础图、可调用对象证据和引用索引分层。已实现流式解析、断点恢复、进度、日志、双语帮助与命名目标。旧 `--dataflow` 与 `full` 变量数据流模式已移除。
 - 0.5.0 增加目标隔离、显式 GCC 探测、原生虚方法重写关系、GCC 模板体解析与调用证据分页优化。老库下次 index 会因提取器版本变化触发重建。测试旧库请先备份，避免覆盖比较基线。
 - 上次功能回归为 **166 passed，44.79 秒**。独立环境离线安装 Windows x64 单文件 wheel 后验证了中文帮助、命名目标、3 个 TU 的解析和虚方法调用者。安装包位于本机 `dist/cppgraph-0.5.0-py3-none-win_amd64.whl`，dist 被 Git 忽略。该制品早于本次文档整理。
 - 0.5.1：把 STM32Cube bundles 中的 CMake 4.4.0、Ninja 1.13.2、Arm GNU 14.3.1 的 bin 目录加入当前进程 PATH 后，全量回归 **173 passed，0 skipped，42.62 秒**（不设 PATH 时为 170 passed、2 skipped）。两项 `test_gcc_build.py` 真实 C/C++ CMake+Ninja 构建通过。扩充了调用真值集、循环数据流边界、简单局部指针副本别名和增量全量差分；首次 call report 汇总 36.762 → 11.754 秒，但峰值内存 290.5 → 1299.7 MB；单 TU 删除后汇总 5 次复测中位数 1.419 秒（最初冷缓存 1.949 秒未复现）。诊断新增 libclang ranges、notes、fix-its、category、option 的 JSON 列，提取版本升到 13。已用该工具链对 fmt 12.2.2 做新构建目录的 GCC 全量核对：32 个选中 TU，29 success、3 partial、0 failed；3 个 partial 对应 bare-metal 缺 std::thread/std::mutex 的测试 TU，编译器同样失败。29/29 个成功 TU 的项目内 include 集合与 Ninja depfile 完全一致。另用 MSVC vcvars64 环境和 build-msvc 编译库对 OpenCV 5.x（7c255ac）新库做了 742 TU 全量重建：676 success、66 partial、0 failed、7 missing，耗时 754.28 s，详情见验证记录。
@@ -33,7 +33,8 @@ python -m cppgraph help index --cn
 - 性能数据覆盖旧 OpenCV 数据库副本的查询与汇总；另已完成 fmt GCC 和 OpenCV MSVC 两套当前源码的全量重建验证（见 [验证记录](VALIDATION-0.5.1.md)）。小样例的调用准确率不能外推。首次汇总与删除 TU 曾变慢，详情见 [基准](BENCHMARKS.md)。
 
 - 0.5.2：新增工具链诊断分类，`EXTRACTION_VERSION=14`。libclang 解析追加 `-ferror-limit=0`；诊断按 `project` / `toolchain` 存入 `diagnostics.origin`。只有工具链诊断的 TU 不再计为 partial；`status` 显示 `Toolchain diagnostics: ... (warning; not project errors)` 并提示 `cppgraph diagnostics --origin toolchain`。`diagnostics` 默认只显示 project，`--origin toolchain|all` 和 `--group-by origin` 用于展开，MCP schema 已同步。全量回归 **177 passed, 55.55 s**。STM32F407_LED 重索引后 26 success / 0 partial，1573 nodes / 722 edges，toolchain diagnostics 555 in 22 TUs；节点和边数量与改动前一致。旧库由提取版本变化触发重建。
-- 0.5.3：`_operator_text()` 改用 libclang binary operator kind API（失败回退 token 扫描），`EXTRACTION_VERSION=15`。全量回归 **178 passed, 42.23 s**；0.5.3 wheel 的 OpenCV 742 TU 全量重建 **755.36 → 502.31 s（−33.50%）**，676 success / 66 partial / 0 failed，节点、边、诊断一致，callable_flows 387,797 → 397,351。改动尚未提交。
+- 0.5.3：`_operator_text()` 改用 libclang binary operator kind API（失败回退 token 扫描），`EXTRACTION_VERSION=15`。全量回归 **178 passed, 42.23 s**；0.5.3 wheel 的 OpenCV 742 TU 全量重建 **755.36 → 502.31 s（−33.50%）**，676 success / 66 partial / 0 failed，节点、边、诊断一致，callable_flows 387,797 → 397,351。已提交发布。
+- `feat/references`（提取器版本 16）：移除 `variable_events`/`variable_flows` 和 `cppgraph dataflow`（含 `--mode full`）；`dataflow_extract.py` 改名 `callable_flow.py`，只给 standard 间接调用候选用。新增 `symbol_refs`、`ref_targets` 表与 AST 引用采集，`cppgraph references SYMBOL` / MCP `cppgraph_references` 可按函数、类型、字段、全局和局部变量列出引用位置和源码片段。旧 full 索引下一次 index 会按 standard 重建。全量回归 **168 passed, 38.08 s**（移除 dataflow 测试并新增 references 测试）。改动尚未提交。
 
 ## 按任务选入口
 

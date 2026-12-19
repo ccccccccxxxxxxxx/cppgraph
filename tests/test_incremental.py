@@ -43,7 +43,7 @@ def snapshot(path):
         return {
             table: sorted(tuple(r) for r in store.con.execute(f"SELECT * FROM {table}"))
             for table in ("nodes", "nodes_fts", "edges", "includes", "unresolved_calls",
-                          "variable_events", "variable_flows")
+                          "symbol_refs", "ref_targets")
         }
 
 

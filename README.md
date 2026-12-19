@@ -38,7 +38,7 @@
 | `cppgraph_affected` | 改文件影响的测试/依赖/TU（include 图 + 测试路径启发式） |
 | `cppgraph_cycles` | 头文件循环包含 |
 | `cppgraph_unresolved` | 列出无法解析目标的调用点（file:line + TU），审计用 |
-| `cppgraph_dataflow` | 变量定义/初始化/赋值/使用链，含直接调用参数/返回值；静态近似 |
+| `cppgraph_references` | 查找符号（函数、字段、变量、类型）在哪些地方被引用，类似 IDE 的 Find All References |
 | `cppgraph_help` | 按命令或专题查询双语帮助，例如 `{"topic":"index","language":"cn"}` |
 | `cppgraph_status` | 索引状态、所选源文件覆盖率、无错误解析率及待同步文件 |
 | `cppgraph_diagnostics` | 按文件、函数所属翻译单元、严重程度、消息或来源查询诊断 |
@@ -55,11 +55,8 @@ CLI 的 `show` 对应 `cppgraph_node`，`tree` 对应 `cppgraph_call_tree`。多
 > 用 `cppgraph unresolved --category external --group-by function` 汇总外部调用。
 > 用 `cppgraph diagnostics --function main` 检查相关翻译单元的诊断。
 > 诊断默认只显示项目问题；工具链头/编译器内建导致的诊断以告警计数，用 `cppgraph diagnostics --origin toolchain` 展开。
-> 变量查询需要先运行 `cppgraph index --mode full`。
-> 用 `cppgraph dataflow --shared` 查找多个函数访问的全局变量和字段。
-> 变量来源链用 `cppgraph dataflow VARIABLE`（同名局部变量加 `--function`）。
-> 引用链按源码顺序展示，支持局部分支的赋值来源估计和简单的地址绑定推断。
-> 无法确定的解引用标为 `[unresolved pointee]`。
+> 找字段、全局/局部变量、函数或类型的全部引用：`cppgraph references A::member`（MCP 工具 `cppgraph_references`），返回 file:line 和源码上下文。
+> 这是语义引用位置查询，不是变量数据流分析；同名符号可用限定名、签名或 id 消歧。
 > `cppgraph_path` 也会遍历 `[registered]` 边（与 callers/call_tree/impact 一致），
 > 因此“任务入口 → 业务函数”的链路可以直接查；输出会标 `[registered]`。
 
@@ -205,13 +202,12 @@ python -m cppgraph impact Scope_TimerTick --project D:\proj
 python -m cppgraph context "scope initialization" --project D:\proj
 ```
 
-新建索引时，CLI 默认使用 `standard`，包含调用图、重载证据与函数指针候选。
-只需要符号和调用图时可选 `basic`。需要变量读写与数据流时可选 `full`。
-模式保存在各自的数据库中，切换模式会重建索引。旧版完整索引升级时沿用 `full`。
+新建索引时，CLI 默认使用 `standard`，包含调用图、重载证据、函数指针候选和引用索引。
+只需要符号和调用图时可选 `basic`。模式保存在各自的数据库中，切换模式会重建索引。
+原 `full` 变量数据流模式已移除；旧索引下一次 `cppgraph index` 会按 `standard` 重建。
 
 ```powershell
 cppgraph index --mode standard --memory-limit 8G --timeout 600 --log
-cppgraph index --mode full
 ```
 
 解析与写入并行进行。成功解析的单元在数据库旁的 `.resume` 目录中暂存。
