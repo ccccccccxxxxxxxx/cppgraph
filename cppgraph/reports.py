@@ -135,6 +135,30 @@ class Reports:
                 text += " at " + loc
             if detail == "full" or group_by == "none":
                 text += f" [TU {self._rel(r['tu'])}]"
+            if detail == "full" and group_by == "none" and "extras" in r.keys():
+                raw = r["extras"] or ""
+                try:
+                    extra = json.loads(raw) if raw else {}
+                except (TypeError, ValueError):
+                    extra = {}
+                if extra.get("category"):
+                    text += f"\n  category: {extra['category']}"
+                if extra.get("option"):
+                    text += f"\n  option: {extra['option']}"
+                for start_file, start_line, start_col, end_file, end_line, end_col in extra.get("ranges", []):
+                    where = f"{self._rel(start_file)}:{start_line}:{start_col}"
+                    if end_file == start_file:
+                        where += f"-{end_line}:{end_col}"
+                    else:
+                        where += f" -> {self._rel(end_file)}:{end_line}:{end_col}"
+                    text += f"\n  range: {where}"
+                for note in extra.get("notes", []):
+                    where = f"{self._rel(note.get('file', ''))}:{note.get('line', 0)}:{note.get('col', 0)}"
+                    text += f"\n  {note.get('severity', 'note')}: {note.get('message', '')} at {where}"
+                for fix in extra.get("fixits", []):
+                    where = f"{self._rel(fix.get('file', ''))}:{fix.get('line', 0)}:{fix.get('col', 0)}"
+                    where += f"-{fix.get('end_line', 0)}:{fix.get('end_col', 0)}"
+                    text += f"\n  fixit: {where} -> {fix.get('value', '')!r}"
             return text
         rows = self._paged(sql, params, limit, cursor)
         scope = " in related translation units" if function else ""

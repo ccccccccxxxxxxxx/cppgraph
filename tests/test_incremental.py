@@ -47,9 +47,28 @@ def snapshot(path):
         }
 
 
+def evidence_snapshot(path):
+    """All user-visible evidence, not just the legacy graph tables."""
+    out = snapshot(path)
+    with Store(path) as store:
+        out["diagnostics"] = sorted(tuple(r) for r in store.con.execute(
+            "SELECT tu,severity,file,line,col,message,extras FROM diagnostics"))
+        out["translation_units"] = sorted(tuple(r) for r in store.con.execute(
+            "SELECT path,state,diagnostics FROM translation_units"))
+        out["files"] = sorted(tuple(r) for r in store.con.execute(
+            "SELECT path,size,sha,args_digest,synthetic,source_set FROM files"))
+        out["callable_flows"] = sorted(tuple(r) for r in store.con.execute(
+            "SELECT dst,src,kind,file,line,col,src_name,dst_name,confidence FROM callable_flows"))
+        for table in ("uc_facts", "uc_locations", "uc_seek"):
+            if store._has_table(table):
+                out[table] = sorted(tuple(r) for r in store.con.execute(
+                    f"SELECT * FROM {table}"))
+        return out
+
+
 def assert_fresh(project):
     index(project, "fresh.db")
-    assert snapshot(project / "graph.db") == snapshot(project / "fresh.db")
+    assert evidence_snapshot(project / "graph.db") == evidence_snapshot(project / "fresh.db")
 
 
 @pytest.mark.parametrize("change", ["rename", "remove", "delete", "entry", "header", "empty"])
@@ -192,4 +211,23 @@ def test_exclusion_cache_is_scoped_to_worker_settings(project):
     with Store(project / "graph.db") as store:
         assert not store.search("headerOnly")
     assert index(project)["dirty"] == 2
+    assert_fresh(project)
+
+
+def test_chained_changes_match_fresh_evidence(project):
+    (project / "c.cpp").write_text('#include "api.h"\nint extra(){return api(1);}\n', encoding="utf-8")
+    compile_db(project, ["a.cpp", "b.cpp", "c.cpp"])
+    result = index(project)
+    assert result["failed"] == 0 and result["partial"] == 0
+    assert_fresh(project)
+
+    (project / "api.h").write_text("int api(int);\nint added(int);\n", encoding="utf-8")
+    result = index(project)
+    assert result["failed"] == 0 and result["partial"] == 0
+    assert_fresh(project)
+
+    compile_db(project, ["b.cpp", "c.cpp"])
+    (project / "a.cpp").unlink()
+    result = index(project)
+    assert result["failed"] == 0 and result["partial"] == 0
     assert_fresh(project)

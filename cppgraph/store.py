@@ -13,6 +13,7 @@ PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
 PRAGMA cache_size=-131072;
 PRAGMA wal_autocheckpoint=16384;
+PRAGMA temp_store=MEMORY;
 
 CREATE TABLE IF NOT EXISTS nodes(
   id        TEXT PRIMARY KEY,
@@ -153,7 +154,8 @@ CREATE TABLE IF NOT EXISTS diagnostics(
   file TEXT NOT NULL,
   line INTEGER NOT NULL,
   col INTEGER NOT NULL,
-  message TEXT NOT NULL
+  message TEXT NOT NULL,
+  extras TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS ix_diag_tu ON diagnostics(tu);
 CREATE INDEX IF NOT EXISTS ix_diag_file ON diagnostics(file,line);
@@ -248,6 +250,11 @@ def summarize_diagnostics(rows: Iterable[tuple[str, list[str]]]) -> list[str]:
 CALL_KEY = "file,line,col,category,reason,src,ref_name,declaration,roots,details"
 CALL_FACTS = (f"SELECT {CALL_KEY}, min(tu) tu, count(*) hits, count(distinct tu) units "
               "FROM unresolved_calls")
+# A complete GROUP BY needs the wide columns. Scanning ix_uc_page for ordered
+# grouping makes SQLite fetch each row from the table in index order; a full
+# table scan was measured about 2.5x faster on the 2.5M-call OpenCV copy.
+# Keep the indexed plan for partial (changed-file) refreshes.
+CALL_FACTS_SCAN = CALL_FACTS.replace("FROM unresolved_calls", "FROM unresolved_calls NOT INDEXED")
 CALL_LOCATIONS = ("SELECT file,line,col,count(*) hits,count(distinct tu) units,"
                   "count(distinct ref_name) names,min(ref_name) label,"
                   "group_concat(distinct category) kinds FROM unresolved_calls")
@@ -298,6 +305,10 @@ class Store:
                     self.con.execute(f"ALTER TABLE unresolved_calls ADD COLUMN {column} {definition}")
             self.con.execute("CREATE INDEX IF NOT EXISTS ix_uc_page ON unresolved_calls(category,file,line,col,tu)")
             self.con.execute("CREATE INDEX IF NOT EXISTS ix_uc_src ON unresolved_calls(src,category)")
+            if not self._has_column("diagnostics", "extras"):
+                self.con.execute(
+                    "ALTER TABLE diagnostics ADD COLUMN extras TEXT NOT NULL DEFAULT ''"
+                )
             self.con.execute("CREATE TEMP TABLE new_categories(category TEXT PRIMARY KEY)")
             self.con.execute("CREATE TEMP TABLE changed_calls(file TEXT PRIMARY KEY)")
             self.con.execute("CREATE TEMP TABLE changed_nodes(id TEXT PRIMARY KEY)")
@@ -359,6 +370,8 @@ class Store:
             ("uc_facts", CALL_FACTS, CALL_KEY),
             ("uc_locations", CALL_LOCATIONS, "file,line,col"),
         ]:
+            if table == "uc_facts" and not source:
+                select = CALL_FACTS_SCAN
             db.execute(f"CREATE TABLE IF NOT EXISTS {table} AS {select} WHERE 0 GROUP BY {key}")
             if not ready or rebuild or dirty:
                 db.execute(f"DELETE FROM {table}" + scope)
@@ -541,11 +554,13 @@ class Store:
         )
 
         self.con.execute("DELETE FROM diagnostics WHERE tu=?", (tu,))
-        records = list(diagnostics)
+        records = [tuple(r)[:5] + (tuple(r)[5] if len(r) > 5 else "",)
+                   for r in diagnostics]
         if not any(d[0] in ("error", "fatal") for d in records):
-            records.extend(("error", tu, 0, 0, message) for message in errors)
+            records.extend(("error", tu, 0, 0, message, "") for message in errors)
         self.con.executemany(
-            "INSERT INTO diagnostics(tu,severity,file,line,col,message) VALUES(?,?,?,?,?,?)",
+            "INSERT INTO diagnostics(tu,severity,file,line,col,message,extras) "
+            "VALUES(?,?,?,?,?,?,?)",
             ((tu, *record) for record in records),
         )
 

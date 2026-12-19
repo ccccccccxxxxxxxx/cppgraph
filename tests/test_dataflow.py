@@ -117,11 +117,54 @@ def test_dataflow_cli_and_help(tmp_path):
         cwd=str(root),
         capture_output=True,
         text=True,
+        stdin=subprocess.DEVNULL,
     )
     assert proc.returncode == 0
     assert "--function" in proc.stdout
     assert "--depth" in proc.stdout
     assert "static" in proc.stdout.lower()
+
+
+
+def test_loop_boundary_marks_reaching_writes_unknown(tmp_path):
+    root = tmp_path / "loopproj"
+    root.mkdir()
+    (root / "flow.cpp").write_text("""int loop(int n) {
+    int x = 0;
+    for (int i = 0; i < n; ++i) { x = 1; }
+    int y = x;
+    return y;
+}
+int overwrite(int n) {
+    int x = 0;
+    for (int i = 0; i < n; ++i) { x = 1; }
+    x = 2;
+    int y = x;
+    return y;
+}
+""", encoding="utf-8")
+    (root / "compile_commands.json").write_text(json.dumps([
+        {"directory": str(root), "file": "flow.cpp",
+         "arguments": ["clang++", "-std=c++17", "-c", "flow.cpp"]}
+    ]), encoding="utf-8")
+    result = index_project(str(root), quiet=True, jobs=1, mode="full")
+    assert result["success"] == 1 and result["failed"] == 0
+    q = Query(result["db"], project=str(root))
+    try:
+        loop_x = q.store.resolve_variable("x", "loop")[0]["var"]
+        loop_reads = [e["expr"] for e in q.store.variable_events_for(loop_x)
+                      if e["kind"] == "read"]
+        assert any("loop/switch boundary" in expr for expr in loop_reads)
+        assert all("reaching writes: " not in expr for expr in loop_reads)
+
+        # A definite assignment after the loop clears the boundary marker.
+        later_x = q.store.resolve_variable("x", "overwrite")[0]["var"]
+        later_reads = [e["expr"] for e in q.store.variable_events_for(later_x)
+                       if e["kind"] == "read"]
+        assert any("reaching writes:" in expr and "unknown" not in expr
+                   for expr in later_reads)
+    finally:
+        q.close()
 
 
 def test_mcp_dataflow_tool(tmp_path):
@@ -135,5 +178,41 @@ def test_mcp_dataflow_tool(tmp_path):
         text = call_tool(q, "cppgraph_dataflow", {"variable": "local", "function": "bump", "depth": 2})
         assert "bump::local" in text
         assert "static source-order" in text
+    finally:
+        q.close()
+
+def test_pointer_copy_alias_tracks_pointee_writes(tmp_path):
+    root = tmp_path / "aliasproj"
+    root.mkdir()
+    (root / "alias.cpp").write_text("""int nested_alias() {
+    int x = 0;
+    int *p = &x;
+    int *q = p;
+    *q = 5;
+    return x;
+}
+int reassigned_alias() {
+    int x = 0, y = 1;
+    int *p = &x;
+    int *q = &y;
+    q = p;
+    *q = 7;
+    return x;
+}
+""", encoding="utf-8")
+    (root / "compile_commands.json").write_text(json.dumps([
+        {"directory": str(root), "file": "alias.cpp",
+         "arguments": ["clang++", "-std=c++17", "-c", "alias.cpp"]}
+    ]), encoding="utf-8")
+    result = index_project(str(root), quiet=True, jobs=1, mode="full")
+    assert result["success"] == 1 and result["failed"] == 0
+    q = Query(result["db"], project=str(root))
+    try:
+        nested = q.dataflow("x", "nested_alias")
+        assert "literal/expr 5 -> nested_alias::x [assign]" in nested
+        assert "reaching writes:" in nested
+        reassigned = q.dataflow("x", "reassigned_alias")
+        assert "literal/expr 7 -> reassigned_alias::x [assign]" in reassigned
+        assert "literal/expr 1 -> reassigned_alias::x" not in reassigned
     finally:
         q.close()

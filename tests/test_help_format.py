@@ -46,6 +46,7 @@ def test_top_level_help_format():
         cwd=str(ROOT),
         capture_output=True,
         text=True,
+        stdin=subprocess.DEVNULL,
     )
     assert proc.returncode == 0
     out = proc.stdout
@@ -65,6 +66,7 @@ def _help(command):
         cwd=str(ROOT),
         capture_output=True,
         text=True,
+        stdin=subprocess.DEVNULL,
     )
     assert proc.returncode == 0
     return proc.stdout

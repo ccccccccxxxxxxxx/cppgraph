@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import json
 import time
 from functools import lru_cache
 from typing import Any, Iterable
@@ -198,16 +199,21 @@ def _call_target(call: Any):
     return "unknown", ref
 
 
-def _arg_function(arg: Any) -> Any:
-    """Return a function referenced by a call argument (callback/task entry)."""
+def _arg_functions(arg: Any):
+    """Yield functions referenced by a call argument (callback/task entry).
+
+    A conditional or initializer-list expression can name more than one
+    callback. Yield all candidates instead of stopping at the first child.
+    """
     if arg.kind in CALL_KINDS:
-        return None
+        return
     try:
         ref = arg.referenced
     except Exception:
         ref = None
     if ref is not None and ref.kind in CALLABLE_KINDS:
-        return ref
+        yield ref
+        return
     try:
         children = list(arg.get_children())
     except Exception:
@@ -216,10 +222,7 @@ def _arg_function(arg: Any) -> Any:
         if child.kind in CALL_KINDS:
             # Do not treat foo(bar()) as passing bar as a callback.
             continue
-        found = _arg_function(child)
-        if found is not None:
-            return found
-    return None
+        yield from _arg_functions(child)
 
 
 def _overridden_methods(cursor):
@@ -298,6 +301,69 @@ def _signature(cur: Any) -> str:
         return (cur.type.spelling or "")[:400]
     except Exception:
         return ""
+
+
+def _diag_path(loc: Any) -> str:
+    try:
+        return source_path(loc.file.name) if loc.file else ""
+    except Exception:
+        return ""
+
+
+def _diag_extra(diag: Any) -> str:
+    """Serialize optional libclang diagnostic detail as one JSON column."""
+    out: dict[str, Any] = {}
+    try:
+        category = diag.category_name or ""
+        if category:
+            out["category"] = category
+    except Exception:
+        pass
+    try:
+        option = diag.option or ""
+        if option:
+            out["option"] = option
+    except Exception:
+        pass
+    try:
+        ranges = []
+        for r in diag.ranges:
+            s, e = r.start, r.end
+            ranges.append([_diag_path(s), int(s.line or 0), int(s.column or 0),
+                           _diag_path(e), int(e.line or 0), int(e.column or 0)])
+        if ranges:
+            out["ranges"] = ranges
+    except Exception:
+        pass
+    try:
+        notes = []
+        for child in diag.children:
+            loc = child.location
+            notes.append({
+                "severity": {1: "note", 2: "warning", 3: "error", 4: "fatal"}.get(
+                    int(child.severity or 0), "unknown"),
+                "file": _diag_path(loc), "line": int(loc.line or 0),
+                "col": int(loc.column or 0), "message": child.spelling or "",
+            })
+        if notes:
+            out["notes"] = notes
+    except Exception:
+        pass
+    try:
+        fixits = []
+        for fix in diag.fixits:
+            s, e = fix.range.start, fix.range.end
+            fixits.append({
+                "file": _diag_path(s), "line": int(s.line or 0),
+                "col": int(s.column or 0), "end_file": _diag_path(e),
+                "end_line": int(e.line or 0), "end_col": int(e.column or 0),
+                "value": fix.value,
+            })
+        if fixits:
+            out["fixits"] = fixits
+    except Exception:
+        pass
+    return json.dumps(out, ensure_ascii=False, separators=(",", ":")) if out else ""
 
 
 def _node_record(cur: Any, path: str, kind: str) -> dict[str, Any] | None:
@@ -552,37 +618,39 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
                         call_args = list(cur.get_arguments())
                     except Exception:
                         call_args = []
+                    registered: set[str] = set()
                     for arg in call_args:
-                        fn = _arg_function(arg)
-                        if fn is None or _builtin(fn):
-                            continue
-                        try:
-                            ff = fn.location.file.name if fn.location.file else None
-                        except Exception:
-                            ff = None
-                        if not ff or not _included(ff):
-                            continue
-                        target_id = _nid(fn)
-                        if target_id == caller:
-                            continue
-                        if target_id not in nodes_by_id:
-                            rec = stub_for(fn)
-                            if rec is None:
+                        for fn in _arg_functions(arg):
+                            if fn is None or _builtin(fn):
                                 continue
-                            add_node(rec)
-                        edges.append(
-                            {
-                                "src": caller,
-                                "dst": target_id,
-                                "kind": "registers",
-                                "file": f or "",
-                                "line": int(cur.location.line or 0),
-                                "col": int(cur.location.column or 0),
-                                "confidence": 0.75,
-                                "tu": os.path.normpath(tu_path),
-                            }
-                        )
-                        seen_files.add(os.path.normpath(ff))
+                            try:
+                                ff = fn.location.file.name if fn.location.file else None
+                            except Exception:
+                                ff = None
+                            if not ff or not _included(ff):
+                                continue
+                            target_id = _nid(fn)
+                            if target_id == caller or target_id in registered:
+                                continue
+                            registered.add(target_id)
+                            if target_id not in nodes_by_id:
+                                rec = stub_for(fn)
+                                if rec is None:
+                                    continue
+                                add_node(rec)
+                            edges.append(
+                                {
+                                    "src": caller,
+                                    "dst": target_id,
+                                    "kind": "registers",
+                                    "file": f or "",
+                                    "line": int(cur.location.line or 0),
+                                    "col": int(cur.location.column or 0),
+                                    "confidence": 0.75,
+                                    "tu": os.path.normpath(tu_path),
+                                }
+                            )
+                            seen_files.add(os.path.normpath(ff))
 
             if cur.kind in OVERRIDE_KINDS and me and rec["is_virtual"]:
                 try:
@@ -704,6 +772,7 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
                         source_path(loc.file.name) if getattr(loc, "file", None) else "",
                         getattr(loc, "line", 0), getattr(loc, "column", 0),
                         getattr(diag, "spelling", "") or "",
+                        _diag_extra(diag),
                     ))
                 if sev >= 3:
                     error_count += 1

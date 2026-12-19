@@ -1053,7 +1053,8 @@ class Query(Reports):
         lines.append("")
         lines.append(
             "note: static source-order references, not execution order; "
-            "reaching writes are local estimates for straight-line code and branches."
+            "reaching writes are local estimates for straight-line code and branches; "
+            "reads after a loop/switch boundary are marked unknown."
         )
         lines.append(
             "note: simple local address bindings are inferred; other pointees "

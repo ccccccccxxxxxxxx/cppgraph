@@ -1,6 +1,6 @@
 # 新会话从这里开始
 
-**交接基线为 cppgraph 0.5.0，提取器版本 12。** 最近一次功能任务已完成，未安排自动继续的开发任务。先看用户当前请求，再决定需要阅读的文件。
+**交接基线为 cppgraph 0.5.0 加未发布的优化改动，提取器版本 13。** 本轮按已批准计划完成部分 P0/P1/P2，记录见 [0.6 准备验证](VALIDATION-0.6.md)。先看用户当前请求，再决定需要阅读的文件。
 
 ## 恢复现场
 
@@ -26,7 +26,9 @@ python -m cppgraph help index --cn
 - 新 CLI 索引默认 standard，变量数据流用 full。基础图、可调用对象证据和完整数据流分层。已实现流式解析、断点恢复、进度、日志、双语帮助与命名目标。旧的 `--dataflow` 只是历史草案。
 - 0.5.0 增加目标隔离、显式 GCC 探测、原生虚方法重写关系、GCC 模板体解析与调用证据分页优化。老库下次 index 会因提取器版本变化触发重建。测试旧库请先备份，避免覆盖比较基线。
 - 上次功能回归为 **166 passed，44.79 秒**。独立环境离线安装 Windows x64 单文件 wheel 后验证了中文帮助、命名目标、3 个 TU 的解析和虚方法调用者。安装包位于本机 `dist/cppgraph-0.5.0-py3-none-win_amd64.whl`，dist 被 Git 忽略。该制品早于本次文档整理。
-- 本轮性能数据覆盖旧 OpenCV 数据库副本的查询与汇总，未全量重建 0.5.0 的 OpenCV 或 fmt。小样例的调用准确率不能外推。首次汇总与删除 TU 曾变慢，详情见 [基准](BENCHMARKS.md)。
+- 0.6 准备（未发布）：把 STM32Cube bundles 中的 CMake 4.4.0、Ninja 1.13.2、Arm GNU 14.3.1 的 bin 目录加入当前进程 PATH 后，全量回归 **173 passed，0 skipped，42.62 秒**（不设 PATH 时为 170 passed、2 skipped）。两项 `test_gcc_build.py` 真实 C/C++ CMake+Ninja 构建通过。扩充了调用真值集、循环数据流边界、简单局部指针副本别名和增量全量差分；首次 call report 汇总 36.762 → 11.754 秒，但峰值内存 290.5 → 1299.7 MB；单 TU 删除后汇总 5 次复测中位数 1.419 秒（最初冷缓存 1.949 秒未复现）。诊断新增 libclang ranges、notes、fix-its、category、option 的 JSON 列，提取版本升到 13。已用该工具链对 fmt 12.2.2 做新构建目录的 GCC 全量核对：32 个选中 TU，29 success、3 partial、0 failed；3 个 partial 对应 bare-metal 缺 std::thread/std::mutex 的测试 TU，编译器同样失败。29/29 个成功 TU 的项目内 include 集合与 Ninja depfile 完全一致。另用 MSVC vcvars64 环境和 build-msvc 编译库对 OpenCV 5.x（7c255ac）新库做了 742 TU 全量重建：676 success、66 partial、0 failed、7 missing，耗时 754.28 s，详情见验证记录。
+- 0.6 准备 wheel：`dist/cppgraph-0.5.0-1-py3-none-win_amd64.whl`，bundled libclang 18.1.1，SHA256 `6EFA0B93019AC338794BE32ACAFDDEFDE247ED18157BD4AB893E755B1EBAEF6A`；旧 `dist/cppgraph-0.5.0-py3-none-win_amd64.whl`（SHA256 `14B2F1F9DEC310878DB828AF40971C76243097CEC714E369C1BFDC05B334ECD4`）保留。新包在干净 venv 离线安装，版本、中文帮助和 1 TU 原生解析 smoke 通过，EXTRACTION_VERSION=13。
+- 性能数据覆盖旧 OpenCV 数据库副本的查询与汇总；另已完成 fmt GCC 和 OpenCV MSVC 两套当前源码的全量重建验证（见 [验证记录](VALIDATION-0.6.md)）。小样例的调用准确率不能外推。首次汇总与删除 TU 曾变慢，详情见 [基准](BENCHMARKS.md)。
 
 ## 按任务选入口
 

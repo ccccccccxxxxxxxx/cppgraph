@@ -219,6 +219,7 @@ NOTES_CN = {
     "watch": "默认沿用已有索引模式。资源设置见 cppgraph help performance --cn。",
     "status": "每个构建目标可单独启动 cppgraph mcp --target NAME。遇到空结果时，请先确认当前模式、完整解析率和编译诊断。",
     "mcp": '可通过 cppgraph_help 查询帮助，例如 {"topic":"index","language":"cn"}。',
+    "diagnostics": "detail=full 且 group_by=none 时还显示 libclang 的 ranges、notes、fix-it、category、option；fix-it 不会自动应用。",
 }
 
 

@@ -924,12 +924,12 @@ cppgraph dataflow g_total --depth 2
 - 局部变量、参数、全局变量、结构体/类字段；
 - 直接调用的实参 → 形参、return → 调用者赋值（`[inferred]`）；
 - 字面量/表达式来源（例如 `literal/expr 3 -> bump::x`）；
-- 简单局部绑定如 `p=&x; *p=5` 可推断对 `x` 的写入。可识别的外部
+- 简单局部绑定如 `p=&x; *p=5`，以及 `int *q=p; *q=5`、`q=p` 后的指针副本，可推断对目标变量的写入；有分支、多个候选或未知 pointee 时不传播。可识别的外部
   `memcpy` 和 `memmove` 调用会记录复制关系。用 `status` 查看未解析事件的原因分布。
 
 限制：
 
-- 时间线保留静态引用历史。局部赋值来源估计覆盖顺序语句和简单分支，循环和复杂控制流仍有局限；
+- 时间线保留静态引用历史。局部赋值来源估计覆盖顺序语句和简单分支；循环和 switch 后的读取显示 `after loop/switch boundary; reaching writes unknown`，不把循环体里的赋值当成确定来源；
 - 复杂别名和动态数组下标仍可能无法解析；
 - 只展开直接调用；虚函数/函数指针/回调不展开；
 - 字段按类符号聚合，不区分具体对象实例；
@@ -1184,6 +1184,7 @@ cppgraph dataflow state --direction upstream
 ```
 
 - `diagnostics` 默认合并位置、级别和消息相同的记录，显示受影响的翻译单元数。`--function` 选取索引中包含该函数的翻译单元，诊断也可能来自头文件或同一单元内的其他函数。支持关联诊断的查询可加 `--no-include-diagnostics` 关闭提示，MCP 中传 `include_diagnostics=false`。
+- 诊断的 `--group-by none --detail full` 额外显示 libclang 的 category、option、ranges、notes 和 fix-its；这些修复建议不会自动应用。默认分组输出保持原样。
 - `diagnostics`、`unresolved` 和变量访问列表支持分页。看到 `Next cursor: 20` 时，在相同查询上加 `--cursor 20`。游标表示记录偏移量，重建索引或变更过滤条件后从第一页重新查询。预算容不下单条记录时提高 `--max-chars`，最低 256。普通树和追踪输出按行截断，需调整预算或深度。
 - 所有 MCP 工具的 `max_chars` 默认值为 12000 字符，显式设置可提高预算。`context` 还受 `max_tokens` 限制。支持 `detail` 的工具可选 `summary`、`normal` 或 `full`。未解析调用的普通模式最多列出每个调用点的前三个候选，完整模式显示证据链。分组和摘要查询跳过候选遍历。
 - `--group-by location` 按文件、行、列合并不同翻译单元中的记录，显示原始记录数和翻译单元数。同一位置可能有多个宏展开或嵌套表达式。取消分组可查看每条记录。

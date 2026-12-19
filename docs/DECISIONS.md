@@ -37,3 +37,7 @@ Clang USR 优先标识符号，缺失时退回包含源码位置的标识。限�
 ## 06　CLI 与 MCP 共享查询逻辑
 
 查询正确性集中在 Store、Query、Reports，接口层负责参数校验、预算和展示。CLI 和 MCP 参数命名有所区别，如 `--group-by` 与 `group_by`。新增选项需核实两端默认行为、错误消息、中英文帮助和迁移方式。MCP 通过 stdio 传输，不能向协议 stdout 混入普通日志。见 [帮助测试](../tests/test_help_format.py) 和 [MCP 测试](../tests/test_mcp.py)。
+
+## 07　诊断附加证据与循环边界用显式字段
+
+提取版本 13 把 libclang 诊断的 ranges、children/notes、fix-its、category、option 放入 `diagnostics.extras` JSON；旧库无该列仍可只读，下一次可写打开迁移。修复信息只展示、不应用。首次汇总用 `NOT INDEXED` 避开索引回表，并在新连接设置 `temp_store=MEMORY`；这是速度换内存，实测峰值 290.5 → 1299.7 MB，详见 [验证记录](VALIDATION-0.6.md)。循环/switch 后无法确定到达写时保留边界标记而不是静默显示确定的来源。简单、唯一的局部指针副本（`int *q=p`、`q=p`）传播到原 pointee；分支、多候选与字段实例不传播，仍按未知处理。

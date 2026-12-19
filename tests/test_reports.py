@@ -53,6 +53,7 @@ def test_related_diagnostics_and_incremental_cleanup(tmp_path, capsys):
 
 
 def test_page_budget_and_groups(tmp_path, monkeypatch):
+
     code = "typedef void (*F)(void);\nvoid run(F cb){\n" + "cb();\n"*15 + "}"
     with build(tmp_path, {"a.c": code}) as q:
         def no_trace(*args):
@@ -72,6 +73,37 @@ def test_page_budget_and_groups(tmp_path, monkeypatch):
         assert "indirect=15" in q.unresolved(group_by="category")
         assert "0 results" in q.diagnostics()
 
+
+def test_diagnostics_native_detail_and_old_schema(tmp_path):
+    with build(tmp_path, {
+        "bad.c": "void f(int *p);\nvoid g(void) { f(1); }\n",
+        "semi.c": "int main(void) { return 0 }\n",
+    }) as q:
+        text = q.diagnostics(group_by="none", detail="full", limit=30)
+        assert "category: Value Conversion Issue" in text
+        assert "option: -Wint-conversion" in text
+        assert "range: bad.c:2:18-2:19" in text
+        assert "note: passing argument to parameter 'p' here at bad.c:1:13" in text
+        assert "fixit: semi.c:1:26-1:26 -> ';'" in text
+        assert "category: Parse Issue" in text
+        # Extras are opt-in; grouped/default reports keep their existing text.
+        assert "category:" not in q.diagnostics()
+        db = q.db_path
+
+    import sqlite3
+    from cppgraph.store import Store
+
+    with sqlite3.connect(db) as con:
+        con.execute("ALTER TABLE diagnostics DROP COLUMN extras")
+    old = Query(str(db), project=str(tmp_path))
+    try:
+        old_text = old.diagnostics(group_by="none", detail="full", limit=30)
+        assert "incompatible integer to pointer conversion" in old_text
+        assert "category:" not in old_text
+    finally:
+        old.close()
+    with Store(db, create=True) as store:
+        assert store._has_column("diagnostics", "extras")
 
 def test_access_and_candidate_queries(tmp_path):
     code = """int state;

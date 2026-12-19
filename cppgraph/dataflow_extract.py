@@ -35,8 +35,12 @@ class Ctx:
     params: dict[str, str] = field(default_factory=dict)
     # Immutable values allow branch snapshots to share unmodified definitions.
     definitions: dict[str, tuple[Definition, ...]] = field(default_factory=dict)
+    # Vars whose reaching writes crossed a loop/switch boundary. Kept apart
+    # from definitions: clearing alone left the post-loop read looking definite.
+    loop_unknown: set[str] = field(default_factory=set)
 
     def define(self, var: str, sources: list[Src], cur: Any) -> None:
+        self.loop_unknown.discard(var)
         if var.startswith(("l:", "p:")):
             if len(sources) == 1:
                 previous = self.definitions.get(sources[0].var)
@@ -402,6 +406,19 @@ class DataflowExtractor:
             return "global"
         return "local"
 
+    @staticmethod
+    def pointer_alias(ctx: Ctx, sources: list[Src]) -> list[Src]:
+        """Carry a simple local pointer alias through a value copy.
+
+        ``int *q = p`` reads p as a value, but *q must still resolve to what p
+        points at. Only a single unambiguous address binding is propagated;
+        branches, unknown pointees and unrelated value copies stay unchanged.
+        """
+        if len(sources) != 1 or sources[0].tag != "value":
+            return sources
+        dest = ctx.pointee(sources[0].var)
+        return [dest] if dest is not None else sources
+
     def _is_arrow(self, cur: Any) -> bool:
         try:
             return any(t.spelling == "->" for t in islice(cur.get_tokens(), 8))
@@ -470,8 +487,10 @@ class DataflowExtractor:
                 return sources if kind == _kind("CONDITIONAL_OPERATOR") else []
         if kind in {_kind("FOR_STMT"), _kind("WHILE_STMT"), _kind("DO_STMT"),
                     _kind("SWITCH_STMT"), _kind("CXX_FOR_RANGE_STMT")}:
+            before = set(ctx.definitions)
             ctx.definitions.clear()
             self.visit_children(cur, ctx)
+            ctx.loop_unknown.update(before | set(ctx.definitions))
             ctx.definitions.clear()
             return []
 
@@ -667,7 +686,7 @@ class DataflowExtractor:
                                       "element_init", element, ctx, 0.8)
             else:
                 child_sources = self.visit(child, ctx, "read")
-            ctx.define(vid, child_sources, cur)
+            ctx.define(vid, self.pointer_alias(ctx, child_sources), cur)
             sources.extend(child_sources)
             self.event(
                 vid, name, scope, "init", cur, ctx,
@@ -711,9 +730,12 @@ class DataflowExtractor:
         name = self.decl_name(ref)
         kind = "read" if role not in {"write", "readwrite", "address"} else role
         expr = "" if self.pointers_only else _expr_text(cur)
-        if not self.pointers_only and kind == "read" and vid in ctx.definitions:
-            sites = [f"{line}:{col}" if line else "unknown" for _, line, col, _ in ctx.definitions[vid]]
-            expr = "reaching writes: " + ", ".join(sites) + " | " + expr
+        if not self.pointers_only and kind == "read":
+            if vid in ctx.loop_unknown:
+                expr = "after loop/switch boundary; reaching writes unknown | " + expr
+            elif vid in ctx.definitions:
+                sites = [f"{line}:{col}" if line else "unknown" for _, line, col, _ in ctx.definitions[vid]]
+                expr = "reaching writes: " + ", ".join(sites) + " | " + expr
         self.event(
             vid, name, self.scope(ref), kind, cur, ctx,
             expr=expr,
@@ -767,7 +789,8 @@ class DataflowExtractor:
         if lhs_src is None:
             return rhs_sources
         if lhs.kind != ARRAY_SUBSCRIPT_EXPR:
-            ctx.define(lhs_src.var, rhs_sources if op == "=" else [], cur)
+            stored = self.pointer_alias(ctx, rhs_sources) if op == "=" else []
+            ctx.define(lhs_src.var, stored, cur)
         else:
             parts = list(lhs.get_children())
             index = _expr_text(parts[1]) if len(parts) == 2 else ""
