@@ -2,7 +2,9 @@
 
 > 适用环境：**Windows x64 + Python 3.11+**，分析 C/C++ 工程；也适用于只有 `python.exe` 能透明解密的加密电脑。
 >
-> 当前版本：`0.2.1`
+> 当前版本：`0.5.0`
+>
+> [多目标、GCC 与升级说明](BUILD-TARGETS.md) · [开发交接](HANDOFF.md)
 
 ---
 
@@ -31,7 +33,7 @@
 它和 CodeGraph 的区别：
 
 - CodeGraph 是 Node 程序；在只放行 `python.exe` 的加密环境里读不到明文。
-- cppgraph 全程在 **python.exe 进程内**加载 `libclang.dll`，不启动 node/clang/cmake/git/rg 等外部程序。
+- cppgraph 在 Python 工作进程内加载 `libclang.dll`，默认解析不执行编译命令。显式传入 `--gcc-driver` 会启动指定的可信编译器探测目标和系统头。
 
 支持 MCP 客户端：**Claude Code、Codex、DeepSeek Harness**。
 
@@ -63,17 +65,17 @@ python -c "import sys; print(sys.executable)"
 
 适用于 **Windows x64**，安装后不需要再单独装 libclang。
 
-开发机产物：
+交付目录中的安装包：
 
 ```text
-dist\cppgraph-0.2.1-py3-none-win_amd64.whl
+dist\cppgraph-0.5.0-py3-none-win_amd64.whl
 ```
 
 复制到新电脑后：
 
 ```cmd
 cd /d C:\path\to\wheel
-python -m pip install cppgraph-0.2.1-py3-none-win_amd64.whl
+python -m pip install cppgraph-0.5.0-py3-none-win_amd64.whl
 ```
 
 验证：
@@ -88,7 +90,7 @@ python -c "import cppgraph, clang.cindex as ci; ci.Config.set_compatibility_chec
 期望输出：
 
 ```text
-cppgraph 0.2.1
+cppgraph 0.5.0
 libclang (bundled)
 ```
 
@@ -105,13 +107,13 @@ libclang (bundled)
 ```cmd
 cd /d "D:\Development\dev App\CodeReview"
 python -m pip install libclang
-python scripts\build_bundled_wheel.py
+python scripts\build_bundled_wheel.py --stage build/package-0.5.0 --dist build/out-0.5.0
 ```
 
 离线构建：
 
 ```cmd
-python scripts\build_bundled_wheel.py --no-build-isolation
+python scripts\build_bundled_wheel.py --stage build/package-0.5.0 --dist build/out-0.5.0 --no-build-isolation
 ```
 
 ---
@@ -205,7 +207,7 @@ python -m pip install --no-index --find-links wheels --find-links dist cppgraph
 1. 使用被放行的 `python.exe` 安装：
 
    ```cmd
-   "C:\Users\<user>\AppData\Local\Programs\Python\Python313\python.exe" -m pip install cppgraph-0.2.1-py3-none-win_amd64.whl
+   "C:\Users\<user>\AppData\Local\Programs\Python\Python313\python.exe" -m pip install cppgraph-0.5.0-py3-none-win_amd64.whl
    ```
 
 2. 工具可以放在普通路径（如 `C:\Tools\CodeReview`）；**项目索引**放在项目内：
@@ -298,16 +300,15 @@ cppgraph index --force --jobs 4
 > 按子命令而定；`cppgraph <子命令> -h` 查看具体帮助。
 
 ```cmd
-:: 搜索符号（query 是 search 的别名）
+:: 搜索符号
 cppgraph search Scope_Init
-cppgraph query Scope_Init
-:: search 只搜符号名，不搜文件名；按文件读用 node --file
+:: search 只搜符号名，不搜文件名；按文件读用 show --file
 
 :: 看一个符号的定义、签名、直接上下游
-cppgraph node Scope_Init
+cppgraph show Scope_Init
 
 :: 按文件看行号 + includers + TU
-cppgraph node --file Src/scope.h --start 1 --end 120
+cppgraph show --file Src/scope.h --start 1 --end 120
 
 :: 谁调用了它 / 它调用了谁
 cppgraph callers Scope_Init
@@ -337,7 +338,8 @@ cppgraph affected Src/scope.h --tests-only
 :: 头文件循环包含（有环退出码 1）
 cppgraph cycles
 
-:: 变量来源/赋值/使用链（静态）
+:: 变量来源/赋值/使用链（静态）。切换模式需要重建一次。
+cppgraph index --mode full
 cppgraph dataflow local --function bump --depth 2
 
 :: 审计无法解析的调用（系统库/函数指针/未进 compile DB）
@@ -346,12 +348,12 @@ cppgraph unresolved --limit 50
 :: 索引里的文件列表
 cppgraph files --limit 50
 
-:: 给 AI 的上下文包（explore 是 context 的别名）
+:: 给 AI 的上下文包
 cppgraph context "scope initialization"
-cppgraph explore scope initialization
+cppgraph context scope initialization
 
 :: 增量同步
-cppgraph sync
+cppgraph index
 ```
 
 ### 4.2 先选对工具
@@ -365,9 +367,9 @@ cppgraph sync
 | 谁派生/实现了 X | `implementations` |
 | 改文件影响哪些测试 | `affected` |
 | 头文件循环包含 | `cycles` |
-| 了解一个区域 | `context` / `explore` |
+| 了解一个区域 | `context` |
 | 变量从定义到赋值到使用 | `dataflow VARIABLE`（同名局部加 `--function`） |
-| 直接读源码上下文 | `node --file` |
+| 直接读源码上下文 | `show --file` |
 
 > 叶子函数的下游为空是正常结果，不是漏边；`unresolved_calls` 记录的是“有调用但解析不到目标”。
 >
@@ -375,7 +377,7 @@ cppgraph sync
 > - `[registered]`：函数作为参数注册（RTOS 任务入口、回调）；`callers task_entry` 可查。
 > - `path` 也遍历 `[registered]` 边，输出标 `[registered]`；任务入口到业务函数的链路可查。
 > - `unresolved --file/--tu` 支持相对路径（`HARDWARE/...`）和文件名（`rs422.c`）。
-> - `node --file` 的 start 超过 EOF 会友好提示，end 超过 EOF 会钳制，不抛裸异常。
+> - `show --file` 的 start 超过 EOF 会友好提示，end 超过 EOF 会钳制，不抛裸异常。
 > - `[decl]` / `declaration only`：只索引到声明；检查定义文件是否在 compile DB。
 > - `call_tree` 被 `--max-nodes` / `--max-children` 截断时会明确写
 >   “not exhaustive”；完整下游用 `cppgraph callees --depth N`。
@@ -436,8 +438,8 @@ cppgraph agent --local --client all
 可多选（如 `1,3`）；非交互环境必须显式传 `--client`。
 
 - `--local`：Claude 用 **local scope**（项目私有、不进 Git、不需要项目批准）；
-  Codex/DSH 没有项目级 MCP 配置，写全局条目但**不带 `--db`**，MCP 服务启动时从客户端
-  当前目录向上找 `.cppgraph/config.json`。要求 Codex/DSH 在项目目录启动；否则用 `--global`。
+  Codex 从客户端当前目录向上找 `.cppgraph/config.json`。DSH 用户级条目带 `--db` 绝对路径，
+  切换项目后需要在新项目下重新运行 `cppgraph agent --client dsh`。
 - `--global`：Claude 用 **user scope**；Codex/DSH 写显式固定 DB。适合一台机器只分析一个项目。
 - `--client claude|codex|dsh` 可只配置一个；`--print` 只预览。
 
@@ -450,14 +452,16 @@ cppgraph install --client all --python "C:\Users\<user>\AppData\Local\Programs\P
 
 然后**重启客户端**。在 Claude Code 里 `/mcp` 应能看到 `cppgraph`。
 
-MCP 工具（14 个）：
+MCP 工具（16 个）：
 
 ```text
 cppgraph_search  cppgraph_node     cppgraph_callers   cppgraph_callees
 cppgraph_call_tree cppgraph_path   cppgraph_impact    cppgraph_context
 cppgraph_implementations cppgraph_affected cppgraph_cycles cppgraph_unresolved
-cppgraph_dataflow cppgraph_status
+cppgraph_dataflow cppgraph_status cppgraph_diagnostics cppgraph_help
 ```
+
+用 `cppgraph help --cn` 查看中文总览，用 `cppgraph help index --cn` 查看索引说明。在 MCP 中调用 `cppgraph_help`，传入 `{"topic":"index","language":"cn"}` 可获得相同内容。
 
 给 AI 的示例：
 
@@ -488,12 +492,12 @@ powershell -File scripts\wizard.ps1 -Project D:\proj -Defaults
 库源码/外部组件没有进入主 `compile_commands.json` 时：
 
 ```cmd
-cppgraph extra add ^
+cppgraph sources add ^
   --name foo ^
   --source-dir "libs/foo/src" ^
   --include "libs/foo/include" ^
   --define FOO_STATIC
-cppgraph extra list
+cppgraph sources list
 cppgraph index
 ```
 
@@ -506,7 +510,7 @@ cppgraph index
 ### 4.7 日常维护
 
 ```cmd
-cppgraph sync        :: 改代码后增量更新
+cppgraph index        :: 改代码后增量更新
 cppgraph status      :: 看 stale files
 cppgraph check       :: 环境 + 索引校验
 cppgraph files       :: 索引文件列表
@@ -641,11 +645,11 @@ dir "E:\...\CtrlSW\.cppgraph"
 | `NUL bytes` 非 0 | 当前 python 没有解密权限；换被放行的 python.exe |
 | `TranslationUnitLoadError` | 检查 `--compile-db`、target/sysroot；先 `cppgraph check`/`doctor --sample` |
 | Xilinx `stdint.h` not found | 更新到最新 `compdb.py`（GCC include 顺序修复）；仍不行就提供 `g++ -v` 的 include 搜索路径 |
-| 索引很慢/被中断 | 用 `cppgraph index --jobs 2`；输出写日志；大工程可能几分钟 |
+| 索引很慢/被中断 | 新索引默认 standard。可用 `cppgraph index --jobs 2 --memory-limit 4G --log` 恢复，查看项目下的 `.cppgraph/index.log`。连续约 10 秒没有新进度时会显示等待时长。 |
 | `cycles` 返回 1 | 有循环 include，属正常；CI 可据此拦截 |
 | `affected` 没找到测试 | 测试路径是启发式（`tests/`、`test_*`、`*_test`）；可先用 dependents/TU 结果 |
 | 客户端看不到工具 | 重新 `cppgraph install --client ...`；重启客户端；确认 Python 路径和 DB 路径 |
-| 升级后 AI 仍看到旧行为 | 已运行的 MCP 进程不会热更新。升级包后重启 Claude/Codex/dsh；`cppgraph status` 应显示 `cppgraph: 0.2.1` 和 `registers` 边；`cppgraph index` 会自动全量重建（extraction 版本变化，如 1/2→3） |
+| 升级后 AI 仍看到旧行为 | 已运行的 MCP 进程不会热更新。升级包后重启 Claude/Codex/dsh；`cppgraph status` 应显示 `cppgraph: 0.5.0`，边类型取决于项目；`cppgraph index` 会自动全量重建（extraction 版本变化，如 11→12） |
 | 多台 Python/虚拟环境 | 用 `python -c "import sys; print(sys.executable)"` 找到实际环境，在那边装/卸 |
 | wheel 安装被拒（平台） | 单文件 wheel 是 `win_amd64`；Linux/macOS 需在对应平台构建 |
 | 需要双击向导但只有 wheel | wheel 不含 `scripts/`；复制整个 `CodeReview` 目录并用方式 B |
@@ -657,9 +661,9 @@ dir "E:\...\CtrlSW\.cppgraph"
 ### 7.1 完整命令
 
 ```text
-init uninit index sync check status files search query node
+init uninit index check status files search show
 callers callees tree path impact implementations affected cycles unresolved
-context explore mcp watch keil doctor extra dataflow agent install uninstall version
+context mcp watch keil doctor sources dataflow agent install uninstall version
 ```
 
 ### 7.2 `.cppgraph/config.json`
@@ -676,7 +680,7 @@ context explore mcp watch keil doctor extra dataflow agent install uninstall ver
   "jobs": 0,
   "source_encoding": "",
   "sample": "D:\\proj\\src\\a.cpp",
-  "version": "0.2.1"
+  "version": "0.5.0"
 }
 ```
 
@@ -684,16 +688,18 @@ context explore mcp watch keil doctor extra dataflow agent install uninstall ver
 
 ### 7.3 构建单文件 wheel
 
+以下示例使用专用的空目录。打包脚本会清理指定输出目录内已有的 cppgraph wheel。保留旧版本时，请按 [开发指南](DEVELOPMENT.md) 为每次构建创建新目录。
+
 ```cmd
 cd /d "D:\Development\dev App\CodeReview"
 python -m pip install libclang
-python scripts\build_bundled_wheel.py
+python scripts\build_bundled_wheel.py --stage build/package-0.5.0 --dist build/out-0.5.0
 ```
 
 产物：
 
 ```text
-dist\cppgraph-0.2.1-py3-none-win_amd64.whl
+build\out-0.5.0\cppgraph-0.5.0-py3-none-win_amd64.whl
 ```
 
 安装后 `libclang_version()` 显示 `libclang (bundled)`。
@@ -701,8 +707,8 @@ dist\cppgraph-0.2.1-py3-none-win_amd64.whl
 ### 7.4 安全模型
 
 - 所有源码读取在 `python.exe` 进程内；`libclang.dll` 同进程加载；
-- 不调用 clang/cmake/git/rg 等外部程序，不联网，无遥测；
-- 索引只存符号名/签名/行号/边，不存函数体；源码片段按需读取；
+- 默认不运行编译数据库中的程序。外部 GCC 探测需显式指定可信路径。
+- 源码片段按需读取。索引、检查点和日志可能含路径、签名、表达式与诊断。
 - 索引库放项目内，受 DLP 保护；不要复制到普通盘或提交 Git。
 
 ---
@@ -711,7 +717,7 @@ dist\cppgraph-0.2.1-py3-none-win_amd64.whl
 
 ```cmd
 :: 安装（单文件 wheel）
-python -m pip install cppgraph-0.2.1-py3-none-win_amd64.whl
+python -m pip install cppgraph-0.5.0-py3-none-win_amd64.whl
 
 :: 初始化 + 索引
 cd /d D:\proj

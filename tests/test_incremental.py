@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -157,5 +158,38 @@ def test_legacy_rebuild(project):
         store.con.execute("CREATE TABLE node_tu(node_id TEXT,tu TEXT)")
         store.commit()
     (project / "a.cpp").write_text("int newSymbol(){return 42;}\n")
+    assert index(project)["dirty"] == 2
+    assert_fresh(project)
+
+
+def test_shared_files_hashed_once(project, monkeypatch):
+    from cppgraph import indexer
+    original = indexer._sha256_file
+    paths = []
+
+    def counted(path):
+        paths.append(Path(path).name)
+        return original(path)
+
+    monkeypatch.setattr(indexer, "_sha256_file", counted)
+    index(project, "other.db")
+    assert paths.count("api.h") == 1
+
+
+def test_touch_header_only_hashes_once(project, monkeypatch):
+    from cppgraph import indexer
+    header = project / "api.h"
+    stamp = header.stat().st_mtime + 5
+    os.utime(header, (stamp, stamp))
+    assert index(project)["dirty"] == 0
+    monkeypatch.setattr(indexer, "_sha256_file", lambda path: pytest.fail(path))
+    assert index(project)["dirty"] == 0
+    assert status(str(project), str(project / "graph.db"))["stale"] == 0
+
+
+def test_exclusion_cache_is_scoped_to_worker_settings(project):
+    assert index(project, excludes=["api.h"])["success"] == 2
+    with Store(project / "graph.db") as store:
+        assert not store.search("headerOnly")
     assert index(project)["dirty"] == 2
     assert_fresh(project)

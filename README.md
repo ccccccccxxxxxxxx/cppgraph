@@ -1,8 +1,8 @@
 # cppgraph
 
-在 **python.exe 进程内**用 libclang 构建 C++ 调用图，并通过标准 MCP（stdio）提供给
+在 **Python 工作进程内**用 libclang 构建 C/C++ 调用图，并通过标准 MCP（stdio）提供给
 **Claude Code、Codex、DeepSeek Harness**。为“只有 Python 等进程被 DLP 透明解密”的
-环境设计：不启动 node/clang/cmake/git/rg 等外部程序，不生成明文源码副本。
+环境设计。默认解析不执行编译数据库里的命令，不生成明文源码副本。显式指定 `--gcc-driver` 时会启动可信 GCC 探测编译环境。
 
 ## 为什么不用 CodeGraph / graphify
 
@@ -14,6 +14,8 @@
   虚函数、跨文件调用都由 Clang 语义分析给出。
 
 ## 文档
+
+开发者与 AI 接手项目请先读 [开发约定](AGENTS.md) 和 [交接入口](docs/HANDOFF.md)。
 
 - **[从安装到卸载的使用教程（docs/TUTORIAL.md）](docs/TUTORIAL.md)** — 单文件 wheel / 源码目录安装、
   初始化、查询、MCP 接入、交互式向导、完整卸载流程、常见问题。
@@ -37,9 +39,11 @@
 | `cppgraph_cycles` | 头文件循环包含 |
 | `cppgraph_unresolved` | 列出无法解析目标的调用点（file:line + TU），审计用 |
 | `cppgraph_dataflow` | 变量定义/初始化/赋值/使用链，含直接调用参数/返回值；静态近似 |
-| `cppgraph_status` | 索引状态与待同步文件 |
+| `cppgraph_help` | 按命令或专题查询双语帮助，例如 `{"topic":"index","language":"cn"}` |
+| `cppgraph_status` | 索引状态、所选源文件覆盖率、无错误解析率及待同步文件 |
+| `cppgraph_diagnostics` | 按文件、函数所属翻译单元、严重程度或消息查询诊断 |
 
-CLI 同名命令均可直接使用。
+CLI 的 `show` 对应 `cppgraph_node`，`tree` 对应 `cppgraph_call_tree`。多目标用法见 [构建目标与 GCC](docs/BUILD-TARGETS.md)。
 
 > 单个函数的上下游用 `cppgraph_callers` / `cppgraph_callees` / `cppgraph_call_tree`；
 > `cppgraph_path` 需要 **from + to**，用于 A→B 链路。叶子函数的下游为空是正常结果。
@@ -48,9 +52,13 @@ CLI 同名命令均可直接使用。
 > `[decl]` 并提示检查 compile DB；`call_tree` 受 `--max-nodes` / `--max-children`
 > 限制，截断会明确写出“not exhaustive”，完整下游请用 `cppgraph_callees --depth N`。
 > 无法解析的调用用 `cppgraph unresolved` 审计。
+> 用 `cppgraph unresolved --category external --group-by function` 汇总外部调用。
+> 用 `cppgraph diagnostics --function main` 检查相关翻译单元的诊断。
+> 变量查询需要先运行 `cppgraph index --mode full`。
+> 用 `cppgraph dataflow --shared` 查找多个函数访问的全局变量和字段。
 > 变量来源链用 `cppgraph dataflow VARIABLE`（同名局部变量加 `--function`）。
-> 它是静态源码顺序引用链，不是 CFG/reaching-definition/alias 分析；`*p` 会标
-> `[unresolved pointee]`。
+> 引用链按源码顺序展示，支持局部分支的赋值来源估计和简单的地址绑定推断。
+> 无法确定的解引用标为 `[unresolved pointee]`。
 > `cppgraph_path` 也会遍历 `[registered]` 边（与 callers/call_tree/impact 一致），
 > 因此“任务入口 → 业务函数”的链路可以直接查；输出会标 `[registered]`。
 
@@ -66,17 +74,18 @@ python -m pip install -e .
 
 如果不想在新电脑上单独装 libclang，可以构建一个**内置 clang 绑定 + libclang.dll** 的 wheel：
 
+脚本会清理指定的 stage 和输出目录中的旧 cppgraph wheel。以下示例使用全新的专用目录，重复构建时请改用 [开发指南](docs/DEVELOPMENT.md) 中的独立目录命令。
+
 ```cmd
-:: 开发机需要先装 libclang（用来复制原生库）
 python -m pip install libclang
-python scriptsuild_bundled_wheel.py
-:: 产物: dist\cppgraph-0.2.1-py3-none-win_amd64.whl（约 26 MB）
+python scripts/build_bundled_wheel.py --stage build/package-0.5.0 --dist build/out-0.5.0
+:: 产物: build\out-0.5.0\cppgraph-0.5.0-py3-none-win_amd64.whl（约 26 MB）
 ```
 
 新电脑只需要：
 
 ```cmd
-python -m pip install cppgraph-0.2.1-py3-none-win_amd64.whl
+python -m pip install cppgraph-0.5.0-py3-none-win_amd64.whl
 cppgraph -h
 ```
 
@@ -111,8 +120,8 @@ cppgraph agent --local        :: 当前项目
 cppgraph agent --global       :: 全局（固定 DB）
 
 :: 补充主 compile DB 之外的源码
-cppgraph extra add --name foo --source-dir "libs/foo/src" --include "libs/foo/include"
-cppgraph extra list
+cppgraph sources add --name foo --source-dir "libs/foo/src" --include "libs/foo/include"
+cppgraph sources list
 cppgraph index
 ```
 
@@ -150,36 +159,28 @@ cppgraph agent --local --client all
 
 可多选，例如 `1,3`。非交互环境必须显式传 `--client claude|codex|dsh|all`。
 
-- `--local`：Claude 使用 **local scope**（项目私有、不进 Git）；Codex/DSH 没有项目级
-  MCP 配置，会写一个全局条目但 **不带 `--db`**，MCP 服务从客户端当前目录向上找
-  `.cppgraph/config.json`。要求 Codex/DSH 在项目目录启动；否则用 `--global`。
+- `--local` 下 Claude 使用项目私有配置，Codex 从客户端工作目录查找项目。
+  DSH 的用户级条目显式指定当前项目的数据库绝对路径。切换项目时请在新项目下重新执行 `cppgraph agent --client dsh`。
 - `--global`：Claude 使用 **user scope**；Codex/DSH 写显式固定 DB。适合一台机器只分析
   一个项目。
 - `cppgraph install` 仍然保留：Claude 写项目 `.mcp.json`（project scope），Codex/DSH
   写固定 DB。两种方式选一种，别同时配。
 
-### 兼容 CodeGraph 的常用命令名
+### CLI 命令速查
 
-| CodeGraph | cppgraph |
+直接运行 `cppgraph` 查看命令分组，使用 `cppgraph help path` 或 `cppgraph sources add -h` 查看详细参数。
+
+| 任务 | 示例 |
 |---|---|
-| `init` | `cppgraph init [--auto] [--index]`（`--index` 初始化后直接建索引） |
-| `index` | `cppgraph index` |
-| `sync` | `cppgraph sync`（= 增量 `index`） |
-| `status` | `cppgraph status` |
-| `query` | `cppgraph query`（= `search`） |
-| `explore` | `cppgraph explore`（= `context`） |
-| `context` | `cppgraph context` |
-| `node` | `cppgraph node`（`--file` 读文件行号+依赖者） |
-| `callers` / `callees` / `impact` | 同名 |
-| `files` | `cppgraph files` |
-| `implementations` | `cppgraph implementations` |
-| `affected` | `cppgraph affected`（测试路径启发式） |
-| `cycles` | `cppgraph cycles`（有环退出码 1） |
-| — | `cppgraph unresolved`（审计未解析调用，file:line + TU） |
-| `install` | `cppgraph agent --local`（项目）/ `cppgraph agent --global`（全局） |
-| `uninit` | `cppgraph uninit`（谨慎：删除 `.cppgraph/`） |
-| `uninstall` | `cppgraph uninstall --client claude|codex|dsh|all --yes` |
-| `version` | `cppgraph version` |
+| 增量索引并记录日志 | `cppgraph index -j 4 --log` |
+| 查找符号 | `cppgraph search main -n 10` |
+| 查看定义与调用关系 | `cppgraph show main` |
+| 查看文件 | `cppgraph show --file src/main.c --start 1 --end 80` |
+| 生成上下文 | `cppgraph context motor control` |
+| 查看上游调用 | `cppgraph callers send_data -d 2` |
+| 管理补充源码 | `cppgraph sources list` |
+
+旧命令 `sync`、`query`、`explore`、`node`、`extra` 已移除，分别使用 `index`、`search`、`context`、`show`、`sources`。MCP 工具名称不变。
 
 还没做的：`daemon`、`unlock`、`telemetry`、`upgrade`，以及更多客户端的 `install`。
 
@@ -203,10 +204,38 @@ python -m cppgraph impact Scope_TimerTick --project D:\proj
 python -m cppgraph context "scope initialization" --project D:\proj
 ```
 
+新建索引时，CLI 默认使用 `standard`，包含调用图、重载证据与函数指针候选。
+只需要符号和调用图时可选 `basic`。需要变量读写与数据流时可选 `full`。
+模式保存在各自的数据库中，切换模式会重建索引。旧版完整索引升级时沿用 `full`。
+
+```powershell
+cppgraph index --mode standard --memory-limit 8G --timeout 600 --log
+cppgraph index --mode full
+```
+
+解析与写入并行进行。成功解析的单元在数据库旁的 `.resume` 目录中暂存。
+中断后重新运行相同命令可复用仍有效的结果，`--force` 会忽略检查点。
+内存参数是进程组的软预算。单个大文件的原生解析可能短时超过预算。
+
 索引默认写到 `<project>/.cppgraph/graph.db`，目录内自带 `.gitignore`。
 增量：`.cpp` 变更只重解析该 TU；头文件变更会重解析所有（递归）包含它的 TU。
 
-升级后第一次执行 `index` 或 `sync` 会重建旧索引，以记录每个编译单元提供的符号。
+`index` 默认显示扫描、解析和写库进度。每个阶段单独计数，
+连续约 10 秒没有进展时显示当前阶段和等待时长。写库达到 100% 后还会合并符号并提交事务，
+以最后的 `indexed` 摘要为准。
+
+```powershell
+cppgraph index --log                         # 追加到项目的 .cppgraph/index.log
+cppgraph index --jobs 4 --log logs/build.log # 自定义日志路径
+cppgraph index --quiet --log                  # 终端只显示摘要，日志照常记录
+cppgraph help --cn                           # 中文命令总览
+cppgraph help index --cn                     # 索引选项和示例
+cppgraph help performance --cn               # 并发、内存、超时和日志
+cppgraph help recovery --cn                  # 增量更新和断点恢复
+cppgraph help sources add --cn               # 嵌套命令也支持中文
+```
+
+升级后第一次执行 `index` 会重建旧索引，以记录每个编译单元提供的符号。
 移除源文件或编译条目会清理对应的定义。其他文件仍引用的头文件声明会保留为 `[decl]`。
 有效的空编译库 `[]` 会移除该库的全部条目。主编译库读取失败或条目格式错误时，更新会中止并保留原索引。
 
@@ -230,7 +259,7 @@ scripts\setup.cmd -Project D:\proj -Keil -Clients print
 ```
 
 生成器会读取 target 的 include/define/源文件列表，自动处理：
-`__CC_ARM` 宏剥离、`--target=arm-none-eabi`、ARM GCC sysroot 头注入、
+保留工程定义的宏（含 `__CC_ARM`）、添加 `--target=arm-none-eabi` 和 ARM GCC sysroot 头路径、
 以及 Keil include 列表遗漏的头文件目录兜底。UTF-16 BOM 源码会被自动转成 UTF-8
 交给 libclang（文件路径/行号保持不变）。
 
@@ -380,7 +409,7 @@ args = ["-m", "cppgraph.mcp_server", "--db", "<db>"]
 - **compile_commands.json 自己解析**：支持 `command` 字符串与 `arguments` 数组；Windows
   引号/反斜杠；MSVC（`/I`、`/D`、`/std:`、`/EHsc`、`/GR`）与 GCC/Clang 参数归一化。
 - **Keil 工程**：`cppgraph keil` 从 `.uvprojx` 生成编译库（include/define/源文件），
-  剥离 `__CC_ARM`、注入 ARM GCC sysroot、对 Keil include 列表遗漏的头目录做兜底。
+  保留工程宏、注入 ARM GCC sysroot、对 Keil include 列表遗漏的头目录做兜底。
 - **源码编码**：UTF-8 默认；GBK / GB18030 用 `--source-encoding gbk` 或项目配置启用；
   UTF-16 BOM 源码（Keil 常见）自动转 UTF-8 后通过 `unsaved_files` 交给 libclang，
   路径与行号保持不变。
@@ -397,14 +426,14 @@ args = ["-m", "cppgraph.mcp_server", "--db", "<db>"]
   `node_tu`/`edges.tu` 支持按 TU 替换；`includes` 递归 CTE 找头文件依赖。
 - **MCP**：内置 stdio JSON-RPC（newline-delimited），实现 `initialize`、`tools/list`、
   `tools/call`、`ping`；无第三方依赖。
-- **补充源码集**：`cppgraph extra add` 可把主 compile DB 之外的源码纳入索引；
+- **补充源码集**：`cppgraph sources add` 可把主 compile DB 之外的源码纳入索引；
   支持精确额外 compile DB、显式 profile、主工程模板、每套独立 include/define/macro；
   项目外目录需 `--allow-external`；`status`/`files` 标记额外 TU。
 
 ## 已知限制
 
-- 宏展开产生的调用、函数指针/`std::function` 的间接调用：`referenced` 为空，记入
-  `unresolved_calls`，不猜测。
+- 用 `cppgraph unresolved --category indirect` 查看间接调用候选、置信度和来源位置。
+  候选不会写入直接调用图。更新后运行 `cppgraph index` 重新提取旧索引。
 - UCOS/FreeRTOS 的 `OSTaskCreate`/`xTaskCreate` 通过函数指针传任务入口，静态图不会自动把
   `main` 连到任务函数；请从任务函数本身查询（如 `path MainTask GUI_Init`）。
 - 模板特化/实例：按 USR 去重，准确性取决于 Clang；复杂模板可能多记/少记。
@@ -416,10 +445,9 @@ args = ["-m", "cppgraph.mcp_server", "--db", "<db>"]
 
 ## 安全模型
 
-- 所有源码读取发生在本进程（`python.exe`）；`libclang.dll` 同进程加载，无子进程。
-- 不调用外部 exe，不联网，无遥测。
-- 数据库只存签名与行号区间，不存函数体；源码片段在查询时按需读取。
-- 读到 NUL 字节视为密文/二进制并跳过；解析失败不会覆盖旧索引。
+- Python 工作进程在进程内加载 libclang。仅在显式使用 `--gcc-driver` 时进行外部 GCC 探测。
+- 源码片段按需读取。数据库、检查点及日志可能包含路径、符号、表达式和诊断，按项目敏感数据处理。
+- 失败的 TU 可能沿用旧图，查询前核对 `status` 与 `diagnostics`。
 
 ## 测试
 

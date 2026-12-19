@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import os
+import json
+from collections import deque
 from pathlib import Path
 from typing import Any, Iterable
 
 from . import __version__
 from .config import is_header, is_under, rel_to
 from .store import Store
+from .reports import DIAGNOSTIC_KIND, Reports, bounded
 
 _ENCODINGS = ("utf-8-sig", "utf-8", "gb18030", "gbk", "latin-1")
 
@@ -16,14 +19,16 @@ def _short(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-class Query:
+class Query(Reports):
     def __init__(self, db_path: str | os.PathLike[str], project: str | None = None):
         self.store = Store(db_path, create=False)
         self.project = os.path.abspath(project) if project else (self.store.meta_get("project") or "")
         self.db_path = os.path.abspath(os.fspath(db_path))
         self.source_encoding = ""
         self._synthetic_cache: set[str] | None = None
-        if self.project:
+        if self.store.meta_get("build_target"):
+            self.source_encoding = self.store.meta_get("source_encoding") or ""
+        elif self.project:
             try:
                 from .project import load_config
 
@@ -78,16 +83,58 @@ class Query:
             )
         return ""
 
+    def _coverage_note(self):
+        selected = int(self.store.meta_get("selected_units") or 0)
+        incomplete = int(self.store.meta_get("incomplete_units") or 0)
+        coverage = ""
+        if selected:
+            units, failed = self.store.con.execute(
+                "SELECT count(*),sum(state='failed') FROM translation_units").fetchone()
+            coverage = f" ({incomplete} partial/failed, {max(0, selected-units)} missing TUs)"
+            if failed:
+                coverage += ". Failed TUs may retain stale evidence"
+        return ("Scope: indexed evidence only" + coverage + ". Missing edges do not rule out impact. "
+                "Virtual dispatch, function pointers, templates, macros and missing TUs can hide paths. "
+                "Registration does not prove invocation.")
+
+    @staticmethod
+    def _edge_tag(item):
+        if item.get("edge_kind") == "registers":
+            return " [registered]"
+        if item.get("edge_kind") == "overrides":
+            return " [override]"
+        if item.get("family_match"):
+            return " [inferred virtual family]"
+        if item.get("virtual"):
+            return " [virtual, runtime target uncertain]"
+        if float(item.get("confidence", 1.0)) < 1:
+            return " [inferred]"
+        return " [direct]"
+
     def _resolve(self, symbol: str) -> tuple[list[dict[str, Any]], str | None]:
-        nodes = self.store.resolve(symbol)
+        nodes = self.store.resolve(symbol, limit=51)
         if not nodes:
             hint = self.store.search(symbol, 5)
             if hint:
                 names = ", ".join(
                     (n.get("qualified") or n.get("name") or "?") for n in hint
                 )
-                return [], f"No exact match for {symbol!r}. Closest symbols: {names}"
-            return [], f"No symbol found for {symbol!r}."
+                return [], f"No exact match for {symbol!r}. Closest symbols: {names}. Impact unknown."
+            return [], f"No symbol found for {symbol!r}. Impact unknown. Check index coverage."
+        # A tag and a typedef can have the very same qualified name.
+        kinds = {n["kind"] for n in nodes}
+        if "typedef" in kinds and kinds.intersection({"struct", "union", "enum", "class"}):
+            lines = [f'"{symbol}" matches {len(nodes)} symbols:']
+            for n in nodes:
+                selector = f"{n['kind']} {n['qualified'] or n['name']}"
+                lines.append(f'- {self._one_line(n)}  use "{selector}"')
+            return [], "\n".join(lines)
+        if len({n["qualified"] for n in nodes}) < len(nodes):
+            count = str(len(nodes)) if len(nodes) <= 50 else "50+"
+            lines = [f'"{symbol}" matches {count} symbols. Select by signature or copy id:...']
+            for n in nodes[:50]:
+                lines.append(f'- {self._one_line(n)}  {n["sig"]}  id:{n["id"]}')
+            return [], "\n".join(lines)
         return nodes, None
 
     # ------------------------------------------------------------------ tools
@@ -97,19 +144,19 @@ class Query:
             return f'No symbols matching "{query}".'
         lines = [f'Symbols matching "{query}" ({len(rows)}):']
         for r in rows:
-            lines.append(f"- {self._one_line(r, sig=True)}")
+            lines.append(f"- {self._one_line(r, sig=True)}  id:{r['id']}")
         return "\n".join(lines)
 
-    def node(self, symbol: str) -> str:
+    def node(self, symbol: str, *, include_diagnostics=True, max_chars=0) -> str:
         nodes, err = self._resolve(symbol)
         if err:
-            return err
+            return bounded(err, max_chars)
         if len(nodes) > 1:
             lines = [f'"{symbol}" matches {len(nodes)} symbols:']
             for n in nodes:
                 lines.append(f"- {self._one_line(n, sig=True)}")
             lines.append("Use a more qualified name (e.g. Namespace::Class::method).")
-            return "\n".join(lines)
+            return bounded("\n".join(lines), max_chars)
         n = nodes[0]
         callers = self.store.neighbors([n["id"]], "reverse", ("calls", "registers"))
         callees = self.store.neighbors([n["id"]], "forward", ("calls",))
@@ -121,31 +168,38 @@ class Query:
             lines.append(f"  signature: {_short(n['sig'], 300)}")
         if not n.get("is_def"):
             lines.append("  [declaration only] no definition in the indexed compile units")
+        lines.append(f"  id:{n['id']}")
         lines.append(f"  callers: {self._count_nodes(callers)}")
         lines.append(f"  callees: {self._count_nodes(callees)}")
+        if not callers or not callees:
+            lines.append("  Counts cover indexed edges only. Zero does not rule out impact.")
         for item in callers[:6]:
-            tag = " [registered]" if item.get("edge_kind") == "registers" else ""
+            tag = self._edge_tag(item)
             lines.append(
                 f"    <- {self._label(item['node'])}{tag} at "
                 f"{self._rel(item['site_file'])}:{item['site_line']}"
             )
         for item in callees[:6]:
-            tag = " [inferred]" if float(item.get("confidence", 1.0)) < 1.0 else ""
+            tag = self._edge_tag(item)
             lines.append(
                 f"    -> {self._label(item['node'])}{tag} at "
                 f"{self._rel(item['site_file'])}:{item['site_line']}"
             )
+        if include_diagnostics:
+            diagnostic = self.diagnostic_note(nodes)
+            if diagnostic:
+                lines.insert(1, diagnostic)
         note = self._declaration_note(nodes)
         if note:
             lines.append(note)
-        return "\n".join(lines)
+        return bounded("\n".join(lines), max_chars)
 
     @staticmethod
     def _count_nodes(items: Iterable[dict[str, Any]]) -> int:
         return len({i["node"]["id"] for i in items})
 
     def _render_levels(
-        self, title: str, root: list[dict[str, Any]], levels: list[list[dict[str, Any]]], limit: int
+        self, title: str, root: list[dict[str, Any]], levels: list[list[dict[str, Any]]], limit: int, detail="normal"
     ) -> str:
         lines = [title]
         if not levels or not any(levels):
@@ -158,47 +212,52 @@ class Query:
             lines.append(f"  [depth {depth}] {len(rows)} symbol(s)")
             for item in shown:
                 node = item["node"]
-                tag = ""
-                if item.get("edge_kind") == "overrides":
-                    tag = " [override]"
-                elif item.get("edge_kind") == "registers":
-                    tag = " [registered]"
-                elif float(item.get("confidence", 1.0)) < 1.0:
-                    tag = " [inferred]"
+                tag = self._edge_tag(item)
+                if detail == "full" and node.get("sig"):
+                    tag += " " + node["sig"]
+                if detail == "summary":
+                    lines.append(f"  - {self._label(node)}{tag}")
+                    continue
+                via = "registration" if item.get("edge_kind") == "registers" else "call"
                 lines.append(
                     f"  - {self._label(node)}{tag}  {self._where(node)}"
-                    f"  (via call at {self._rel(item['site_file'])}:{item['site_line']})"
+                    f"  (via {via} at {self._rel(item['site_file'])}:{item['site_line']})"
                 )
             if len(rows) > len(shown):
                 lines.append(f"  ... {len(rows) - len(shown)} more")
         return "\n".join(lines)
 
-    def callers(self, symbol: str, depth: int = 1, limit: int = 25) -> str:
-        nodes, err = self._resolve(symbol)
-        if err:
-            return err
-        ids = self.store.family([n["id"] for n in nodes])
-        levels = self.store.bfs(
-            ids, depth=depth, direction="reverse", kinds=("calls", "registers")
-        )
-        title = f"Callers of {self._label(nodes[0])} (upstream, depth {depth}):"
-        text = self._render_levels(title, nodes, levels, limit)
-        note = self._declaration_note(nodes)
-        return text + (chr(10) + note if note else "")
+    def callers(self, symbol, depth=1, limit=25, **options):
+        return self._relations(symbol, depth, limit, True, **options)
 
-    def callees(self, symbol: str, depth: int = 1, limit: int = 25) -> str:
+    def callees(self, symbol, depth=1, limit=25, **options):
+        return self._relations(symbol, depth, limit, False, **options)
+
+    def _relations(self, symbol, depth, limit, reverse, *, relation="default",
+                   include_candidates=False, include_diagnostics=True, detail="normal", max_chars=0):
         nodes, err = self._resolve(symbol)
         if err:
-            return err
-        # Do NOT start from the virtual family here: family members include the
-        # base method that a derived override calls directly, and seeding the
-        # BFS with it would suppress that edge as "already visited".
+            return bounded(err, max_chars)
         ids = [n["id"] for n in nodes]
-        levels = self.store.bfs(ids, depth=depth, direction="forward", kinds=("calls",))
-        title = f"Callees of {self._label(nodes[0])} (downstream, depth {depth}):"
-        text = self._render_levels(title, nodes, levels, limit)
-        note = self._declaration_note(nodes)
-        return text + (chr(10) + note if note else "")
+        parts = []
+        if include_diagnostics:
+            parts.append(self.diagnostic_note(nodes))
+        if relation not in ("indirect", "candidate"):
+            kinds = ("calls",)
+            if relation == "registered":
+                kinds = ("registers",)
+            elif relation == "all" or (reverse and relation == "default"):
+                kinds = ("calls", "registers")
+            levels = self.store.bfs(ids, depth=depth, direction="reverse" if reverse else "forward",
+                                    kinds=kinds, relation=relation)
+            title = ("Callers" if reverse else "Callees") + f" of {self._label(nodes[0])} (depth {depth}):"
+            parts.append(self._render_levels(title, nodes, levels, limit, detail))
+        if relation in ("candidate", "indirect", "all") or include_candidates:
+            parts.append(self.indirect_relations(nodes, reverse, include_candidates or relation == "candidate",
+                                                 limit, detail))
+        parts.append(self._declaration_note(nodes))
+        parts.append(self._coverage_note())
+        return bounded("\n".join(filter(None, parts)), max_chars)
 
     def call_tree(
         self,
@@ -206,7 +265,7 @@ class Query:
         direction: str = "callees",
         depth: int = 3,
         max_nodes: int = 120,
-        max_children: int = 25,
+        max_children: int = 25, *, include_diagnostics=True, max_chars=0,
     ) -> str:
         nodes, err = self._resolve(symbol)
         if err:
@@ -229,12 +288,14 @@ class Query:
                 return
             stack.add(nid)
             items = self.store.neighbors(
-                [nid], "forward" if forward else "reverse", kinds
+                [nid] if forward else self.store.caller_targets([nid]),
+                "forward" if forward else "reverse", kinds
             )
             # De-duplicate by node, keeping the first call site.
             seen: set[str] = set()
             uniq: list[dict[str, Any]] = []
             for item in items:
+                item["family_match"] = not forward and item["via"] != nid
                 oid = item["node"]["id"]
                 if oid in seen:
                     continue
@@ -254,18 +315,13 @@ class Query:
                 connector = "└─ " if last else "├─ "
                 child_prefix = "   " if last else "│  "
                 node = item["node"]
-                if item.get("edge_kind") == "registers":
-                    tag = " [registered]"
-                elif float(item.get("confidence", 1.0)) < 1.0:
-                    tag = " [inferred]"
-                else:
-                    tag = ""
+                tag = self._edge_tag(item)
                 lines.append(
                     prefix
                     + connector
                     + self._label(node)
                     + tag
-                    + f"  {self._where(node)}"
+                    + f"  {self._where(node)} via {self._rel(item['site_file'])}:{item['site_line']}"
                 )
                 walk(node["id"], prefix + child_prefix, remaining - 1)
             if hidden:
@@ -278,6 +334,10 @@ class Query:
             stack.discard(nid)
 
         walk(root["id"], "", depth)
+        if shown["n"] == 1:
+            lines[0] += "  [no indexed edges shown, impact unknown]"
+        else:
+            lines.append(self._coverage_note())
         if budget_hit["v"]:
             lines.append(
                 f"note: node budget {max_nodes} reached; the tree is truncated. "
@@ -289,10 +349,14 @@ class Query:
                 f"per-node limit {max_children}; the tree is not exhaustive. "
                 "Use max_children N or cppgraph_callees --depth N."
             )
+        if include_diagnostics:
+            diagnostic = self.diagnostic_note(nodes)
+            if diagnostic:
+                lines.insert(1, diagnostic)
         note = self._declaration_note(nodes)
         if note:
             lines.append(note)
-        return "\n".join(lines)
+        return bounded("\n".join(lines), max_chars)
 
     def path(self, src: str, dst: str, max_paths: int = 3, max_depth: int = 8) -> str:
         src_nodes, err1 = self._resolve(src)
@@ -316,9 +380,9 @@ class Query:
             return (
                 f"No call path found from {src!r} to {dst!r} within depth {max_depth}.\n"
                 "Callback/task registration edges are included. Try a larger max_depth, "
-                "or verify the direction (call path is from caller to callee)."
+                "or verify the direction (call path is from caller to callee).\n" + self._coverage_note()
             )
-        lines = [f"Call paths from {src!r} to {dst!r} ({len(paths)}):"]
+        lines = [self._coverage_note(), f"Call paths from {src!r} to {dst!r} ({len(paths)}):"]
         for idx, steps in enumerate(paths, start=1):
             lines.append(f"Path {idx} ({len(steps)} hop(s)):")
             first = steps[0]
@@ -331,7 +395,7 @@ class Query:
                     tag = " [registered]"
                     via = "registered"
                 else:
-                    tag = " [inferred]" if float(step.get("confidence", 1.0)) < 1.0 else ""
+                    tag = self._edge_tag(dict(step, virtual=target.get("is_virtual")))
                     via = "call"
                 lines.append(
                     f"    -> {self._label(target)}{tag}  {self._where(target)}"
@@ -351,40 +415,50 @@ class Query:
             kinds=("calls", "registers", "overrides"),
         )
         title = f"Impact of {self._label(nodes[0])} (what can break, depth {depth}):"
-        lines = [title]
+        lines = [title, self._coverage_note()]
         affected: set[str] = set(family)
-        if not any(levels):
+        relatives = sorted(affected.difference(n["id"] for n in nodes))
+        if relatives:
+            lines.append(f"  Virtual overrides and base methods ({len(relatives)}, inferred):")
+            for nid in relatives[:limit]:
+                related = self.store.get_node(nid)
+                if related:
+                    lines.append(f"  - {self._one_line(related)} [virtual]")
+            if len(relatives) > limit:
+                lines.append(f"  ... {len(relatives)-limit} more")
+        if not relatives and not any(levels):
             lines.append("  (no callers or overrides found)")
         for d, rows in enumerate(levels, start=1):
             if not rows:
                 continue
             lines.append(f"  [depth {d}] {len(rows)} symbol(s)")
+            affected.update(item["node"]["id"] for item in rows)
+            parents = {n["id"]: n for n in self.store.get_nodes(x["via"] for x in rows[:limit])}
             for item in rows[:limit]:
-                affected.add(item["node"]["id"])
-                if item.get("edge_kind") == "overrides":
-                    tag = " [override]"
-                elif item.get("edge_kind") == "registers":
-                    tag = " [registered]"
-                else:
-                    tag = ""
+                if d == 1 and item["via"] in relatives:
+                    item["family_match"] = True
+                tag = self._edge_tag(item)
                 lines.append(
                     f"  - {self._label(item['node'])}{tag}  {self._where(item['node'])}"
+                    f" -> {self._label(parents.get(item['via']))}"
                     f"  (via {self._rel(item['site_file'])}:{item['site_line']})"
                 )
             if len(rows) > limit:
                 lines.append(f"  ... {len(rows) - limit} more")
 
         # Changing a header recompiles every TU that (transitively) includes it.
-        headers: dict[str, list[str]] = {}
-        for nid in affected:
-            n = self.store.get_node(nid)
-            if n and is_header(n.get("file", "")):
-                tus = self.store.header_dependents(n["file"])
-                if tus:
-                    headers.setdefault(n["file"], tus)
+        headers = {}
+        header_paths = {n["file"] for n in self.store.get_nodes(affected)
+                        if is_header(n.get("file", ""))}
+        for path in sorted(header_paths):
+            tus = self.store.header_dependents(path)
+            if tus:
+                headers[path] = tus
+                if len(headers) == 8:
+                    break
         if headers:
             lines.append("  header compile impact:")
-            for header, tus in list(headers.items())[:8]:
+            for header, tus in headers.items():
                 sample = ", ".join(self._rel(t) for t in tus[:5])
                 lines.append(
                     f"  - {self._rel(header)} -> {len(tus)} TU(s): {sample}"
@@ -422,8 +496,8 @@ class Query:
                     lines.append("  " * depth + "- " + self._label(node) + "  " + self._where(node))
             elif kind in {"method", "destructor"}:
                 family = self.store.family([n["id"]])
-                others = [self.store.get_node(i) for i in family if i != n["id"]]
-                others = [o for o in others if o is not None]
+                others = self.store.get_nodes(i for i in family if i != n["id"])
+                others.sort(key=lambda o: (o["file"], o["line"], o["col"], o["id"]))
                 lines.append(f"Overrides/implementations of {self._label(n)} ({len(others)}):")
                 if not others:
                     lines.append("  (none)")
@@ -454,16 +528,27 @@ class Query:
             changed = []
             for f in files:
                 p = f if os.path.isabs(f) else os.path.join(self.project, f)
-                changed.append(os.path.normpath(p))
+                changed.append(self.store.indexed_path(p))
         info = self.store.affected_files(changed)
-        lines = [f"Changed file(s): {len(changed)}"]
+        lines = [f"Changed file(s): {len(changed)}", self._coverage_note()]
+        unknown = [p for p in changed if not self.store.file_row(p)]
+        if unknown:
+            lines.append("No indexed file record for " + ", ".join(self._rel(p) for p in unknown[:5])
+                         + ". Compile impact unknown.")
+
+        def evidence(path):
+            steps = info["paths"].get(path, [])
+            if not steps:
+                return "" if path in changed else " [include chain unavailable]"
+            return "  via " + " -> ".join([f"{self._rel(src)}:{line}" for src, line, _ in steps]
+                                         + [self._rel(steps[-1][2])])
         for c in changed[:30]:
             lines.append("  - " + self._rel(c))
         tests = info["tests"]
         if tests:
             lines.append(f"Affected tests ({len(tests)}):")
             for t in tests[:50]:
-                lines.append("  - " + self._rel(t))
+                lines.append("  - " + self._rel(t) + evidence(t))
         else:
             lines.append("Affected tests: (none detected)")
         if not tests_only:
@@ -478,7 +563,7 @@ class Query:
             if tus:
                 lines.append(f"Affected TUs (compile) ({len(tus)}):")
                 for t in tus[:50]:
-                    lines.append("  - " + self._rel(t))
+                    lines.append("  - " + self._rel(t) + evidence(t))
             else:
                 lines.append("Affected TUs: (none)")
         return chr(10).join(lines)
@@ -487,7 +572,7 @@ class Query:
         self, path: str, start: int | None = None, end: int | None = None, max_lines: int = 400
     ) -> str:
         if not path:
-            return "node --file needs a path."
+            return "show --file needs a path."
         p = path if os.path.isabs(path) else os.path.join(self.project, path)
         p = os.path.normpath(p)
         if self.project and not is_under(p, self.project):
@@ -579,24 +664,29 @@ class Query:
         return data.decode("latin-1", errors="replace"), None
 
     def _read_snippet(
-        self, path: str, start: int, end: int, max_lines: int = 80
+        self, path: str, start: int, end: int, max_lines: int = 80, *, cache=None
     ) -> tuple[str, str | None]:
         if self.project and not is_under(path, self.project):
             return "", "path is outside the project"
-        try:
-            size = os.path.getsize(path)
-        except OSError as exc:
-            return "", f"cannot stat file: {exc}"
-        if size > 20 * 1024 * 1024:
-            return "", f"file too large to snippet ({size} bytes)"
-        try:
-            data = Path(path).read_bytes()
-        except OSError as exc:
-            return "", f"cannot read file: {exc}"
-        text, decode_err = self._decode_source(data)
-        if decode_err:
-            return "", decode_err
-        lines = text.splitlines()
+        if cache is not None and path in cache:
+            lines = cache[path]
+        else:
+            try:
+                size = os.path.getsize(path)
+            except OSError as exc:
+                return "", f"cannot stat file: {exc}"
+            if size > 20 * 1024 * 1024:
+                return "", f"file too large to snippet ({size} bytes)"
+            try:
+                data = Path(path).read_bytes()
+            except OSError as exc:
+                return "", f"cannot read file: {exc}"
+            text, decode_err = self._decode_source(data)
+            if decode_err:
+                return "", decode_err
+            lines = text.splitlines()
+            if cache is not None:
+                cache[path] = lines
         if not lines:
             return "", "file is empty"
         start = max(1, int(start))
@@ -615,10 +705,16 @@ class Query:
         max_files: int = 6,
         max_tokens: int = 12000,
         max_lines_per_symbol: int = 80,
+        *, max_chars=0,
     ) -> str:
-        seeds = self.store.search(query, 10)
+        if query.startswith("id:") or ("(" in query and ")" in query):
+            seeds, error = self._resolve(query)
+            if error:
+                return bounded(error, max_chars)
+        else:
+            seeds = self.store.search(query, 10)
         if not seeds:
-            return f'No symbols matching "{query}".'
+            return bounded(f'No symbols matching "{query}".', max_chars)
         picked: list[dict[str, Any]] = []
         seen: set[str] = set()
 
@@ -627,11 +723,21 @@ class Query:
                 seen.add(n["id"])
                 picked.append(n)
 
+        samples = {}
+
+        def neighbor_sample(nid, reverse):
+            key = (nid, reverse)
+            if key not in samples:
+                samples[key] = self.store.neighbors(
+                    [nid], "reverse" if reverse else "forward",
+                    ("calls", "registers") if reverse else ("calls",), limit=4 if reverse else 5)
+            return samples[key]
+
         for n in seeds[:6]:
             add(n)
-            for item in self.store.neighbors([n["id"]], "forward", ("calls",))[:4]:
+            for item in neighbor_sample(n["id"], False)[:4]:
                 add(item["node"])
-            for item in self.store.neighbors([n["id"]], "reverse", ("calls", "registers"))[:3]:
+            for item in neighbor_sample(n["id"], True)[:3]:
                 add(item["node"])
 
         by_file: dict[str, list[dict[str, Any]]] = {}
@@ -653,6 +759,7 @@ class Query:
                 break
             files_done += 1
             lines.append(f"## {self._rel(file)}")
+            source = {}
             for n in nodes[:8]:
                 header = f"### {self._label(n)}  ({self._where(n)})"
                 if n.get("sig"):
@@ -662,7 +769,7 @@ class Query:
                     file,
                     max(1, int(n.get("line", 1)) - 3),
                     n.get("end_line", n.get("line", 1)),
-                    max_lines_per_symbol,
+                    max_lines_per_symbol, cache=source,
                 )
                 if err:
                     lines.append(f"_({err})_")
@@ -673,16 +780,18 @@ class Query:
                     else:
                         used += len(block)
                         lines.append(block)
-                callers = self.store.neighbors([n["id"]], "reverse", ("calls", "registers"))
-                callees = self.store.neighbors([n["id"]], "forward", ("calls",))
+                if max_chars and sum(len(line) + 1 for line in lines) > max_chars:
+                    return bounded("\n".join(lines), max_chars)
+                callers = neighbor_sample(n["id"], True)
+                callees = neighbor_sample(n["id"], False)
                 if callers:
                     sample = ", ".join(
-                        self._label(i["node"]) for i in callers[:4]
+                        self._label(i["node"]) + self._edge_tag(i) for i in callers[:4]
                     )
                     lines.append(f"Called by: {sample}")
                 if callees:
                     sample = ", ".join(
-                        self._label(i["node"]) for i in callees[:5]
+                        self._label(i["node"]) + self._edge_tag(i) for i in callees[:5]
                     )
                     lines.append(f"Calls: {sample}")
                 lines.append("")
@@ -691,13 +800,16 @@ class Query:
                 break
 
         # Short call paths among the first few seeds are often the answer.
+        if max_chars and sum(len(line) + 1 for line in lines) > max_chars:
+            return bounded("\n".join(lines), max_chars)
+        adjacency = {}
         seed_ids = [n["id"] for n in seeds[:4]]
         for i in range(len(seed_ids)):
             for j in range(len(seed_ids)):
                 if i == j:
                     continue
                 paths = self.store.shortest_paths(
-                    [seed_ids[i]], [seed_ids[j]], max_depth=5, max_paths=1
+                    [seed_ids[i]], [seed_ids[j]], max_depth=5, max_paths=1, adjacency=adjacency
                 )
                 if paths:
                     steps = paths[0]
@@ -706,7 +818,8 @@ class Query:
                         for st in steps:
                             t = self.store.get_node(st["to"])
                             if t:
-                                chain.append(self._label(t))
+                                chain.append(self._label(t) + self._edge_tag(dict(st, virtual=t.get("is_virtual")))
+                                             + f" at {self._rel(st['site_file'])}:{st['site_line']}")
                         lines.append("Call path: " + " -> ".join(chain))
                     break
             if len(lines) > 400:
@@ -714,7 +827,7 @@ class Query:
         text = "\n".join(lines).strip() + "\n"
         if len(text) > budget:
             text = text[:budget] + "\n...(truncated)\n"
-        return text
+        return bounded(text, max_chars)
 
     def files(self, limit: int = 200) -> str:
         rows = self.store.files()
@@ -746,75 +859,65 @@ class Query:
             lines.append(f"... {len(rels) - len(shown)} more (use --limit 0 for all)")
         return "\n".join(lines)
 
-    @staticmethod
-    def _path_filter_match(value: str | None, actual: str | None) -> bool:
-        if not value:
-            return True
-        if not actual:
-            return False
-        if os.path.isabs(value):
-            return os.path.normcase(os.path.normpath(value)) == os.path.normcase(
-                os.path.normpath(actual)
-            )
-        v = value.replace("\\", "/").strip().lstrip("./").casefold()
-        a = actual.replace("\\", "/").casefold()
-        return a == v or a.endswith("/" + v) or a.rsplit("/", 1)[-1] == v
-
-    def unresolved(
-        self, limit: int = 100, tu: str | None = None, file: str | None = None
-    ) -> str:
-        all_rows = self.store.unresolved(0, None, None)
-        total_all = len(all_rows)
-        matched = [
-            row
-            for row in all_rows
-            if self._path_filter_match(file, row.get("file"))
-            and self._path_filter_match(tu, row.get("tu"))
-        ]
-        total = len(matched)
-        rows = matched[:limit] if limit and limit > 0 else matched
-        if not rows:
-            if total_all:
-                return f"No unresolved calls match the filter ({total_all} total in the index)."
-            return "No unresolved calls."
-        if total != total_all:
-            header = (
-                f"Unresolved calls ({len(rows)} shown / {total} matching, "
-                f"{total_all} in index):"
-            )
-        else:
-            header = f"Unresolved calls ({len(rows)} shown / {total} total):"
-        lines = [header]
-        for row in rows:
-            src = self.store.get_node(row["src"])
-            label = self._label(src) if src else (row["src"] or "?")
-            loc = (
-                f"{self._rel(row['file'])}:{row['line']}"
-                if row.get("file")
-                else "?"
-            )
-            tu_note = f"  [TU {self._rel(row['tu'])}]" if row.get("tu") else ""
-            lines.append(f"- {label} -> {row['ref_name']} at {loc}{tu_note}")
-        lines.append("")
-        lines.append(
-            "These call sites have no resolved target: function pointers, "
-            "undeclared externs, or source files not in the compile DB. "
-            "Resolved edges are in cppgraph_node / cppgraph_callees."
-        )
-        return chr(10).join(lines)
+    def _pointer_targets(self, row):
+        """Follow indexed value flows at query time so other TUs can change independently."""
+        queue = deque()
+        for var, file, line, col in json.loads(row.get("roots", "[]")):
+            evidence = [f"{self._rel(file)}:{line}:{col}"] if file else []
+            queue.append((var, evidence))
+        seen, targets, stops = set(), {}, []
+        truncated = False
+        while queue and len(seen) < 128:
+            var, evidence = queue.popleft()
+            if var in seen:
+                continue
+            seen.add(var)
+            if var.startswith("fn:"):
+                node = self.store.get_node(var[3:])
+                if node:
+                    targets[var] = (self._label(node), evidence)
+                continue
+            if var.startswith("expr:"):
+                continue
+            flows = self.store.callable_sources(var, 129)
+            if not flows and evidence and len(stops) < 3:
+                stops.append(" <- ".join(evidence))
+            remaining = max(0, 128 - len(seen) - len(queue))
+            if len(flows) > remaining:
+                truncated = True
+            for flow in flows[:remaining]:
+                location = f"{self._rel(flow['file'])}:{flow['line']}:{flow['col']}"
+                step = f"{flow['src_name']} -> {flow['dst_name']} at {location}"
+                queue.append((flow["src"], evidence + [step]))
+        return targets, bool(queue) or truncated, stops
 
     def dataflow(
         self,
-        variable: str,
+        variable: str | None = None,
         function: str | None = None,
         depth: int = 1,
-        limit: int = 50,
+        limit: int = 50, *, access=None, scope=None, shared=False, group_by=None,
+        direction="both", cursor=0, max_chars=0, detail="normal", include_diagnostics=True,
     ) -> str:
+        if self.store.meta_get("mode", "full") != "full":
+            return "Variable dataflow was not indexed. Run `cppgraph index --mode full`."
+        if not variable and not (shared or function or scope):
+            return "Specify a variable, function, scope or shared access."
         if not self.store._has_table("variable_events"):
             return (
                 "This index has no variable dataflow data. "
                 "Run `cppgraph index` (full reindex) to populate it."
             )
+        if (access or shared or group_by or scope or cursor
+                or detail == "summary" or not variable):
+            if direction != "both":
+                return "Direction applies to a variable trace. Remove event filters to trace flows."
+            group_by = group_by or ("variable" if shared or detail == "summary" else "none")
+            return self.access_report(variable, function, access or "all", scope, shared, group_by,
+                                      detail, limit, cursor, max_chars, include_diagnostics)
+        return bounded(self._trace(variable, function, depth, limit, direction, include_diagnostics), max_chars)
+
+    def _trace(self, variable, function, depth, limit, flow_direction, include_diagnostics):
         candidates = self.store.resolve_variable(variable, function, limit=20)
         if not candidates:
             hint = ""
@@ -824,10 +927,13 @@ class Query:
                 f"No variable found for {variable!r}{hint} in the dataflow index.\n"
                 "Dataflow tracks variables (locals, parameters, globals, fields), not functions."
             )
-        if len(candidates) > 1 and not function:
+        if len(candidates) > 1:
             lines = [f"{variable!r} matches {len(candidates)} variables:"]
             for c in candidates:
                 owner = self._func_label(c.get("func", ""))
+                if not owner and c.get("scope") == "parameter":
+                    parent = c.get("qualified", "").rpartition("::")[0]
+                    owner = (parent or "?") + " [declaration not indexed]"
                 lines.append(
                     f"- {c.get('qualified') or c.get('name')} [{c.get('scope')}]"
                     f"  {self._rel(c.get('file', ''))}:{c.get('line', 0)}"
@@ -844,12 +950,16 @@ class Query:
         events = self.store.variable_events_for(var, limit=0 if limit <= 0 else max(1000, limit))
         if not events:
             return f"No dataflow events found for {c.get('qualified') or variable!r}."
-        flows = self.store.variable_flows_for(var, "both", limit=500)
+        flows = self.store.variable_flows_for(var, "both", limit=max(500, limit) if limit > 0 else 0)
         root_name = c.get("qualified") or c.get("name") or var
         lines = [
             f"Dataflow for {root_name} [{c.get('scope') or 'variable'}]  "
             f"{self._rel(c.get('file', ''))}:{c.get('line', 0)}",
         ]
+        if include_diagnostics:
+            note = self.unit_note("SELECT DISTINCT tu FROM variable_events WHERE var=?", [var])
+            if note:
+                lines.append(note)
         if c.get("is_def"):
             lines.append("  definition: indexed definition")
         else:
@@ -871,6 +981,10 @@ class Query:
                 "return": "[return]",
                 "unresolved": "[unresolved pointee]",
             }.get(e.get("kind", ""), f"[{e.get('kind', '?')}]")
+            if e["kind"] == "unresolved" and "array" in e["expr"]:
+                tag = "[unresolved element]"
+            elif e["kind"] != "unresolved" and e["confidence"] < 1:
+                tag += " [inferred]"
             owner = self._func_label(e.get("func", ""))
             where = f"{self._rel(e.get('file', ''))}:{e.get('line', 0)}:{e.get('col', 0)}"
             expr = f"  {_short(e.get('expr', ''), 100)}" if e.get("expr") else ""
@@ -878,15 +992,19 @@ class Query:
             prefix = f"[{owner}] " if owner else ""
             lines.append(f"  {tag:<20} {prefix}{where}{extra}{expr}")
         if limit > 0 and len(events) > limit:
-            lines.append(f"  ... {len(events) - limit} more event(s) (use --limit 0)")
+            lines.append(f"  ... {len(events) - limit} more event(s) (increase limit or page access=all with cursor)")
 
         incoming = [f for f in flows if f.get("dst") == var]
         outgoing = [f for f in flows if f.get("src") == var]
+        if flow_direction == "upstream":
+            outgoing = []
+        elif flow_direction == "downstream":
+            incoming = []
         if incoming or outgoing:
             lines.append("")
         if incoming:
             lines.append("Sources (static):")
-            for f in incoming[: max(1, limit)]:
+            for f in incoming[:limit or None]:
                 kind = f.get("kind", "")
                 tag = " [inferred]" if float(f.get("confidence", 1.0)) < 1.0 else ""
                 lines.append(
@@ -897,7 +1015,7 @@ class Query:
                 lines.append(f"  ... {len(incoming) - limit} more")
         if outgoing:
             lines.append("Outgoing (static):")
-            for f in outgoing[: max(1, limit)]:
+            for f in outgoing[:limit or None]:
                 kind = f.get("kind", "")
                 tag = " [inferred]" if float(f.get("confidence", 1.0)) < 1.0 else ""
                 lines.append(
@@ -909,6 +1027,8 @@ class Query:
 
         if depth > 0:
             for direction, title in (("up", "Upstream"), ("down", "Downstream")):
+                if flow_direction != "both" and flow_direction != direction + "stream":
+                    continue
                 levels = self._dataflow_levels(var, direction, depth, limit)
                 if any(levels):
                     lines.append("")
@@ -917,7 +1037,7 @@ class Query:
                         if not rows:
                             continue
                         lines.append(f"  [depth {level}] {len(rows)} hop(s)")
-                        for src, flow, other in rows[: max(1, limit)]:
+                        for src, flow, other in rows[:limit or None]:
                             if direction == "up":
                                 a, b = self._flow_src_label(flow), self._flow_dst_label(flow)
                             else:
@@ -933,10 +1053,10 @@ class Query:
         lines.append("")
         lines.append(
             "note: static source-order references, not execution order; "
-            "no CFG/reaching-definition analysis."
+            "reaching writes are local estimates for straight-line code and branches."
         )
         lines.append(
-            "note: pointer/alias analysis is not performed; *p and indirect pointees "
+            "note: simple local address bindings are inferred; other pointees "
             "are marked unresolved."
         )
         lines.append(
@@ -978,7 +1098,8 @@ class Query:
             next_frontier: list[str] = []
             for nid in frontier:
                 for flow in self.store.variable_flows_for(
-                    nid, "up" if direction == "up" else "down", limit=500
+                    nid, "up" if direction == "up" else "down",
+                    limit=max(500, limit) if limit > 0 else 0,
                 ):
                     other = flow.get("src") if direction == "up" else flow.get("dst")
                     if not other or other in visited:
@@ -992,7 +1113,7 @@ class Query:
                 break
         return levels
 
-    def status(self) -> str:
+    def status(self, *, detail="normal", max_chars=0) -> str:
         stats = self.store.stats()
         stale: list[str] = []
         missing: list[str] = []
@@ -1022,6 +1143,7 @@ class Query:
             f"  project: {self.project or '(unknown)'}",
             f"  indexed at: {indexed_at}",
             f"  cppgraph: {__version__}",
+            f"  mode: {stats.get('mode', 'full')}",
             f"  source encoding: {stats.get('source_encoding') or 'default/auto'}",
             f"  libclang: {stats.get('libclang', '?')}",
             f"  nodes: {stats.get('nodes', 0)}",
@@ -1037,6 +1159,10 @@ class Query:
             ),
             f"  stale files: {len(stale)}",
         ]
+        if self.store.meta_get("build_target"):
+            lines.insert(1, "  Build target: " + self.store.meta_get("build_target"))
+            inputs = json.loads(self.store.meta_get("target_inputs"))
+            lines.insert(2, f"  Compile DB: {inputs['compile_db']} (output={inputs['output_glob'] or '*'})")
         if stats.get("variables"):
             lines.append(
                 f"  variable dataflow: {stats.get('variables')} variable(s), "
@@ -1048,12 +1174,46 @@ class Query:
                     else ""
                 )
             )
+        for title, key in (("Call classes", "call_categories"), ("Call evidence", "call_reasons"),
+                           ("Unresolved dataflow events", "variable_reasons")):
+            if stats.get(key):
+                lines.append(f"  {title}: " + ", ".join(f"{k}={v}" for k, v in stats[key].items()))
         if "partial" in stats:
             lines.append(
                 f"  translation units: {stats['success']} successful, "
                 f"{stats['partial']} partial, {stats['failed']} failed"
             )
-            lines.extend(f"  warning: {error}" for error in stats["errors"])
+            if stats["failed"]:
+                lines.append("  Failed TUs may retain stale evidence from the previous index.")
+            selected = int(self.store.meta_get("selected_units") or 0)
+            indexed = stats["success"] + stats["partial"]
+            if selected:
+                lines.append(f"  Source coverage (selected TUs): {indexed}/{selected} ({indexed/selected:.1%})")
+                lines.append(f"  Clean parse rate: {stats['success']}/{selected} ({stats['success']/selected:.1%})")
+            if self.store._has_table("diagnostics"):
+                counts = self.store.con.execute("SELECT severity,count(*) FROM diagnostics GROUP BY severity")
+                lines.append("  Diagnostics: " + (", ".join(f"{k}={v}" for k,v in counts) or "none"))
+                causes = self.store.con.execute(
+                    f"SELECT {DIAGNOSTIC_KIND},count(*) FROM diagnostics "
+                    "WHERE severity IN ('error','fatal') GROUP BY 1 ORDER BY 1"
+                )
+                lines.append("  Error classes (heuristic): " + (", ".join(f"{k}={v}" for k,v in causes) or "none"))
+            absent = json.loads(self.store.meta_get("missing_sources") or "[]")
+            if selected:
+                lines.append(f"  Missing selected TUs: {max(0, selected-indexed-stats['failed'])}")
+            profile = json.loads(self.store.meta_get("compile_summary") or "{}")
+            if profile:
+                warnings = profile.pop("warnings")
+                lines.append("  Compile inputs: " + ", ".join(f"{k}={v}" for k,v in profile.items()))
+                lines.append(f"  Compile warnings: {len(warnings)} (verify target, system headers and macros)")
+                if detail != "summary":
+                    lines.extend("  warning: " + w for w in warnings[:10])
+            else:
+                lines.append("  Compile inputs unavailable. Run cppgraph index to refresh metadata.")
+            if detail != "summary":
+                lines.extend("  missing TU: " + self._rel(p) for p in absent[:10])
+            if detail != "summary":
+                lines.extend(f"  warning: {error}" for error in stats["errors"])
         if stats.get("source_sets"):
             lines.append("  source sets: " + ", ".join(stats.get("source_sets", [])))
         if stats.get("synthetic_tus"):
@@ -1066,4 +1226,6 @@ class Query:
                 lines.append(f"    - {self._rel(p)}")
         if missing:
             lines.append(f"  missing files: {len(missing)}")
-        return "\n".join(lines)
+        if detail == "summary":
+            lines = [line for line in lines if not line.startswith(("  db:", "  project:", "  source encoding:"))]
+        return bounded("\n".join(lines), max_chars)

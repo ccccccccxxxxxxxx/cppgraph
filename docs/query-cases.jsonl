@@ -1,0 +1,26 @@
+{"id": "OC01", "tool": "status", "args": {}}
+{"id": "OC02", "tool": "help", "args": {"topic": "modes"}}
+{"id": "OC03", "tool": "search", "args": {"query": "cvtColor", "limit": 10}}
+{"id": "OC04", "tool": "node", "args": {"symbol": "cv::cvtColor"}}
+{"id": "OC05", "tool": "callers", "args": {"symbol": "cv::cvtColor", "depth": 1, "limit": 25}}
+{"id": "OC06", "tool": "callees", "args": {"symbol": "cv::cvtColor", "depth": 1, "limit": 25}}
+{"id": "OC07", "tool": "call_tree", "args": {"symbol": "cv::cvtColor", "depth": 2, "max_nodes": 120, "max_children": 25}}
+{"id": "OC08", "tool": "path", "args": {"from": "cv::cvtColor", "to": "cv::Mat::deallocate", "max_paths": 3, "max_depth": 8}}
+{"id": "OC09", "tool": "impact", "args": {"symbol": "cv::cvtColor", "depth": 1, "limit": 30}}
+{"id": "OC10", "tool": "context", "args": {"query": "image resize interpolation"}}
+{"id": "OC11", "tool": "context", "args": {"query": "cvtColor color conversion", "max_tokens": 1000}}
+{"id": "OC12", "tool": "implementations", "args": {"symbol": "cv::Algorithm"}}
+{"id": "OC13", "tool": "affected", "args": {"files": ["modules/core/include/opencv2/core.hpp"]}}
+{"id": "OC14", "tool": "cycles", "args": {"limit": 10}}
+{"id": "OC15", "tool": "unresolved", "args": {"limit": 10}}
+{"id": "OC16", "tool": "unresolved", "args": {"reason": "function_pointer", "limit": 5}}
+{"id": "OC17", "tool": "unresolved", "args": {"group_by": "reason", "limit": 20}}
+{"id": "OC18", "tool": "unresolved", "args": {"group_by": "location", "limit": 10}}
+{"id": "OC19", "tool": "diagnostics", "args": {"limit": 50}}
+{"id": "OC20", "tool": "dataflow", "args": {"variable": "return_value"}}
+{"id": "OC21", "tool": "callers", "args": {"symbol": "cv::cvtColor", "relation": "indirect"}}
+{"id": "OC22", "tool": "node", "args": {"file": "modules/imgproc/src/color.cpp", "start": 185, "end": 210}}
+{"id": "OC23", "tool": "search", "args": {"query": "cv::imread", "limit": 10}}
+{"id": "OC24", "tool": "node", "args": {"symbol": "cv::imread"}}
+{"id": "OC25", "tool": "implementations", "args": {"symbol": "cv::Feature2D"}}
+{"id": "OC26", "tool": "context", "args": {"query": "read image imread", "max_files": 1, "max_tokens": 1000}}

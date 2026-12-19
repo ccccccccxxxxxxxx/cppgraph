@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .compdb import load_compile_db
+from .compdb import compile_profile, load_compile_db
 from .config import default_db_path, libclang_version, setup_libclang
 from .install_clients import print_all
 
@@ -139,6 +139,13 @@ def run_doctor(
                 )
                 if match is not None:
                     args = match.args
+                    profile = compile_profile(match)
+                    print(f"  driver={match.compiler}, standard={profile['standard']}")
+                    print(f"  macro flags ({profile['macro_digest']}):", *profile["macros"])
+                    for flag, path in profile["paths"]:
+                        print(f"  {flag} {path}" + ("" if os.path.exists(path) else " [missing]"))
+                    for warning in match.warnings:
+                        print("  warning:", warning)
                     print(f"  compile args: {len(args)} flag(s), target={match.target or 'host'}")
                 else:
                     print("  compile args: no entry for this sample; using -std=c++17")
@@ -180,6 +187,11 @@ int main() { return add(1, 2); }
                 args=args,
                 options=ci.TranslationUnit.PARSE_INCOMPLETE,
             )
+        if sample:
+            headers = sorted({inc.include.name for inc in tu.get_includes() if inc.include})
+            print(f"  libclang resolved {len(headers)} headers (first 10):")
+            for header in headers[:10]:
+                print(f"    {header}")
         funcs, calls, errors = _count_ast(ci, tu)
         print(f"parse: OK  ({funcs} function/method decls, {calls} call expressions)")
         if errors:

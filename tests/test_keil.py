@@ -21,7 +21,7 @@ def test_keil_compdb_and_index(tmp_path):
     assert len(entries) == 2
     flat = [a for e in entries for a in e["arguments"]]
     assert "-DDEMO=1" in flat
-    assert not any("__CC_ARM" in a for a in flat)
+    assert "-D__CC_ARM" in flat
     assert "--target=arm-none-eabi" in flat
 
     db = tmp_path / "graph.db"

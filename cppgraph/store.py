@@ -11,6 +11,8 @@ from typing import Any, Iterable
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
+PRAGMA cache_size=-131072;
+PRAGMA wal_autocheckpoint=16384;
 
 CREATE TABLE IF NOT EXISTS nodes(
   id        TEXT PRIMARY KEY,
@@ -26,6 +28,9 @@ CREATE TABLE IF NOT EXISTS nodes(
   is_virtual INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE INDEX IF NOT EXISTS ix_nodes_qualified ON nodes(qualified);
+CREATE INDEX IF NOT EXISTS ix_nodes_name ON nodes(name);
+
 CREATE TABLE IF NOT EXISTS edges(
   src        TEXT NOT NULL,
   dst        TEXT NOT NULL,
@@ -40,6 +45,7 @@ CREATE TABLE IF NOT EXISTS edges(
 CREATE INDEX IF NOT EXISTS ix_edges_dst ON edges(dst, kind);
 CREATE INDEX IF NOT EXISTS ix_edges_src ON edges(src, kind);
 CREATE INDEX IF NOT EXISTS ix_edges_kind ON edges(kind);
+CREATE INDEX IF NOT EXISTS ix_edges_tu ON edges(tu);
 
 CREATE TABLE IF NOT EXISTS includes(
   src_file TEXT NOT NULL,
@@ -59,6 +65,8 @@ CREATE TABLE IF NOT EXISTS unresolved_calls(
   line     INTEGER NOT NULL DEFAULT 0,
   tu       TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS ix_unresolved_tu ON unresolved_calls(tu);
 
 CREATE TABLE IF NOT EXISTS files(
   path        TEXT PRIMARY KEY,
@@ -93,6 +101,10 @@ CREATE INDEX IF NOT EXISTS ix_ve_func ON variable_events(func, line);
 CREATE INDEX IF NOT EXISTS ix_ve_name ON variable_events(name);
 CREATE INDEX IF NOT EXISTS ix_ve_qualified ON variable_events(qualified);
 CREATE INDEX IF NOT EXISTS ix_ve_tu ON variable_events(tu);
+CREATE INDEX IF NOT EXISTS ix_ve_shared ON variable_events(var,func)
+  WHERE scope IN ('global','field') AND func!=''
+    AND kind IN ('read','write','readwrite','address','init');
+CREATE INDEX IF NOT EXISTS ix_ve_unresolved ON variable_events(expr) WHERE kind='unresolved';
 
 CREATE TABLE IF NOT EXISTS variable_flows(
   src        TEXT NOT NULL,
@@ -118,6 +130,33 @@ CREATE TABLE IF NOT EXISTS translation_units(
   state TEXT NOT NULL,
   diagnostics TEXT NOT NULL DEFAULT '[]'
 );
+
+-- Standard mode only needs reverse value evidence. Intern header facts
+-- without conflating different source names, locations or confidence.
+CREATE TABLE IF NOT EXISTS callable_flows(
+  id INTEGER PRIMARY KEY,
+  dst TEXT NOT NULL, src TEXT NOT NULL, kind TEXT NOT NULL,
+  file TEXT NOT NULL, line INTEGER NOT NULL, col INTEGER NOT NULL,
+  src_name TEXT NOT NULL, dst_name TEXT NOT NULL, confidence REAL NOT NULL,
+  UNIQUE(dst,src,kind,file,line,col,src_name,dst_name,confidence)
+);
+CREATE TABLE IF NOT EXISTS callable_owners(
+  unit INTEGER NOT NULL REFERENCES translation_units(id) ON DELETE CASCADE,
+  flow INTEGER NOT NULL REFERENCES callable_flows(id),
+  PRIMARY KEY(unit,flow)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ix_callable_flow ON callable_owners(flow);
+
+CREATE TABLE IF NOT EXISTS diagnostics(
+  tu TEXT NOT NULL REFERENCES translation_units(path) ON DELETE CASCADE,
+  severity TEXT NOT NULL,
+  file TEXT NOT NULL,
+  line INTEGER NOT NULL,
+  col INTEGER NOT NULL,
+  message TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_diag_tu ON diagnostics(tu);
+CREATE INDEX IF NOT EXISTS ix_diag_file ON diagnostics(file,line);
 
 -- Intern identical header records across TUs. Both sides of the many-to-many
 -- relation are integers, so long paths and USRs are not repeated per include.
@@ -192,6 +231,28 @@ def _clamp_int(value: Any, default: int = 0) -> int:
         return default
 
 
+def summarize_diagnostics(rows: Iterable[tuple[str, list[str]]]) -> list[str]:
+    """Count affected translation units, keeping a sample path per diagnostic."""
+    groups: dict[str, list[str]] = {}
+    for path, errors in rows:
+        for error in dict.fromkeys(errors):
+            groups.setdefault(error, []).append(path)
+    return [
+        (f"{paths[0]}: {error}" if len(paths) == 1 else
+         f"{error} ({len(paths)} TUs, e.g. {paths[0]})")
+        for error, paths in list(groups.items())[:10]
+    ]
+
+
+# Keep distinct evidence even when the source coordinate is identical.
+CALL_KEY = "file,line,col,category,reason,src,ref_name,declaration,roots,details"
+CALL_FACTS = (f"SELECT {CALL_KEY}, min(tu) tu, count(*) hits, count(distinct tu) units "
+              "FROM unresolved_calls")
+CALL_LOCATIONS = ("SELECT file,line,col,count(*) hits,count(distinct tu) units,"
+                  "count(distinct ref_name) names,min(ref_name) label,"
+                  "group_concat(distinct category) kinds FROM unresolved_calls")
+
+
 class Store:
     """One SQLite handle.  Created with create=True for indexing, otherwise
     opened read-only.  A re-entrant lock makes it safe for MCP tool threads."""
@@ -200,6 +261,9 @@ class Store:
         self.db_path = os.path.abspath(os.fspath(db_path))
         self.readonly = not create
         self._lock = threading.RLock()
+        self._path_spellings = None
+        self._callables = {}
+        self._variants: dict[str, tuple[dict[str, Any], int]] = {}
         if create:
             os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
             self.con = sqlite3.connect(self.db_path, timeout=60, check_same_thread=False)
@@ -222,6 +286,20 @@ class Store:
                 self.con.execute(
                     "ALTER TABLE files ADD COLUMN source_set TEXT NOT NULL DEFAULT ''"
                 )
+            for column, definition in (
+                ("category", "TEXT NOT NULL DEFAULT 'unknown'"),
+                ("declaration", "TEXT NOT NULL DEFAULT ''"),
+                ("col", "INTEGER NOT NULL DEFAULT 0"),
+                ("roots", "TEXT NOT NULL DEFAULT '[]'"),
+                ("reason", "TEXT NOT NULL DEFAULT ''"),
+                ("details", "TEXT NOT NULL DEFAULT '{}'"),
+            ):
+                if not self._has_column("unresolved_calls", column):
+                    self.con.execute(f"ALTER TABLE unresolved_calls ADD COLUMN {column} {definition}")
+            self.con.execute("CREATE INDEX IF NOT EXISTS ix_uc_page ON unresolved_calls(category,file,line,col,tu)")
+            self.con.execute("CREATE INDEX IF NOT EXISTS ix_uc_src ON unresolved_calls(src,category)")
+            self.con.execute("CREATE TEMP TABLE new_categories(category TEXT PRIMARY KEY)")
+            self.con.execute("CREATE TEMP TABLE changed_calls(file TEXT PRIMARY KEY)")
             self.con.execute("CREATE TEMP TABLE changed_nodes(id TEXT PRIMARY KEY)")
         else:
             if not os.path.isfile(self.db_path):
@@ -244,13 +322,85 @@ class Store:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
+    def defer_secondary_indexes(self):
+        """Only for an empty graph inside a transaction. Rollback restores DDL."""
+        self._require_write()
+        indexes = []
+        for table in ("edges", "includes", "unresolved_calls", "variable_events", "variable_flows"):
+            for name, sql in self.con.execute(
+                "SELECT name,sql FROM sqlite_master WHERE type='index' AND tbl_name=? "
+                "AND sql IS NOT NULL", (table,)
+            ).fetchall():
+                if name.startswith("ix_") and sql.upper().startswith("CREATE INDEX"):
+                    indexes.append(sql)
+                    self.con.execute('DROP INDEX "' + name.replace('"', '""') + '"')
+        return indexes
+
+    def refresh_call_reports(self, *, rebuild=False):
+        """Refresh both projections atomically with the raw TU records."""
+        self._require_write()
+        db = self.con
+        ready = self.meta_get("call_reports") == "1"
+        catalog = json.loads(self.meta_get("call_catalog") or "{}")
+        dirty = db.execute("SELECT 1 FROM changed_calls LIMIT 1").fetchone()
+        if ready and catalog and not rebuild and not dirty:
+            return
+        # The existing (category,file,line,col,tu) index supports a small
+        # number of range scans. Avoid duplicating two paths for every raw row.
+        db.execute("DROP INDEX IF EXISTS ix_uc_site")
+        partial = ready and catalog and not rebuild
+        categories = set(catalog.get("counts", {}))
+        categories.update(r[0] for r in db.execute("SELECT category FROM new_categories"))
+        scope = " WHERE file IN (SELECT file FROM changed_calls)" if partial else ""
+        source = scope
+        if partial:
+            source += " AND category IN (" + ",".join("?" for _ in categories) + ")"
+        for table, select, key in [
+            ("uc_facts", CALL_FACTS, CALL_KEY),
+            ("uc_locations", CALL_LOCATIONS, "file,line,col"),
+        ]:
+            db.execute(f"CREATE TABLE IF NOT EXISTS {table} AS {select} WHERE 0 GROUP BY {key}")
+            if not ready or rebuild or dirty:
+                db.execute(f"DELETE FROM {table}" + scope)
+                db.execute(f"INSERT INTO {table} {select}{source} GROUP BY {key}",
+                           tuple(categories) if partial else ())
+        db.execute("CREATE INDEX IF NOT EXISTS ix_facts_site ON uc_facts(file,line,col,tu)")
+        db.execute("CREATE INDEX IF NOT EXISTS ix_facts_reason ON uc_facts(reason,category)")
+        db.execute("CREATE INDEX IF NOT EXISTS ix_facts_src ON uc_facts(src)")
+        db.execute("CREATE INDEX IF NOT EXISTS ix_locations_page ON uc_locations(hits DESC,file,line,col)")
+        db.execute("CREATE INDEX IF NOT EXISTS ix_locations_file ON uc_locations(file)")
+        counts = dict(db.execute("SELECT category,sum(hits) FROM uc_facts GROUP BY category ORDER BY category"))
+        facts = db.execute("SELECT count(*) FROM uc_facts").fetchone()[0]
+        locations = db.execute("SELECT count(*) FROM uc_locations").fetchone()[0]
+        self.meta_set("call_catalog", json.dumps(dict(counts=counts, facts=facts, locations=locations)))
+        # Store only every ~1024th raw offset. Never split a coordinate,
+        # so TU ordering within a coordinate stays identical to the raw page.
+        db.execute("CREATE TABLE IF NOT EXISTS uc_seek(pos INTEGER PRIMARY KEY,file TEXT,line INT,col INT)")
+        db.execute("DELETE FROM uc_seek")
+        position = checkpoint = 0
+        anchors = []
+        for file, line, col, hits in db.execute("SELECT file,line,col,hits FROM uc_locations ORDER BY file,line,col"):
+            if position >= checkpoint:
+                anchors.append((position, file, line, col))
+                checkpoint = position + 1024
+            position += hits
+        db.executemany("INSERT INTO uc_seek VALUES(?,?,?,?)", anchors)
+        db.execute("DELETE FROM new_categories")
+        db.execute("DELETE FROM changed_calls")
+        self.meta_set("call_reports", "1")
+
     def begin(self) -> None:
         self.con.execute("BEGIN")
 
     def commit(self) -> None:
+        if self.meta_get("call_reports"):
+            self.refresh_call_reports()
         self.con.commit()
 
     def rollback(self) -> None:
+        self._path_spellings = None
+        self._callables.clear()
+        self._variants.clear()
         self.con.rollback()
 
     def meta_set(self, key: str, value: str) -> None:
@@ -305,12 +455,15 @@ class Store:
             )
 
     def insert_edge(self, rec: dict[str, Any]) -> None:
+        self.insert_edges([rec])
+
+    def insert_edges(self, records: Iterable[dict[str, Any]]) -> None:
         self._require_write()
         with self._lock:
-            self.con.execute(
+            self.con.executemany(
                 "INSERT OR IGNORE INTO edges(src,dst,kind,file,line,col,confidence,tu) "
                 "VALUES(?,?,?,?,?,?,?,?)",
-                (
+                ((
                     rec["src"],
                     rec["dst"],
                     rec["kind"],
@@ -319,37 +472,67 @@ class Store:
                     _clamp_int(rec.get("col")),
                     float(rec.get("confidence", 1.0)),
                     rec.get("tu", ""),
-                ),
+                ) for rec in records),
             )
 
     def insert_include(self, rec: dict[str, Any]) -> None:
+        self.insert_includes([rec])
+
+    def insert_includes(self, records: Iterable[dict[str, Any]]) -> None:
         self._require_write()
         with self._lock:
-            self.con.execute(
+            self.con.executemany(
                 "INSERT OR IGNORE INTO includes(src_file,dst_file,line,tu) VALUES(?,?,?,?)",
-                (
+                ((
                     rec["src_file"],
                     rec["dst_file"],
                     _clamp_int(rec.get("line")),
                     rec.get("tu", ""),
-                ),
+                ) for rec in records),
             )
 
     def insert_unresolved(self, rec: dict[str, Any]) -> None:
-        self._require_write()
-        with self._lock:
-            self.con.execute(
-                "INSERT INTO unresolved_calls(src,ref_name,file,line,tu) VALUES(?,?,?,?,?)",
-                (
-                    rec["src"],
-                    rec.get("ref_name", ""),
-                    rec.get("file", ""),
-                    _clamp_int(rec.get("line")),
-                    rec.get("tu", ""),
-                ),
-            )
+        self.insert_unresolved_calls([rec])
 
-    def record_unit(self, tu: str, state: str, errors: list[str]) -> None:
+    @staticmethod
+    def _call_row(rec):
+        return (rec["src"], rec.get("ref_name", ""), rec.get("file", ""),
+                _clamp_int(rec.get("line")), rec.get("tu", ""), rec.get("category", "unknown"),
+                rec.get("declaration", ""), rec.get("col", 0), json.dumps(rec.get("roots") or []),
+                rec.get("reason", ""), json.dumps(rec.get("details") or {}, separators=(",", ":")))
+
+    def insert_unresolved_calls(self, records: Iterable[dict[str, Any]], *, replace_tu=None) -> None:
+        self._require_write()
+        columns = "src,ref_name,file,line,tu,category,declaration,col,roots,reason,details"
+        with self._lock:
+            rows = (self._call_row(rec) for rec in records)
+            if replace_tu is not None:
+                # Keep unchanged header evidence in place. Compare full rows
+                # with multiplicity, not hashes or just the number of sites.
+                from collections import defaultdict
+                old, new = defaultdict(list), defaultdict(list)
+                for row in self.con.execute(f"SELECT {columns} FROM unresolved_calls WHERE tu=? ORDER BY rowid",
+                                            (replace_tu,)):
+                    old[row[2]].append(tuple(row))
+                for row in rows:
+                    new[row[2]].append(row)
+                changed = {f for f in old.keys() | new.keys() if old.get(f) != new.get(f)}
+                if not changed:
+                    return
+                self.con.executemany("INSERT OR IGNORE INTO changed_calls VALUES(?)", ((f,) for f in changed))
+                self.con.execute("CREATE TEMP TABLE IF NOT EXISTS replace_files(file TEXT PRIMARY KEY)")
+                self.con.execute("DELETE FROM replace_files")
+                self.con.executemany("INSERT INTO replace_files VALUES(?)", ((f,) for f in changed))
+                self.con.execute("DELETE FROM unresolved_calls WHERE tu=? AND file IN (SELECT file FROM replace_files)",
+                                 (replace_tu,))
+                rows = (row for file, group in new.items() if file in changed for row in group)
+            if self.meta_get("call_reports"):
+                rows = list(rows)
+                self.con.executemany("INSERT OR IGNORE INTO new_categories VALUES(?)", {(r[5],) for r in rows})
+                self.con.executemany("INSERT OR IGNORE INTO changed_calls VALUES(?)", {(r[2],) for r in rows})
+            self.con.executemany(f"INSERT INTO unresolved_calls({columns}) VALUES(?,?,?,?,?,?,?,?,?,?,?)", rows)
+
+    def record_unit(self, tu: str, state: str, errors: list[str], diagnostics=()) -> None:
         # A failed parse updates diagnostics only, retaining the previous graph.
         self.con.execute(
             "INSERT INTO translation_units(path,state,diagnostics) VALUES(?,?,?) "
@@ -357,29 +540,51 @@ class Store:
             (tu, state, json.dumps(errors)),
         )
 
+        self.con.execute("DELETE FROM diagnostics WHERE tu=?", (tu,))
+        records = list(diagnostics)
+        if not any(d[0] in ("error", "fatal") for d in records):
+            records.extend(("error", tu, 0, 0, message) for message in errors)
+        self.con.executemany(
+            "INSERT INTO diagnostics(tu,severity,file,line,col,message) VALUES(?,?,?,?,?,?)",
+            ((tu, *record) for record in records),
+        )
+
     def add_unit_nodes(self, tu: str, nodes: list[dict[str, Any]]) -> None:
         unit = self.con.execute(
             "SELECT id FROM translation_units WHERE path=?", (tu,)
         ).fetchone()[0]
-        rows = [(n["id"], json.dumps(n, sort_keys=True, separators=(",", ":"))) for n in nodes]
-        self.con.executemany(
-            "INSERT OR IGNORE INTO node_variants(node_id,payload) VALUES(?,?)", rows
-        )
-        self.con.executemany(
-            "INSERT INTO node_owners(unit,variant) "
-            "SELECT ?,id FROM node_variants WHERE node_id=? AND payload=?",
-            ((unit, nid, payload) for nid, payload in rows),
-        )
-        self.con.executemany(
-            "INSERT OR IGNORE INTO changed_nodes VALUES(?)", ((nid,) for nid, _ in rows)
-        )
+        owners = []
+        if len(self._variants) > 50000:
+            self._variants.clear()
+        for node in nodes:
+            nid = node["id"]
+            cached = self._variants.get(nid)
+            # Header declarations recur across TUs. Macro-dependent variants
+            # can share a USR, so compare the complete record before reuse.
+            if cached and cached[0] == node:
+                variant = cached[1]
+            else:
+                key = (nid, json.dumps(node, sort_keys=True, separators=(",", ":")))
+                cur = self.con.execute(
+                    "INSERT OR IGNORE INTO node_variants(node_id,payload) VALUES(?,?)", key
+                )
+                variant = cur.lastrowid if cur.rowcount else self.con.execute(
+                    "SELECT id FROM node_variants WHERE node_id=? AND payload=?", key
+                ).fetchone()[0]
+                self._variants[nid] = (node, variant)
+                self.con.execute("INSERT OR IGNORE INTO changed_nodes VALUES(?)", (nid,))
+            owners.append((unit, variant))
+        self.con.executemany("INSERT INTO node_owners(unit,variant) VALUES(?,?)", owners)
 
-    def delete_tu(self, tu: str) -> None:
+    def delete_tu(self, tu: str, *, keep_calls=False) -> None:
         self._require_write()
         with self._lock:
             self.con.execute("DELETE FROM edges WHERE tu=?", (tu,))
             self.con.execute("DELETE FROM includes WHERE tu=?", (tu,))
-            self.con.execute("DELETE FROM unresolved_calls WHERE tu=?", (tu,))
+            if not keep_calls:
+                if self.meta_get("call_reports"):
+                    self.con.execute("INSERT OR IGNORE INTO changed_calls SELECT file FROM unresolved_calls WHERE tu=?", (tu,))
+                self.con.execute("DELETE FROM unresolved_calls WHERE tu=?", (tu,))
             self.con.execute("DELETE FROM variable_events WHERE tu=?", (tu,))
             self.con.execute("DELETE FROM variable_flows WHERE tu=?", (tu,))
             self.con.execute(
@@ -400,6 +605,7 @@ class Store:
         synthetic: bool = False,
         source_set: str = "",
     ) -> None:
+        self._path_spellings = None
         self._require_write()
         with self._lock:
             self.con.execute(
@@ -463,9 +669,39 @@ class Store:
                     (1 if synthetic else 0, os.path.normpath(path)),
                 )
 
+    def add_callables(self, tu, flows):
+        if not flows:
+            return
+        unit = self.con.execute("SELECT id FROM translation_units WHERE path=?", (tu,)).fetchone()[0]
+        owners = []
+        for flow in flows:
+            key = (flow["dst"], flow["src"], flow["kind"], flow["file"], flow["line"],
+                   flow["col"], flow["src_name"], flow["dst_name"], flow["confidence"])
+            fid = self._callables.get(key)
+            if fid is None:
+                cur = self.con.execute(
+                    "INSERT OR IGNORE INTO callable_flows"
+                    "(dst,src,kind,file,line,col,src_name,dst_name,confidence) VALUES(?,?,?,?,?,?,?,?,?)", key)
+                fid = cur.lastrowid if cur.rowcount else self.con.execute(
+                    "SELECT id FROM callable_flows WHERE "
+                    "(dst,src,kind,file,line,col,src_name,dst_name,confidence)=(?,?,?,?,?,?,?,?,?)", key
+                ).fetchone()[0]
+                if len(self._callables) >= 65536:
+                    self._callables.clear()
+                self._callables[key] = fid
+            owners.append((unit, fid))
+        self.con.executemany("INSERT OR IGNORE INTO callable_owners VALUES(?,?)", owners)
+
+    def callable_sources(self, var, limit):
+        if self.meta_get("mode") != "standard" or not self._has_table("callable_flows"):
+            return self.variable_flows_for(var, "up", limit)
+        return [dict(r) for r in self._rows(
+            "SELECT * FROM callable_flows WHERE dst=? GROUP BY src,kind,file,line,col "
+            "ORDER BY file,line,col,kind,src LIMIT ?", (var, limit))]
+
     def insert_variable_events(self, recs: Iterable[dict[str, Any]]) -> None:
         self._require_write()
-        rows = [
+        rows = (
             (
                 r["var"], r.get("name", ""), r.get("qualified", ""), r.get("scope", ""),
                 r.get("kind", ""), r.get("func", ""), r.get("cls", ""),
@@ -474,9 +710,7 @@ class Store:
                 float(r.get("confidence", 1.0)), r.get("tu", ""),
             )
             for r in recs
-        ]
-        if not rows:
-            return
+        )
         with self._lock:
             self.con.executemany(
                 "INSERT OR IGNORE INTO variable_events"
@@ -487,7 +721,7 @@ class Store:
 
     def insert_variable_flows(self, recs: Iterable[dict[str, Any]]) -> None:
         self._require_write()
-        rows = [
+        rows = (
             (
                 r["src"], r["dst"], r.get("src_name", ""), r.get("dst_name", ""),
                 r.get("kind", ""), r.get("file", ""), _clamp_int(r.get("line")),
@@ -495,9 +729,7 @@ class Store:
                 r.get("tu", ""),
             )
             for r in recs
-        ]
-        if not rows:
-            return
+        )
         with self._lock:
             self.con.executemany(
                 "INSERT OR IGNORE INTO variable_flows"
@@ -547,20 +779,13 @@ class Store:
         params: list[Any] = [var] if direction in {"up", "down"} else [var, var]
         sql = (
             "SELECT src,dst,src_name,dst_name,kind,file,line,col,confidence,tu "
-            f"FROM variable_flows WHERE {where} ORDER BY file,line,col,kind"
+            f"FROM variable_flows WHERE {where} GROUP BY src,dst,kind,file,line,col "
+            "ORDER BY file,line,col,kind,src,dst"
         )
         if limit:
             sql += " LIMIT ?"
             params.append(int(limit))
-        seen: set[tuple[Any, ...]] = set()
-        out: list[dict[str, Any]] = []
-        for r in self._rows(sql, params):
-            key = (r["src"], r["dst"], r["kind"], r["file"], r["line"], r["col"])
-            if key in seen:
-                continue
-            seen.add(key)
-            out.append(dict(r))
-        return out
+        return [dict(r) for r in self._rows(sql, params)]
 
     def resolve_variable(
         self, text: str, function: str | None = None, limit: int = 20
@@ -579,18 +804,35 @@ class Store:
             func_ids = {f["id"] for f in funcs}
             if not func_ids:
                 return []
-        sql = (
-            "SELECT var, MIN(name) name, MIN(qualified) qualified, MIN(scope) scope, "
-            "MIN(func) func, MIN(cls) cls, MIN(file) file, MIN(line) line, "
-            "MIN(col) col, MAX(is_def) is_def, COUNT(*) events "
-            "FROM variable_events WHERE (name=? OR qualified=? OR qualified LIKE ?) "
-        )
-        params: list[Any] = [name, raw, "%::" + raw]
+        # Choose one declaration row so location, scope and owner agree.
+        # Argument events carry the caller's ID, not the parameter's owner.
+        sql = """
+            WITH ranked AS (
+              SELECT *, count(*) OVER (PARTITION BY var) AS events,
+                     row_number() OVER (
+                       PARTITION BY var ORDER BY (kind='declare') DESC,
+                       is_def DESC, (kind='arg'), file,line,col,tu,rowid
+                     ) AS priority
+              FROM variable_events WHERE """
+        if self.meta_get("short_variable_names") == "1":
+            sql += "qualified=?" if "::" in raw else "name=?"
+            params = [raw]
+        else:
+            sql += "(name=? OR qualified=? OR qualified LIKE ?)"
+            params = [name, raw, "%::" + raw]
+        sql += """)
+            SELECT var,name,qualified,scope,
+                   CASE WHEN kind='declare' THEN func ELSE '' END AS func,
+                   cls,file,line,col,is_def,events
+            FROM ranked r WHERE priority=1"""
         if func_ids:
             ph = ",".join("?" for _ in func_ids)
-            sql += f" AND func IN ({ph})"
-            params.extend(sorted(func_ids))
-        sql += " GROUP BY var ORDER BY is_def DESC, events DESC, qualified LIMIT ?"
+            sql += f""" AND CASE WHEN scope IN ('local','parameter','return')
+                THEN kind='declare' AND r.func IN ({ph})
+                ELSE EXISTS (SELECT 1 FROM variable_events e
+                             WHERE e.var=r.var AND e.func IN ({ph})) END"""
+            params.extend(sorted(func_ids) * 2)
+        sql += " ORDER BY is_def DESC, events DESC, qualified,var LIMIT ?"
         params.append(int(limit))
         out = [dict(r) for r in self._rows(sql, params)]
         # Reorder to prefer exact qualified/name.
@@ -615,11 +857,13 @@ class Store:
         return var
 
     def delete_file(self, path: str) -> None:
+        self._path_spellings = None
         self._require_write()
         with self._lock:
             self.con.execute("DELETE FROM files WHERE path=?", (os.path.normpath(path),))
 
     def reset_legacy_graph(self) -> None:
+        self._path_spellings = None
         # Legacy node_tu omitted shared declarations and cannot be backfilled.
         for table in ("edges", "includes", "unresolved_calls", "variable_events",
                       "variable_flows", "translation_units", "node_variants", "nodes", "files"):
@@ -628,7 +872,13 @@ class Store:
 
     def gc(self) -> None:
         self._require_write()
+        self._callables.clear()
+        self._variants.clear()
         with self._lock:
+            self.con.execute(
+                "DELETE FROM callable_flows WHERE NOT EXISTS "
+                "(SELECT 1 FROM callable_owners WHERE flow=callable_flows.id)"
+            )
             # Recompute affected USRs from their surviving declarations and
             # definitions in the same order as a fresh, path-sorted index.
             self.con.execute(
@@ -636,12 +886,18 @@ class Store:
                 "AND NOT EXISTS (SELECT 1 FROM node_owners WHERE variant=node_variants.id)"
             )
             self.con.execute("DELETE FROM nodes WHERE id IN (SELECT id FROM changed_nodes)")
+            # Only competing variants of the same symbol need TU ordering.
+            # Most header records have one variant with hundreds of owners.
             for row in self.con.execute("""
-                SELECT v.payload FROM changed_nodes c
-                JOIN node_variants v ON v.node_id=c.id
-                JOIN node_owners o ON o.variant=v.id
-                JOIN translation_units t ON t.id=o.unit
-                GROUP BY v.id ORDER BY MAX(t.path)
+                SELECT v.payload FROM node_variants v
+                WHERE v.node_id IN (SELECT id FROM changed_nodes)
+                ORDER BY v.node_id, CASE WHEN EXISTS (
+                    SELECT 1 FROM node_variants other
+                    WHERE other.node_id=v.node_id AND other.id<>v.id
+                ) THEN (
+                    SELECT MAX(t.path) FROM node_owners o
+                    JOIN translation_units t ON t.id=o.unit WHERE o.variant=v.id
+                ) END
             """):
                 self.upsert_node(json.loads(row[0]))
             self.con.execute("DELETE FROM changed_nodes")
@@ -706,13 +962,40 @@ class Store:
             raw = raw[1:-1]
         if not raw:
             return []
-        raw = re.sub(r"\s*\(.*\)\s*$", "", raw).strip()  # Foo::bar(int)
+        # C tag names and typedefs occupy separate namespaces.
+        selector = re.fullmatch(r"(struct|union|enum|class|typedef)\s+(.+)", raw)
+        if selector:
+            kind, qualified = selector.groups()
+            qualified = qualified.strip().lstrip(":")
+            return [dict(row) for row in self._rows(
+                "SELECT * FROM nodes WHERE kind=? AND (qualified=? OR name=?) "
+                "ORDER BY (qualified=?) DESC,is_def DESC,file,line,id LIMIT ?",
+                (kind, qualified, qualified, qualified, limit),
+            )]
+        if raw.startswith("id:"):
+            node = self.get_node(raw[3:])
+            return [node] if node else []
         raw = raw.lstrip(":")
+        # Search exact names before FTS. A supplied signature is a constraint,
+        # never a hint to discard when there is no matching overload.
+        opening = raw.find("(", raw.find("operator()") + len("operator()") if "operator()" in raw else 0)
+        key = raw[:opening].strip() if opening >= 0 else raw
+        field = "qualified" if "::" in key else "name"
+        exact = self._rows(f"SELECT * FROM nodes WHERE {field}=? ORDER BY is_def DESC,file,line,id", (key,))
+        if opening >= 0:
+            wanted = re.sub(r"\s+", "", raw[opening:])
+            return [dict(r) for r in exact if (r["sig"] or "").startswith(r["name"])
+                    and re.sub(r"\s+", "", r["sig"][len(r["name"]):]) == wanted][:limit]
+        if exact:
+            return [dict(r) for r in exact[:limit]]
         parts = raw.split("::")
         name = parts[-1] or raw
         candidates: list[dict[str, Any]] = []
         seen: set[str] = set()
-        for row in self.search(name, max(50, limit * 5)) + self.search(raw, max(30, limit * 3)):
+        hits = self.search(name, max(50, limit * 5))
+        if raw != name:
+            hits.extend(self.search(raw, max(30, limit * 3)))
+        for row in hits:
             if row["id"] not in seen:
                 seen.add(row["id"])
                 candidates.append(row)
@@ -740,44 +1023,49 @@ class Store:
         ids: Iterable[str],
         direction: str = "reverse",
         kinds: tuple[str, ...] = ("calls",),
+        relation: str = "default",
+        limit: int = 0,
     ) -> list[dict[str, Any]]:
         ids = list(dict.fromkeys(ids))
         if not ids:
             return []
         ph = ",".join("?" for _ in ids)
         kh = ",".join("?" for _ in kinds)
-        if direction == "reverse":
-            sql = (
-                f"SELECT e.src AS other, e.file AS site_file, e.line AS site_line, "
-                f"e.col AS site_col, e.confidence, e.kind AS edge_kind, e.dst AS via "
-                f"FROM edges e WHERE e.dst IN ({ph}) AND e.kind IN ({kh})"
-            )
-        else:
-            sql = (
-                f"SELECT e.dst AS other, e.file AS site_file, e.line AS site_line, "
-                f"e.col AS site_col, e.confidence, e.kind AS edge_kind, e.src AS via "
-                f"FROM edges e WHERE e.src IN ({ph}) AND e.kind IN ({kh})"
-            )
-        rows = self._rows(sql, list(ids) + list(kinds))
+        other, via = ("src", "dst") if direction == "reverse" else ("dst", "src")
+        # Collapse repeated header sites before looking up wide node records.
+        sites = (
+            f"SELECT DISTINCT e.{other} AS neighbor,e.{via} AS via,e.file AS site_file,"
+            "e.line AS site_line,e.col AS site_col,e.confidence AS confidence,e.kind AS edge_kind "
+            f"FROM edges e WHERE e.{via} IN ({ph}) AND e.kind IN ({kh})"
+        )
+        params = [*ids, *kinds]
+        if relation in ("virtual", "direct"):
+            sites += " AND EXISTS (SELECT 1 FROM nodes t WHERE t.id=e.dst AND t.is_virtual=?)"
+            params.append(int(relation == "virtual"))
+        sites = ("SELECT neighbor,via,site_file,site_line,site_col,MAX(confidence) AS confidence,edge_kind "
+                 f"FROM ({sites}) GROUP BY site_file,site_line,site_col,neighbor,edge_kind,via")
+        order = " ORDER BY site_file,site_line,site_col,neighbor,edge_kind,via"
+        if limit > 0:
+            sites += order + " LIMIT ?"
+            params.append(limit)
+        sql = ("SELECT n.*,s.via,s.site_file,s.site_line,s.site_col,s.confidence,s.edge_kind "
+               f"FROM ({sites}) s JOIN nodes n ON n.id=s.neighbor" + order)
         out: list[dict[str, Any]] = []
-        seen: set[tuple[str, str, int]] = set()
-        for r in rows:
-            key = (r["other"], r["via"], int(r["site_line"] or 0))
-            if key in seen:
-                continue
-            seen.add(key)
-            node = self.get_node(r["other"])
-            if node is None:
-                continue
+        targets = {n["id"]: n for n in self.get_nodes(ids)} if direction == "reverse" else {}
+        for r in self._rows(sql, params):
+            node = dict(r)
+            for field in ("via", "site_file", "site_line", "site_col", "confidence", "edge_kind"):
+                del node[field]
             out.append(
                 {
                     "node": node,
                     "via": r["via"],
+                    "virtual": bool(targets.get(r["via"], node).get("is_virtual")),
                     "edge_kind": r["edge_kind"],
                     "site_file": r["site_file"],
                     "site_line": int(r["site_line"] or 0),
                     "site_col": int(r["site_col"] or 0),
-                    "confidence": float(r["confidence"] or 1.0),
+                    "confidence": float(r["confidence"]),
                 }
             )
         return out
@@ -789,6 +1077,7 @@ class Store:
         direction: str = "reverse",
         kinds: tuple[str, ...] = ("calls",),
         max_nodes: int = 5000,
+        relation: str = "default",
     ) -> list[list[dict[str, Any]]]:
         start = list(dict.fromkeys(ids))
         visited = set(start)
@@ -797,15 +1086,23 @@ class Store:
         for level in range(1, max(1, depth) + 1):
             if not frontier or len(visited) >= max_nodes:
                 break
-            found = self.neighbors(frontier, direction=direction, kinds=kinds)
+            original = set(frontier)
+            if direction == "reverse" and relation in ("default", "all", "virtual"):
+                frontier = self.caller_targets(frontier)
+            found = self.neighbors(frontier, direction=direction, kinds=kinds, relation=relation)
             nxt: list[str] = []
             level_rows: list[dict[str, Any]] = []
+            relations = set()
             for item in found:
                 nid = item["node"]["id"]
                 if nid in visited:
-                    continue
-                visited.add(nid)
-                nxt.append(nid)
+                    if relation != "all" or nid not in nxt or (nid, item["edge_kind"]) in relations:
+                        continue
+                else:
+                    visited.add(nid)
+                    nxt.append(nid)
+                relations.add((nid, item["edge_kind"]))
+                item["family_match"] = item["via"] not in original
                 item["depth"] = level
                 level_rows.append(item)
             levels.append(level_rows)
@@ -815,8 +1112,7 @@ class Store:
     def _method_family_members(self, node: dict[str, Any]) -> list[str]:
         """Methods reachable through the explicit class hierarchy.
 
-        The PyPI libclang bindings do not expose clang_getOverriddenCursors, so
-        overrides are recovered from `inherits` edges plus the method name.
+        Legacy indexes before extraction v12 recovered overrides from `inherits` edges plus the method name.
         This is deliberately conservative: only virtual methods expand, and the
         result is labelled inferred in the query layer.
         """
@@ -857,35 +1153,41 @@ class Store:
                     (cls_row["id"],),
                 )
             ]
-            for other_id in related:
-                other = self.get_node(other_id)
-                if other is None:
-                    continue
+            for other in self.get_nodes(related):
                 oq = other.get("qualified") or ""
                 if not oq:
                     continue
                 rows = self._rows(
                     "SELECT id FROM nodes WHERE kind IN ('method','destructor') "
-                    "AND name=? AND (qualified=? OR qualified LIKE ?)",
+                    "AND is_virtual=1 AND name=? AND (qualified=? OR qualified LIKE ?)",
                     (name, f"{oq}::{name}", f"{oq}<%>::{name}"),
                 )
                 members.extend(r[0] for r in rows)
         return members
 
+    def caller_targets(self, ids: list[str]) -> list[str]:
+        """Expand virtual call targets without family lookups for ordinary functions."""
+        marks = ",".join("?" for _ in ids)
+        virtual = [r[0] for r in self._rows(
+            f"SELECT id FROM nodes WHERE id IN ({marks}) AND is_virtual=1", ids)]
+        if not virtual:
+            return ids
+        return list(dict.fromkeys([*ids, *self.family(virtual)]))
+
     def family(self, ids: Iterable[str]) -> list[str]:
         """The method itself, its base methods, and all derived overrides."""
         start = list(dict.fromkeys(ids))
+        legacy = int(self.meta_get("extraction_version") or 0) < 12
         visited = set(start)
         frontier = start
         while frontier:
             nxt: list[str] = []
             for nid in frontier:
-                node = self.get_node(nid)
                 candidates: list[str] = []
-                if node is not None:
-                    candidates.extend(self._method_family_members(node))
-                # Explicit override edges are used when a future precise pass
-                # (or another indexer) provides them.
+                if legacy:
+                    node = self.get_node(nid)
+                    if node is not None:
+                        candidates.extend(self._method_family_members(node))
                 candidates.extend(
                     r[0]
                     for r in self._rows(
@@ -905,7 +1207,26 @@ class Store:
                         visited.add(other)
                         nxt.append(other)
             frontier = nxt
-        return list(visited)
+        return sorted(visited)
+
+    def _outgoing(self, frontier, kinds, cache):
+        """Fetch just path evidence, once per frontier batch, preserving seed order."""
+        missing = [v for v in frontier if v not in cache]
+        for start in range(0, len(missing), 500):
+            batch = missing[start:start + 500]
+            marks = ",".join("?" for _ in batch)
+            kinds_sql = ",".join("?" for _ in kinds)
+            for key in batch:
+                cache[key] = []
+            rows = self._rows(
+                "SELECT DISTINCT src,dst,file,line,confidence,kind,col FROM edges "
+                f"WHERE src IN ({marks}) AND kind IN ({kinds_sql}) "
+                "ORDER BY file,line,col,dst,kind,confidence DESC", [*batch, *kinds])
+            for src, dst, file, line, confidence, kind, _ in rows:
+                cache[src].append((dst, (file, line, confidence, kind)))
+        for src in frontier:
+            for dst, site in cache[src]:
+                yield src, dst, site
 
     def shortest_paths(
         self,
@@ -914,34 +1235,31 @@ class Store:
         max_depth: int = 8,
         max_paths: int = 3,
         kinds: tuple[str, ...] = ("calls",),
+        *, adjacency=None,
     ) -> list[list[dict[str, Any]]]:
         sources = list(dict.fromkeys(src_ids))
         targets = set(dst_ids)
         if not sources or not targets:
             return []
         dist: dict[str, int] = {s: 0 for s in sources}
-        preds: dict[str, list[tuple[str, str, int, float, str]]] = {}
+        preds: dict[str, dict[str, tuple[str, int, float, str]]] = {}
         frontier = list(sources)
         reached_depth: int | None = None
         for level in range(1, max_depth + 1):
             if not frontier:
                 break
             nxt: list[str] = []
-            for nid in frontier:
-                for item in self.neighbors([nid], direction="forward", kinds=kinds):
-                    other = item["node"]["id"]
-                    site = (
-                        item["site_file"],
-                        item["site_line"],
-                        item["confidence"],
-                        item.get("edge_kind", "calls"),
-                    )
-                    if other not in dist:
-                        dist[other] = level
-                        preds.setdefault(other, []).append((nid, *site))
-                        nxt.append(other)
-                    elif dist.get(other) == level and len(preds.setdefault(other, [])) < 8:
-                        preds[other].append((nid, *site))
+            cache = {} if adjacency is None else adjacency
+            for nid, other, site in self._outgoing(frontier, kinds, cache):
+                if other not in dist:
+                    dist[other] = level
+                    nxt.append(other)
+                if dist[other] == level:
+                    # A shortest path is a sequence of symbols. Keep one
+                    # representative site per predecessor, preferring calls.
+                    parents = preds.setdefault(other, {})
+                    if nid not in parents or (parents[nid][-1] == "registers" and site[-1] == "calls"):
+                        parents[nid] = site
             frontier = nxt
             if any(t in dist for t in targets):
                 reached_depth = level
@@ -956,12 +1274,14 @@ class Store:
                 return
             if node in sources:
                 full = list(reversed(trail))
-                key = tuple(x["node"]["id"] for x in full)
+                key = (node, *(step["to"] for step in full))
                 if key not in seen_paths:
                     seen_paths.add(key)
                     paths.append(full)
                 return
-            for prev, site_file, site_line, confidence, edge_kind in preds.get(node, []):
+            for prev, (site_file, site_line, confidence, edge_kind) in preds.get(node, {}).items():
+                if len(paths) >= max_paths:
+                    break
                 step = {
                     "node": self.get_node(prev),
                     "to": node,
@@ -977,27 +1297,32 @@ class Store:
                 # trail's last step legitimately names it as `to`.
                 build(prev, trail + [step], guard + 1)
 
-        for target in sorted(targets, key=lambda t: dist.get(t, 10**9)):
+        for target in sorted(targets, key=lambda t: (dist.get(t, 10**9), t)):
             if target in dist:
                 build(target, [], 0)
             if len(paths) >= max_paths:
                 break
         return paths
 
+    def indexed_path(self, path: str) -> str:
+        """Use stored spelling for lookups on case-insensitive platforms."""
+        path = os.path.normpath(path)
+        if os.path.normcase("A") == "A":
+            return path
+        if self._path_spellings is None:
+            self._path_spellings = {
+                os.path.normcase(os.path.normpath(r[0])): r[0]
+                for r in self.con.execute("SELECT path FROM files")
+            }
+        return self._path_spellings.get(os.path.normcase(path), path)
+
     def tus_including(self, header: str) -> list[str]:
-        header = os.path.normpath(header)
-        rows = self._rows(
-            """
-            WITH RECURSIVE up(file) AS (
-              SELECT ?
-              UNION
-              SELECT i.src_file FROM includes i JOIN up ON i.dst_file = up.file
-            )
-            SELECT DISTINCT i.tu FROM includes i JOIN up ON i.src_file = up.file
-            """,
-            (header,),
-        )
-        return [r[0] for r in rows]
+        header = self.indexed_path(header)
+        # libclang reports nested includes with the original owning TU.
+        # Following edges from another TU would mix distinct macro configurations.
+        return [r[0] for r in self._rows(
+            "SELECT DISTINCT tu FROM includes WHERE dst_file=? ORDER BY tu", (header,)
+        )]
 
     def header_dependents(self, header: str) -> list[str]:
         return self.tus_including(header)
@@ -1022,7 +1347,7 @@ class Store:
             params.append(os.path.normpath(file))
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         sql = (
-            "SELECT src, ref_name, file, line, tu FROM unresolved_calls"
+            "SELECT * FROM unresolved_calls"
             + where
             + " ORDER BY file, line, ref_name"
         )
@@ -1032,6 +1357,10 @@ class Store:
         return [dict(r) for r in self._rows(sql, params)]
 
     def stats(self) -> dict[str, Any]:
+        if self.readonly:
+            snapshot = self.meta_get("graph_stats")
+            if snapshot:
+                return json.loads(snapshot)
         out: dict[str, Any] = {}
         out["nodes"] = self.con.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
         out["edges"] = self.con.execute("SELECT COUNT(*) FROM edges").fetchone()[0]
@@ -1043,13 +1372,13 @@ class Store:
             out["tus"] = sum(counts.values())
             for state in ("success", "partial", "failed"):
                 out[state] = counts.get(state, 0)
-            out["errors"] = [
-                f"{path}: {error}"
+            out["errors"] = summarize_diagnostics(
+                (path, json.loads(errors))
                 for path, errors in self.con.execute(
                     "SELECT path,diagnostics FROM translation_units WHERE state!='success' "
-                    "ORDER BY state,path LIMIT 10"
-                ) for error in json.loads(errors)
-            ][:10]
+                    "ORDER BY state,path"
+                )
+            )
         elif self._has_table("node_tu"):
             out["tus"] = self.con.execute("SELECT COUNT(DISTINCT tu) FROM node_tu").fetchone()[0]
         else:
@@ -1066,9 +1395,17 @@ class Store:
                 "SELECT kind, COUNT(*) FROM nodes GROUP BY kind ORDER BY 2 DESC"
             ).fetchall()
         }
-        out["unresolved"] = self.con.execute(
-            "SELECT COUNT(*) FROM unresolved_calls"
-        ).fetchone()[0]
+        source, weight = ("uc_facts", "sum(hits)") if self.meta_get("call_reports") == "1" else (
+            "unresolved_calls", "count(*)")
+        out["unresolved"] = self.con.execute(f"SELECT {weight} FROM {source}").fetchone()[0] or 0
+        if self._has_column("unresolved_calls", "reason"):
+            out["call_reasons"] = dict(self.con.execute(
+                f"SELECT reason,{weight} FROM {source} WHERE reason!='' GROUP BY reason"
+            ))
+        if self._has_column("unresolved_calls", "category"):
+            out["call_categories"] = dict(self.con.execute(
+                f"SELECT category,{weight} FROM {source} GROUP BY category ORDER BY category"
+            ))
         if self._has_column("files", "synthetic"):
             out["synthetic_tus"] = self.con.execute(
                 "SELECT COUNT(*) FROM files WHERE synthetic=1"
@@ -1090,9 +1427,11 @@ class Store:
             out["variables"] = self.con.execute(
                 "SELECT COUNT(DISTINCT var) FROM variable_events"
             ).fetchone()[0]
-            out["variable_unresolved"] = self.con.execute(
-                "SELECT COUNT(*) FROM variable_events WHERE kind='unresolved'"
-            ).fetchone()[0]
+            out["variable_reasons"] = dict(self.con.execute("""
+                SELECT expr,COUNT(*) FROM variable_events WHERE kind='unresolved'
+                GROUP BY expr ORDER BY COUNT(*) DESC
+            """))
+            out["variable_unresolved"] = sum(out["variable_reasons"].values())
         else:
             out["variable_events"] = 0
             out["variables"] = 0
@@ -1103,7 +1442,7 @@ class Store:
             ).fetchone()[0]
         else:
             out["variable_flows"] = 0
-        for key in ("indexed_at", "libclang", "project", "extraction_version", "source_encoding"):
+        for key in ("indexed_at", "libclang", "project", "extraction_version", "source_encoding", "mode"):
             val = self.meta_get(key)
             if val is not None:
                 out[key] = val
@@ -1186,32 +1525,46 @@ class Store:
                     q.append(w)
         return None
 
-    def affected_files(self, changed: list[str]) -> dict[str, list[str]]:
+    def affected_files(self, changed: list[str]) -> dict[str, Any]:
         from collections import defaultdict
 
-        changed = [os.path.normpath(os.path.abspath(p)) for p in changed]
-        rev: dict[str, set[str]] = defaultdict(set)
-        for src, dst in self.include_edges():
-            rev[os.path.normpath(dst)].add(os.path.normpath(src))
-        seen = set(changed)
-        frontier = list(changed)
-        dependents: set[str] = set()
+        changed = {self.indexed_path(os.path.abspath(p)) for p in changed}
+        tus = {r[0] for r in self._rows("SELECT path FROM translation_units") if r[0] in changed}
+        # A frontier maps each destination to the TUs that reached it.
+        frontier = dict.fromkeys(sorted(changed))
+        links = {}
+        dependents = set()
         while frontier:
-            cur = frontier.pop()
-            for src in rev.get(cur, ()):
-                if src not in seen:
-                    seen.add(src)
+            following = defaultdict(set)
+            paths = list(frontier)
+            for start in range(0, len(paths), 400):
+                batch = paths[start:start + 400]
+                marks = ",".join("?" for _ in batch)
+                for src, dst, line, tu in self._rows(
+                    f"SELECT src_file,dst_file,line,tu FROM includes WHERE dst_file IN ({marks}) "
+                    "ORDER BY dst_file,src_file,line,tu", batch
+                ):
+                    if frontier[dst] is not None and tu not in frontier[dst]:
+                        continue
+                    tus.add(tu)
+                    if src in changed or (tu, src) in links:
+                        continue
+                    links[tu, src] = (dst, line)
                     dependents.add(src)
-                    frontier.append(src)
-        tus: set[str] = set()
-        for path in seen:
-            tus.update(self.tus_including(path))
-        tests = [p for p in (dependents | tus) if is_test_path(p)]
-        return {
-            "files": sorted(dependents),
-            "tus": sorted(tus),
-            "tests": sorted(set(tests)),
-        }
+                    if src != tu:
+                        following[src].add(tu)
+            frontier = following
+        tests = sorted(p for p in dependents | tus if is_test_path(p))
+        paths = {}
+        for tu in sorted(tus):
+            path = []
+            src = tu
+            while (tu, src) in links:
+                dst, line = links[tu, src]
+                path.append((src, line, dst))
+                src = dst
+            paths[tu] = path
+        return {"files": sorted(dependents), "tus": sorted(tus), "tests": tests, "paths": paths}
 
     def node_counts(self, ids: Iterable[str]) -> dict[str, int]:
         ids = list(dict.fromkeys(ids))

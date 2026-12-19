@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,7 +27,6 @@ _DROP_EXACT = {
     "-flto", "-fno-lto", "-pipe", "-save-temps", "-gsplit-dwarf",
     "-fstack-usage", "-fdata-sections", "-ffunction-sections",
     "-g", "-g0", "-g1", "-g2", "-g3", "-ggdb", "-gdwarf-4", "-gdwarf-5",
-    "-O0", "-O1", "-O2", "-O3", "-Os", "-Og", "-Ofast",
     "--coverage", "-fprofile-arcs", "-ftest-coverage",
     "/nologo", "/FC", "/FS", "/Gm", "/GL", "/MP",
     "/ZI", "/Zi", "/Z7", "/Fd", "/LD", "/LDd", "/MD", "/MDd", "/MT", "/MTd",
@@ -50,10 +50,33 @@ class CompileEntry:
     warnings: list[str] = field(default_factory=list)
     synthetic: bool = False
     source_set: str = ""
+    output: str = ""
 
     @property
     def args_digest(self) -> str:
         return hashlib.sha256("\0".join(self.args).encode("utf-8", "replace")).hexdigest()[:24]
+
+
+def compile_profile(entry: CompileEntry) -> dict:
+    """Inspect normalized inputs without invoking executables from the database."""
+    args = iter(entry.args)
+    paths, macros, standards = [], [], []
+    for arg in args:
+        if arg in _PATH_FLAGS:
+            paths.append((arg, next(args, "")))
+        elif arg.startswith("--sysroot="):
+            paths.append(("--sysroot", arg.partition("=")[2]))
+        elif arg.startswith("-isystem"):
+            paths.append(("-isystem", arg[len("-isystem"):]))
+        elif arg.startswith(("-D", "-U")):
+            macros.append(arg if len(arg) > 2 else arg + next(args, ""))
+        elif arg.startswith("-std="):
+            standards.append(arg[5:])
+    return dict(compiler=entry.compiler, target=entry.target or "libclang default",
+                standard=standards[-1] if standards else "libclang default",
+                macros=[m.partition("=")[0] for m in macros],
+                macro_digest=hashlib.sha256(json.dumps(macros).encode()).hexdigest()[:16],
+                paths=paths)
 
 
 def _strip_quotes(value: str) -> str:
@@ -138,10 +161,40 @@ def _translate_std(value: str) -> str:
     return "-std=" + v
 
 
+def _expand_response(args, directory, msvc, warnings, stack=(), budget=None):
+    if budget is None:
+        budget = [8 * 1024 * 1024]
+    for arg in args:
+        if not arg.startswith("@"):
+            yield arg
+            continue
+        path = Path(_abs_path(arg[1:], directory))
+        if path in stack or len(stack) >= 12:
+            warnings.append(f"recursive response file ignored: {path}")
+            continue
+        try:
+            if budget[0] <= 0:
+                continue
+            with path.open("rb") as stream:
+                data = stream.read(budget[0] + 1)
+            budget[0] -= max(len(data), 1)
+            if budget[0] < 0:
+                raise ValueError("response files exceed 8 MiB in total")
+            encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+            text = data.decode(encoding)
+            nested = split_windows_command(text) if msvc else shlex.split(text)
+        except (OSError, ValueError) as exc:
+            warnings.append(f"response file ignored: {path}: {exc}")
+            continue
+        yield from _expand_response(nested, directory, msvc, warnings, (*stack, path), budget)
+
+
 def _normalize_args(
     raw: list[str],
     directory: str,
     compiler_hint: str,
+    include_cache: dict[tuple[str, str | None], list[str]] | None = None,
+    infer_system=True,
 ) -> tuple[list[str], str, str | None, list[str]]:
     warnings: list[str] = []
     args = [_strip_quotes(a) for a in raw if a != ""]
@@ -150,6 +203,18 @@ def _normalize_args(
         compiler = args[0]
         args = args[1:]
 
+    expanded = _expand_response(args, directory, _is_msvc(compiler), warnings)
+    args = []
+    for arg in expanded:
+        if arg.startswith("-Wp,"):
+            # GCC also accepts macro switches routed through the preprocessor.
+            flags = arg.split(",")[1:]
+            if all(f.startswith(("-D", "-U")) and len(f) > 2 for f in flags):
+                args.extend(flags)
+            elif not arg.startswith(("-Wp,-MD,", "-Wp,-MMD,")):
+                warnings.append("unhandled -Wp preprocessor flags, verify macro configuration")
+        else:
+            args.append(arg)
     out: list[str] = []
     i = 0
     n = len(args)
@@ -158,10 +223,22 @@ def _normalize_args(
         a = args[i]
         low = a.lower()
 
-        # Response file: CMake sometimes uses @file.  Do not guess its
-        # contents; record it so status/doctor can surface the gap.
-        if a.startswith("@"):
-            warnings.append(f"response file ignored: {a}")
+        if low.startswith(("/std:", "-std:")):
+            out.append(_translate_std(a.split(":", 1)[1]))
+            i += 1
+            continue
+        if low.startswith(("/external:i", "-external:i")):
+            value = a[len("/external:I"):]
+            if not value and i + 1 < n:
+                i += 1
+                value = args[i]
+            if value:
+                out.extend(["-isystem", _abs_path(value, directory)])
+            else:
+                warnings.append(f"missing include directory: {a}")
+            i += 1
+            continue
+        if low.startswith(("/external:w", "-external:w")):
             i += 1
             continue
 
@@ -175,7 +252,7 @@ def _normalize_args(
         if a in _DROP_EXACT:
             i += 1
             continue
-        if a.startswith(("-Wl,", "-Wp,", "-fuse-ld=", "-fprofile-", "-fcoverage-")):
+        if a.startswith(("-Wl,", "-fuse-ld=", "-fprofile-", "-fcoverage-")):
             i += 1
             continue
 
@@ -185,10 +262,6 @@ def _normalize_args(
                 break
             if low.startswith("/link"):
                 break
-            if low.startswith("/std:"):
-                out.append(_translate_std(a.split(":", 1)[1]))
-                i += 1
-                continue
             if low in {"/tp"}:
                 out.extend(["-x", "c++"])
                 i += 1
@@ -273,14 +346,22 @@ def _normalize_args(
             continue
 
         # ---- GCC/Clang-style flags --------------------------------------
-        if a == "--target" and i + 1 < n:
+        if a in {"--target", "-target"} and i + 1 < n:
             seen_target = True
-            out.extend([a, args[i + 1]])
+            out.append("--target=" + args[i + 1])
             i += 2
             continue
-        if low.startswith("--target=") or low.startswith("-target"):
+        if low.startswith("--target="):
             seen_target = True
             out.append(a)
+            i += 1
+            continue
+        if a == "--sysroot" and i + 1 < n:
+            out.append("--sysroot=" + _abs_path(args[i + 1], directory))
+            i += 2
+            continue
+        if a.startswith("--sysroot="):
+            out.append("--sysroot=" + _abs_path(a.split("=", 1)[1], directory))
             i += 1
             continue
         if a in {"-x", "-isysroot"} and i + 1 < n:
@@ -320,13 +401,49 @@ def _normalize_args(
         i += 1
 
     target = _compiler_target(compiler)
+    if seen_target:
+        explicit = [arg.partition("=")[2] for arg in out if arg.startswith("--target=")]
+        if target and explicit[-1] != target:
+            warnings.append(f"explicit target {explicit[-1]} overrides compiler prefix {target}")
+        target = explicit[-1]
     if target and not seen_target:
         out.insert(0, f"--target={target}")
 
     # GCC's own headers (stdint.h, stddef.h, ...) are not listed in CMake's
     # compile_commands.json for cross toolchains.  Without them libclang cannot
     # parse even trivial translation units.
-    for inc in _gcc_system_include_dirs(compiler, target):
+    key = (compiler, target)
+    if include_cache is None:
+        include_cache = {}
+    if key not in include_cache:
+        include_cache[key] = _gcc_system_include_dirs(compiler, target)
+    system_dirs = [] if "-nostdinc" in out else include_cache[key].copy()
+    # Exported SDK commands may name a bare compiler absent from PATH but
+    # explicitly list <root>/lib/gcc/<triple>/<version>/include.
+    for i, arg in enumerate(out):
+        flag = next((f for f in ("-isystem", "-I") if arg.startswith(f)), None)
+        if not flag:
+            continue
+        value = arg[len(flag):] or (out[i + 1] if i + 1 < len(out) else "")
+        path = Path(value)
+        if (path.name.lower() != "include" or len(path.parts) < 6
+                or path.parents[2].name.lower() != "gcc"
+                or path.parents[3].name.lower() != "lib"):
+            continue
+        triple = path.parents[1].name
+        if target and triple != target:
+            continue
+        root = path.parents[4] / triple
+        for candidate in (root / "include", root / "sysroot" / "usr" / "include"):
+            if (candidate / "stdint.h").is_file() and str(candidate) not in system_dirs:
+                system_dirs.append(str(candidate))
+    if any(a.startswith("--sysroot=") or a == "-isysroot" for a in out):
+        system_dirs = []  # Do not silently mix an inferred SDK with an explicit sysroot.
+    if not infer_system:
+        system_dirs = []
+    if system_dirs:
+        warnings.append("inferred system include paths (verify against compiler): " + ", ".join(system_dirs))
+    for inc in system_dirs:
         flag = f"-isystem{inc}" if " " not in inc else None
         if flag is None:
             out.extend(["-isystem", inc])
@@ -369,13 +486,15 @@ def _gcc_system_include_dirs(compiler: str, target: str | None) -> list[str]:
     if gcc_dir.is_dir():
         for p in sorted(gcc_dir.glob("*/include")):
             add(p)
+    for fixed in sorted(gcc_dir.glob("*/include-fixed")):
+        add(fixed)
     add(toolroot / target / "include")
     # Some bundles keep the sysroot under the target directory.
     add(toolroot / target / "sysroot" / "usr" / "include")
     return dirs
 
 
-def load_compile_db(path: str | os.PathLike[str], *, strict: bool = False) -> list[CompileEntry]:
+def load_compile_db(path: str | os.PathLike[str], *, strict: bool = False, infer_system=True) -> list[CompileEntry]:
     p = Path(path)
     if p.is_dir():
         p = p / "compile_commands.json"
@@ -385,6 +504,7 @@ def load_compile_db(path: str | os.PathLike[str], *, strict: bool = False) -> li
     if not isinstance(raw, list):
         raise ValueError(f"invalid compile_commands.json (expected a list): {p}")
     entries: list[CompileEntry] = []
+    include_cache: dict[tuple[str, str | None], list[str]] = {}
     for item in raw:
         if not isinstance(item, dict):
             continue
@@ -407,7 +527,9 @@ def load_compile_db(path: str | os.PathLike[str], *, strict: bool = False) -> li
             continue
         file_val = _abs_path(file_val, directory)
         compiler_hint = _strip_quotes(args_raw[0]) if args_raw else ""
-        args, compiler, target, warnings = _normalize_args(args_raw, directory, compiler_hint)
+        args, compiler, target, warnings = _normalize_args(
+            args_raw, directory, compiler_hint, include_cache, infer_system
+        )
         # The source file is the translation unit we ask libclang to parse; it
         # must not also appear as an argument, or clang treats it as a second
         # input and fails with TranslationUnitLoadError.
@@ -422,18 +544,25 @@ def load_compile_db(path: str | os.PathLike[str], *, strict: bool = False) -> li
                 return False
 
         args = [a for a in args if not _is_input_file(a)]
-        if target is None:
-            # Generated databases (e.g. the Keil converter) may name a generic
-            # driver such as "clang" but pin the triple with --target=.
-            for idx, arg in enumerate(args):
-                if arg.startswith("--target="):
-                    target = arg.split("=", 1)[1]
-                    break
-                if arg in ("--target", "-target") and idx + 1 < len(args):
-                    target = args[idx + 1]
-                    break
+        # GCC parses template bodies eagerly, even on a Windows host where
+        # libclang can default to MSVC-style delayed template parsing.
+        driver = os.path.basename(compiler).lower().removesuffix(".exe")
+        if (re.search(r"(?:^|-)(?:g\+\+|gcc|c\+\+)(?:-[\d.]+)?$", driver)
+                and (Path(file_val).suffix not in (".c", ".i") or "c++" in args)
+                and not {"-fdelayed-template-parsing", "-fno-delayed-template-parsing"}.intersection(args)):
+            args.append("-fno-delayed-template-parsing")
+        output = item.get("output") or ""
+        if not output:
+            for idx, arg in enumerate(args_raw):
+                if arg in ("-o", "/Fo") and idx + 1 < len(args_raw):
+                    output = args_raw[idx + 1]
+                elif arg.startswith("-o") and len(arg) > 2:
+                    output = arg[2:]
+                elif arg.startswith("/Fo") and len(arg) > 3:
+                    output = arg[3:]
         entries.append(
             CompileEntry(
+                output=_strip_quotes(output).replace("\\", "/"),
                 directory=directory,
                 file=file_val,
                 args=args,
@@ -477,12 +606,14 @@ def is_excluded_for_extra(
     directories and user/global excludes still apply.
     """
     p = os.path.abspath(os.fspath(path))
-    if any(part.lower() in EXTRA_SOURCE_SKIP_DIRS for part in Path(p).parts):
-        return True
     if is_under(p, project):
         rel = rel_to(p, project)
+        parts = Path(rel).parts
     else:
         rel = Path(p).name
+        parts = Path(p).parts
+    if any(part.lower() in EXTRA_SOURCE_SKIP_DIRS for part in parts):
+        return True
     for pat in patterns or []:
         pat = pat.replace("\\", "/").strip("/")
         if not pat:
@@ -512,7 +643,7 @@ def select_entries(
     excludes: list[str] | None = None,
 ) -> list[CompileEntry]:
     selected: list[CompileEntry] = []
-    seen: set[str] = set()
+    seen: dict[str, CompileEntry] = {}
     for e in entries:
         if not is_cxx_source(e.file):
             continue
@@ -522,7 +653,9 @@ def select_entries(
             continue
         key = os.path.normcase(e.file)
         if key in seen:
+            if seen[key].args_digest != e.args_digest:
+                seen[key].warnings.append(f"multiple compile configurations for {e.file}, using first")
             continue
-        seen.add(key)
+        seen[key] = e
         selected.append(e)
     return selected

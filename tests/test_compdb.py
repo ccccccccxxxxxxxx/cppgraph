@@ -71,3 +71,53 @@ def test_gcc_include_order_for_include_next(tmp_path):
     n = str(newlib.resolve())
     assert g in dirs and n in dirs
     assert dirs.index(g) < dirs.index(n)
+
+
+def test_xilinx_include_next_without_compiler_on_path(tmp_path, monkeypatch):
+    from cppgraph.indexer import index_project
+
+    monkeypatch.setattr("cppgraph.compdb.shutil.which", lambda exe: None)
+    tool = tmp_path / "SDK 2019.1"
+    gcc = tool / "lib/gcc/arm-none-eabi/8.2.0/include"
+    newlib = tool / "arm-none-eabi/include"
+    gcc.mkdir(parents=True)
+    newlib.mkdir(parents=True)
+    (gcc / "stdint.h").write_text("#include_next <stdint.h>\n")
+    (newlib / "stdint.h").write_text("typedef int sdk_int;\n")
+    (tmp_path / "a.cpp").write_text("#include <stdint.h>\nsdk_int demo(){return 1;}\n")
+    args = ["arm-none-eabi-g++", "-nostdinc", "-I", str(gcc), "-c", "a.cpp"]
+    (tmp_path / "compile_commands.json").write_text(json.dumps([
+        dict(directory=str(tmp_path), file="a.cpp", arguments=args)
+    ]))
+    summary = index_project(str(tmp_path), jobs=1, quiet=True)
+    assert summary["success"] == 1, summary["errors"]
+
+
+def test_arm_diagnostics_are_not_rewritten(tmp_path):
+    from cppgraph.indexer import index_project
+    from cppgraph.store import Store
+
+    header = tmp_path / "cmsis_gcc.h"
+    original = b'void set(unsigned x){__asm volatile ("VMSR fpscr, %0" : : "r"(x) : "vfpcc");}\n'
+    header.write_bytes(original)
+    src = tmp_path / "main.c"
+    code = ('#include "cmsis_gcc.h"\n__align(32) int buf[8];\n'
+            'void sync(void){__isb(15);}\n__asm void idle(void)\n{\n WFI;\n}\n')
+    src.write_text(code)
+    args = ["clang", "--target=arm-none-eabi", "-mcpu=cortex-m4", "-std=gnu11", "-c", src.name]
+    (tmp_path / "compile_commands.json").write_text(json.dumps([
+        dict(directory=str(tmp_path), file=src.name, arguments=args)
+    ]))
+    result = index_project(str(tmp_path), jobs=1, quiet=True)
+    assert result["partial"] == 1
+    assert "vfpcc" in str(result["errors"])
+    assert header.read_bytes() == original and src.read_text() == code
+    with Store(result["db"]) as store:
+        assert "vfpcc" in str(store.stats()["errors"])
+
+
+def test_repeated_diagnostics_count_units():
+    from cppgraph.store import summarize_diagnostics
+    errors = summarize_diagnostics([(str(i), ["shared", "shared"]) for i in range(12)]
+                                   + [("last", ["other"])])
+    assert len(errors) == 2 and "12 TUs" in errors[0] and "other" in errors[1]

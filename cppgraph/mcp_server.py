@@ -8,7 +8,10 @@ import traceback
 from typing import Any
 
 from . import __version__
+from .help_topics import GROUPS, GUIDES, NOTES, help_page
 from .query import Query
+from .report_options import OPTIONS, options
+from .reports import bounded
 
 # The MCP stdio transport is newline-delimited JSON-RPC 2.0.  We implement the
 # small surface Claude Code / Codex / DeepSeek Harness actually use, with no
@@ -199,8 +202,9 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Trace a variable's static declaration, initialization, writes, reads, and "
             "direct-call argument/return flows. Tracks locals, parameters, globals, and "
-            "fields. Static source order only: no CFG/reaching definitions/points-to; "
-            "pointer pointees, virtual dispatch, macros and templates are approximate or "
+            "fields. Estimates reaching writes in local branches and simple address bindings. "
+            "Use access or group_by for paged events, shared=true for shared variables. "
+            "Pointer pointees, virtual dispatch, macros and templates are approximate or "
             "unresolved. Use 'function' to disambiguate same-named locals/parameters."
         ),
         "inputSchema": {
@@ -211,7 +215,7 @@ TOOLS: list[dict[str, Any]] = [
                 "depth": {"type": "integer", "default": 1, "minimum": 0, "maximum": 8},
                 "limit": {"type": "integer", "default": 50, "minimum": 1, "maximum": 500},
             },
-            "required": ["variable"],
+
         },
     },
     {
@@ -222,10 +226,10 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "cppgraph_unresolved",
         "description": (
-            "List call sites whose target could not be resolved (function "
-            "pointers, undeclared externs, files not in the compile DB), with "
-            "file:line and TU. Use this to audit unresolved calls instead of "
-            "treating the status count as a black box."
+            "Audit calls by category (external, builtin, indirect, ambiguous, unknown), "
+            "with file:line and TU. Use reason to inspect dependent calls and group_by=location "
+            "to collapse repeated sites. Indirect calls include candidate targets and "
+            "evidence when available. Candidates are estimates."
         ),
         "inputSchema": {
             "type": "object",
@@ -239,6 +243,57 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+TOOLS.append({
+    "name": "cppgraph_diagnostics",
+    "description": "Inspect compiler diagnostics across translation units. Grouped by message and location by default.",
+    "inputSchema": {"type": "object", "properties": {
+        "limit": {"type": "integer", "default": 50, "minimum": 1, "maximum": 1000},
+    }},
+})
+
+
+TOOLS.append({
+    "name": "cppgraph_help",
+    "description": (
+        "Read CLI help and examples without executing commands. Use index for flags, "
+        "modes for capabilities, performance for memory or timeouts, recovery for "
+        "checkpoints, troubleshooting for parse errors. Set language=cn for Chinese."
+    ),
+    "inputSchema": {"type": "object", "properties": {
+        "topic": {"type": "string", "default": "overview",
+                  "enum": ["overview", *GUIDES, *(n for names in GROUPS.values() for n in names.split()),
+                           "sources add", "sources list", "sources remove"],
+                  "description": "Guide or CLI command. Use show for cppgraph_node and tree for cppgraph_call_tree."},
+        "language": {"type": "string", "enum": ["en", "cn"], "default": "en"},
+    }, "additionalProperties": False},
+})
+
+
+def _add_report_options():
+    for tool in TOOLS:
+        command = tool["name"].removeprefix("cppgraph_")
+        props = tool["inputSchema"]["properties"]
+        topic = "show" if command == "node" else command
+        if topic in NOTES:
+            tool["description"] += " " + NOTES[topic]
+        if "symbol" in props:
+            props["symbol"]["description"] = "Qualified name, signature, id:<USR> from candidates, or type selector such as 'struct Item' or 'typedef Item'."
+        for key, (kind, description) in OPTIONS.get(command, {}).items():
+            if isinstance(kind, list):
+                spec = {"type": "string", "enum": kind}
+            else:
+                spec = {"type": {str: "string", bool: "boolean", int: "integer"}[kind]}
+            if key == "max_chars":
+                spec.update(minimum=256, default=12000)
+            elif key == "cursor":
+                spec.update(minimum=0)
+            props[key] = dict(spec, description=description)
+        props.setdefault("max_chars", {"type": "integer", "minimum": 256, "default": 12000, "description": "Output character budget"})
+
+
+_add_report_options()
+
+
 def _as_int(value: Any, default: int, lo: int, hi: int) -> int:
     try:
         n = int(value)
@@ -248,6 +303,20 @@ def _as_int(value: Any, default: int, lo: int, hi: int) -> int:
 
 
 def call_tool(q: Query, name: str, args: dict[str, Any]) -> str:
+    command = name.removeprefix("cppgraph_")
+    opts = options(command, args, mcp=True)
+    text = _dispatch(q, name, args, opts)
+    return bounded(text, args.get("max_chars", 12000))
+
+
+def _dispatch(q, name, args, opts):
+    if name == "cppgraph_help":
+        from .cli import build_parser
+
+        unknown = set(args) - {"topic", "language", "max_chars"}
+        if unknown:
+            raise ValueError("Unknown help options: " + ", ".join(sorted(unknown)))
+        return help_page(build_parser(), args.get("topic", "overview"), args.get("language", "en"))
     if name in {
         "cppgraph_callers",
         "cppgraph_callees",
@@ -273,7 +342,7 @@ def call_tool(q: Query, name: str, args: dict[str, Any]) -> str:
         symbol = str(args.get("symbol", "")).strip()
         if not symbol:
             return "cppgraph_node needs 'symbol' or 'file'."
-        return q.node(symbol)
+        return q.node(symbol, **opts)
     if name == "cppgraph_search":
         query = str(args.get("query", "")).strip()
         if not query:
@@ -283,13 +352,13 @@ def call_tool(q: Query, name: str, args: dict[str, Any]) -> str:
         return q.callers(
             symbol,
             _as_int(args.get("depth"), 1, 1, 8),
-            _as_int(args.get("limit"), 25, 1, 200),
+            _as_int(args.get("limit"), 25, 1, 200), **opts,
         )
     if name == "cppgraph_callees":
         return q.callees(
             symbol,
             _as_int(args.get("depth"), 1, 1, 8),
-            _as_int(args.get("limit"), 25, 1, 200),
+            _as_int(args.get("limit"), 25, 1, 200), **opts,
         )
     if name == "cppgraph_call_tree":
         return q.call_tree(
@@ -297,7 +366,7 @@ def call_tool(q: Query, name: str, args: dict[str, Any]) -> str:
             str(args.get("direction", "callees")),
             _as_int(args.get("depth"), 3, 1, 8),
             _as_int(args.get("max_nodes"), 120, 10, 1000),
-            _as_int(args.get("max_children"), 25, 1, 500),
+            _as_int(args.get("max_children"), 25, 1, 500), **opts,
         )
     if name == "cppgraph_path":
         src = str(args.get("from", "")).strip()
@@ -335,24 +404,25 @@ def call_tool(q: Query, name: str, args: dict[str, Any]) -> str:
             str(args.get("query", "")),
             _as_int(args.get("max_files"), 6, 1, 20),
             _as_int(args.get("max_tokens"), 12000, 1000, 60000),
+            max_chars=args.get("max_chars", 12000),
         )
     if name == "cppgraph_dataflow":
         variable = str(args.get("variable", "")).strip()
-        if not variable:
-            return "cppgraph_dataflow needs a non-empty 'variable' argument."
         function = str(args.get("function", "")).strip() or None
         return q.dataflow(
             variable,
             function,
             _as_int(args.get("depth"), 1, 0, 8),
-            _as_int(args.get("limit"), 50, 1, 500),
+            _as_int(args.get("limit"), 50, 1, 500), **opts,
         )
     if name == "cppgraph_status":
-        return q.status()
+        return q.status(**opts)
+    if name == "cppgraph_diagnostics":
+        return q.diagnostics(limit=_as_int(args.get("limit"), 50, 1, 1000), **opts)
     if name == "cppgraph_unresolved":
         tu = str(args.get("tu", "")).strip() or None
         file = str(args.get("file", "")).strip() or None
-        return q.unresolved(_as_int(args.get("limit"), 100, 1, 1000), tu, file)
+        return q.unresolved(_as_int(args.get("limit"), 100, 1, 1000), tu, file, **opts)
     raise ValueError(f"unknown tool: {name}")
 
 
@@ -384,7 +454,12 @@ def _handle(q: Query, msg: dict[str, Any]) -> dict[str, Any] | None:
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "cppgraph", "version": __version__},
                     "instructions": (
-                        "Compiler-accurate C++ call graph. Prefer cppgraph_* tools "
+                        "Read-only C/C++ navigation. Check cppgraph_status for index mode, "
+                        "coverage and stale files. Mode basic provides graph queries, standard adds "
+                        "indirect candidates and C++ evidence. Use cppgraph index --mode full for cppgraph_dataflow. "
+                        "Missing analysis or partial parses can leave gaps. Use cppgraph_help "
+                        "for CLI commands, modes, performance (--jobs, --memory-limit, --timeout, --log), recovery and troubleshooting "
+                        "(language=cn for Chinese). Indexing requires the CLI. Prefer cppgraph_* tools "
                         "over reading files when tracing call chains. Tool choice: "
                         "cppgraph_path (requires from + to) for 'how does A reach B'; "
                         "cppgraph_callers for 'who calls X'; cppgraph_callees for "
@@ -395,8 +470,8 @@ def _handle(q: Query, msg: dict[str, Any]) -> dict[str, Any] | None:
                         "tagged [registered]. Truncated trees say so; use "
                         "cppgraph_callees for a flat list. Use cppgraph_unresolved "
                         "to audit unresolved call sites. Use cppgraph_dataflow for a "
-                        "variable's static definition/assignment/use chain; it is not "
-                        "a CFG or alias analysis, and pointer pointees are unresolved."
+                        "variable's static definition/assignment/use chain with local "
+                        "branch and pointer estimates. Use cppgraph_diagnostics to inspect related TUs."
                     ),
                 },
             }
@@ -414,12 +489,13 @@ def _handle(q: Query, msg: dict[str, Any]) -> dict[str, Any] | None:
                 arguments = {}
             try:
                 text = call_tool(q, str(name), arguments)
-                incomplete = int(q.store.meta_get("incomplete_units") or 0)
-                if incomplete and name != "cppgraph_status":
+                incomplete = 0 if name == "cppgraph_help" else int(q.store.meta_get("incomplete_units") or 0)
+                if incomplete and name.removeprefix("cppgraph_") not in OPTIONS and "Scope: indexed" not in text:
                     text += (
                         f"\nWarning: index has {incomplete} partial or failed translation unit(s). "
                         "Results may be incomplete or stale. See cppgraph_status."
                     )
+                    text = bounded(text, arguments.get("max_chars", 12000))
                 return {
                     "jsonrpc": "2.0",
                     "id": msg_id,

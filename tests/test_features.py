@@ -27,7 +27,7 @@ def test_implementations_affected_file_view(tmp_path):
 
     assert main(["implementations", "Base", "--project", str(proj), "--db", str(db)]) == 0
     assert main(["affected", "include/base.h", "--project", str(proj), "--db", str(db)]) == 0
-    assert main(["node", "--file", "src/main.cpp", "--project", str(proj), "--db", str(db)]) == 0
+    assert main(["show", "--file", "src/main.cpp", "--project", str(proj), "--db", str(db)]) == 0
     assert main(["cycles", "--project", str(proj), "--db", str(db)]) == 0
 
 

@@ -1,6 +1,8 @@
 # cppgraph 使用教程
 
-面向 **“代码在 DLP 加密环境里、只有 python.exe 能透明解密”** 的 C++ 工程：
+[0.5.0 多构建目标、GCC 探测与性能验证](BUILD-TARGETS.md) · [开发交接](HANDOFF.md)
+
+面向 **“代码在 DLP 加密环境里、只有 python.exe 能透明解密”** 的 C/C++ 工程：
 在 Python 进程内用 libclang 建调用图，再通过标准 MCP 把“谁调用了谁、完整调用路径、
 改动影响面”提供给 Claude Code / Codex / DeepSeek Harness。
 
@@ -204,16 +206,18 @@ cppgraph --version
 
 开发机（先装 libclang，用于复制原生库和绑定）：
 
+脚本会清理指定的 stage 和输出目录中的旧 cppgraph wheel。以下示例使用全新的专用目录，重复构建时请改用 [开发指南](DEVELOPMENT.md) 中的独立目录命令。
+
 ```cmd
 python -m pip install libclang
-python scriptsuild_bundled_wheel.py
-:: dist\cppgraph-0.2.1-py3-none-win_amd64.whl（约 26 MB）
+python scripts/build_bundled_wheel.py --stage build/package-0.5.0 --dist build/out-0.5.0
+:: build\out-0.5.0\cppgraph-0.5.0-py3-none-win_amd64.whl（约 26 MB）
 ```
 
 新电脑：
 
 ```cmd
-python -m pip install cppgraph-0.2.1-py3-none-win_amd64.whl
+python -m pip install cppgraph-0.5.0-py3-none-win_amd64.whl
 cppgraph -h
 ```
 
@@ -299,8 +303,8 @@ scripts\setup.cmd -Project D:\proj -Keil -Clients print
 
 并自动处理：
 
-- **剥离 `__CC_ARM`**：避免选中 CMSIS 的 ARMCC 内建函数分支（libclang 解析不了），
-  让 Clang 走 `__GNUC__` 分支。
+- **保留工程宏**。从 0.2.6 起生成器保留显式定义的 `__CC_ARM`。旧编译库需重新生成才能恢复被过滤的宏。
+  对于 Clang 不支持的语法，索引会报告诊断，不替换内建函数或改写汇编。
 - **ARM 目标**：加 `--target=arm-none-eabi`、`-mcpu=cortex-m4`、`-mfpu=fpv4-sp-d16`、
   `-mfloat-abi=hard`、`-mthumb`。
 - **sysroot 头注入**：自动找 STM32Cube 的 `arm-none-eabi-gcc` / GCC include 目录。
@@ -380,22 +384,22 @@ cppgraph init --keil --uvprojx D:\proj\USER\Project.uvprojx --index
 
 ```cmd
 :: 项目内复制进来的库
-cppgraph extra add ^
+cppgraph sources add ^
   --name foo ^
   --source-dir "libs/foo/src" ^
   --include "libs/foo/include" ^
   --define FOO_STATIC
 
 :: 项目外组件（必须显式允许）
-cppgraph extra add ^
+cppgraph sources add ^
   --name bar ^
   --source-dir "D:/external/bar/src" ^
   --include "D:/external/bar/include" ^
   --allow-external ^
   --compile-db "D:/external/bar/build/compile_commands.json"
 
-cppgraph extra list
-cppgraph extra remove foo
+cppgraph sources list
+cppgraph sources remove foo
 cppgraph index
 ```
 
@@ -436,11 +440,11 @@ cppgraph index
 - 头文件不是独立 TU；`include_dirs` 只提供 `-I`，头文件由源码 include 后解析；
 - 项目内常见 `src/` + `include/` 布局会自动推断 include，非标准布局显式写 `--include`；
 - 项目外路径必须 `--allow-external`；
-- `extra add` 只写配置，不自动索引；
+- `sources add` 只写配置，不自动索引；
 - `status` 显示 `source sets` / `extra TUs`，`files` 标记 `[extra:name]`；
 - 精确 compile DB 是外部构建系统生成的真实文件，工具不会仅凭源码推断出精确 DB；
 - 复杂宏头/函数式宏用 `preinclude`；简单 `#define`/key=value/JSON 宏文件可直接导入；
-- 近似来源会在 `node` 位置后标 `[extra]`。
+- 近似来源会在 `show` 位置后标 `[extra]`。
 
 ---
 
@@ -484,7 +488,14 @@ python -m cppgraph index --project D:\proj --compile-db D:\proj\build --jobs 4
 | `--compile-db` | 目录或 `compile_commands.json` |
 | `--db` | 自定义索引路径（默认 `<project>/.cppgraph/graph.db`） |
 | `--jobs` | 解析进程数（默认 CPU 数，最多 8） |
-| `--force` | 忽略缓存，全量重解析 |
+| `--mode basic/standard/full` | 选择分析范围。新 CLI 索引默认 standard，后续沿用已有模式 |
+| `--memory-limit 8G` | 解析和写入进程的采样软预算，支持 K、M、G，按 1024 换算 |
+| `--timeout 600` | 单个解析任务限时，单位秒，默认 0 表示不限制 |
+| `--force` | 忽略缓存与恢复检查点，全量重解析 |
+| `--exclude` | 排除文件，可重复指定，覆盖配置中的排除规则 |
+| `--max-file-mb` | 单文件大小上限，默认 2 MB |
+| `--log [FILE]` | 追加 UTF-8 日志，省略路径时写入项目的 `.cppgraph/index.log` |
+| `--quiet` | 只输出一行摘要，仍可同时使用 `--log` |
 
 运行过 `cppgraph init` 时，`index` 会自动读取 `.cppgraph\config.json`（compile DB、DB 路径、
 exclude、jobs、max-file-mb、sample）；上面的命令行参数可以省略，显式参数仍然优先。
@@ -492,18 +503,49 @@ exclude、jobs、max-file-mb、sample）；上面的命令行参数可以省略�
 ```cmd
 cppgraph index          :: 读配置，增量更新
 cppgraph index --force  :: 读配置，全量重建
+cppgraph index --log logs/build.log
+cppgraph index --quiet --log
+cppgraph help index
 cppgraph status         :: 读配置，查看状态
 ```
-| `--exclude` | 额外排除的 glob，可重复，如 `--exclude "Drivers/*"` |
-| `--max-file-mb` | 单文件大小上限，默认 2 MB |
-| `--quiet` | 只输出一行摘要 |
 
-输出示例：
+#### 分析范围与恢复
+
+| 模式 | 适用范围 |
+|---|---|
+| `basic` | 符号、包含、直接调用、注册、继承、基础未解析记录和诊断 |
+| `standard` | 增加重载、依赖成员、可调用对象和函数指针候选，保留推断所需的值传递证据 |
+| `full` | 增加变量事件、共享访问和完整的静态数据流提取 |
+
+`init --index`、`index` 和 `watch` 都支持上述模式与预算。旧索引升级时按 `full` 处理。
+Python 调用 `index_project` 省略模式时沿用原 API 的 `full` 默认值，传 `mode=None` 使用 CLI 选择规则。
+`status` 显示当前模式。切换模式需要重新解析所有选定的编译单元。
+查询不会隐式启动编译。需要变量查询时运行 `cppgraph index --mode full`。
+要并存多个分析范围，可通过 `--db` 指定各自的数据库路径。
+
+每个工作进程最多处理一个在途任务。主进程逐个消费压缩结果，每 8 个完整解析的单元提交一次独立检查点。
+主图在合并成功后一次提交，更新期间查询仍可读取旧图。
+中断后保留数据库旁的 `graph.db.resume`，重新运行相同命令会验证参数、已记录源文件和项目头文件的大小及时间戳。
+检查点只复用完整解析的结果。已完成的解析可跳过，主图写入仍需重放。成功发布后清理本次检查点。
+检查点含项目符号和源代码片段，按索引相同的访问权限保存。请预留数据库、WAL 和检查点的临时空间。
+外部系统头文件或生成文件变化未被记录时，请用 `--force`。
+
+Windows 统计主进程和解析进程的私有提交量，Linux 读取 /proc 的驻留内存，可用内存不足时会减小并发。
+该预算依赖系统采样，无法保证原生内存瞬时峰值或 SQLite 临时文件大小。单个任务超时或工作进程异常退出会产生失败记录，
+下一次索引会重试。内存不足时可先降低 `--jobs`。
+
+进度写入标准错误流。终端原地刷新，重定向时按行输出。扫描、解析和写库各有独立的进度条。
+多进程按实际完成数统计，进度条后的文件名是一个尚未完成的文件。下面是部分输出示例。
 
 ```text
 cppgraph: 26 translation units, 26 to index, 4 worker(s)
-cppgraph: indexed 26 TU in 2.75s; graph now 1577 nodes / 897 edges (62 files).
+12s Parse [########--------]  50% 13/26 main.cpp
+22s | waiting 10s | Parse [########--------]  50% 13/26 main.cpp
 ```
+
+等待提示表示进度计数没有变化。可在工程根目录的另一个 PowerShell 窗口运行
+`Get-Content .cppgraph/index.log -Tail 20 -Wait -Encoding UTF8` 查看最新记录。
+自定义日志的相对路径从当前工作目录解析。日志含路径和解析诊断，对外分享前请检查内容。
 
 ### 4.3 查看状态
 
@@ -587,7 +629,7 @@ rmdir /s /q D:\proj\.cppgraph
 | A 到 B 的完整调用链路 | `path`（必须 from + to） |
 | 改 X 会影响谁 | `impact` |
 | 了解一个区域 | `context` |
-| X 的直接上下文 | `node` / `node --file` |
+| X 的直接上下文 | `show` / `show --file` |
 | 谁派生/实现了 X | `implementations` |
 | 改文件影响哪些测试 | `affected` |
 | 头文件循环包含 | `cycles` |
@@ -605,15 +647,15 @@ Symbols matching "Scope_Init" (1):
 ```
 
 > `search` 只搜**符号名**，不搜文件名。`rs422` 搜不到 `rs422.c`；按文件名查请用
-> `node --file HARDWARE/RS422/rs422.c`，或先搜该文件里的函数名（如 `uart1_init`）。
+> `show --file HARDWARE/RS422/rs422.c`，或先搜该文件里的函数名（如 `uart1_init`）。
 
-### 5.2 `node`：看一个符号的直接上下文
+### 5.2 `show`：看一个符号的直接上下文
 
 ```cmd
-python -m cppgraph node Scope_Init --project D:\proj
+python -m cppgraph show Scope_Init --project D:\proj
 
 :: 也可以按文件读：行号 + includers + TU
-python -m cppgraph node --file Src/scope.h --start 1 --end 120 --project D:\proj
+python -m cppgraph show --file Src/scope.h --start 1 --end 120 --project D:\proj
 ```
 
 符号模式输出定义位置、签名、直接 callers/callees 数量与前几条；`--file` 模式输出
@@ -814,18 +856,30 @@ python -m cppgraph unresolved --project D:\proj
 python -m cppgraph unresolved --limit 50 --project D:\proj
 python -m cppgraph unresolved --file USER/main.c --project D:\proj
 python -m cppgraph unresolved --tu Src/main.cpp --project D:\proj
+python -m cppgraph unresolved --category indirect --project D:\proj
 ```
 
-输出每条调用点、引用名、file:line 和产生它的 TU：
+默认按完整证据合并跨 TU 重复项。标题中的 matching 和 in index 都按原始记录计数。
+同一行列可以有不同调用者、类别或候选，合并时保留这些差异。完整输出标出示例 TU。
+需要逐条核查时使用 `--group-by none --detail full`，按位置统计使用 `--group-by location`。
+MCP 对应的选项为 `group_by` 和 `detail`。更改筛选、分组或索引后从 cursor 0 重新开始。
+
+可用 `cppgraph diagnostics --group-by cause` 初步分类编译诊断，再用 `--group-by none`
+核对原始消息。用 `cppgraph show "ns::run(int)"` 或候选项中的完整 `"id:…"` 选择重载。
+更多迁移说明和实测见 [查询可靠性验证](QUERY-RELIABILITY.md)。
 
 ```text
-Unresolved calls (71 shown / 71 total):
-- Round1 [function] -> cos at EMWIN_DEMO/ButtonUse/ButtonUse.c:366  [TU EMWIN_DEMO/ButtonUse/ButtonUse.c]
+Unresolved calls (1 matching, 1 in index):
+  external=1
+- [external] Round1 -> cos at src/math.c:366  [TU src/math.c]
 ...
 ```
 
-这些是“有调用但目标解析不到”的边：系统库、函数指针、未进 compile DB 的 extern 等。
-`status` 的数字现在可以逐条审计。
+用 `--category` 区分索引范围外声明（external）、编译器内建函数（builtin）、
+间接调用（indirect）、有歧义的引用（ambiguous）和证据不足的调用（unknown）。
+`status` 汇总这些调用点，合计数包含外部库调用。间接调用会沿赋值、字段、
+回调表、直接调用的参数和返回值追踪来源。候选附带置信度和证据位置，
+不会生成直接调用边。找不到具体函数时，可沿 `traced to` 检查已知来源。
 
 `--file` / `--tu` 支持三种写法，不必是绝对路径：
 
@@ -840,8 +894,7 @@ cppgraph unresolved --tu HARDWARE/RS422/rs422.c     :: 相对 TU
 - 回调/RTOS 任务入口：函数作为参数传入（如 `OSTaskCreate(task_entry, ...)`）会生成
   `[registered]` 边；`callers task_entry` 会显示注册它的调用者。它是**引用关系**，不是
   语法调用；更复杂的函数指针链仍需人工确认。
-- 宏展开的编译器/CMSIS 内建函数（`__builtin_*`、`__CLZ`、`__RBIT` 等）已过滤，不再当作
-  项目调用。
+- 宏展开产生的调用按 AST 引用和声明位置分类。
 - `implementations` 在纯 C 工程里通常没有意义（没有继承/虚函数）。
 - `affected` 无参模式用的是索引里 mtime/size 变化的文件，**不读取 git 状态**；做增量评审
   请显式传入 `git diff --name-only` 的结果。
@@ -853,6 +906,7 @@ cppgraph unresolved --tu HARDWARE/RS422/rs422.c     :: 相对 TU
 ### 5.14 `dataflow`：变量定义/赋值/使用链
 
 ```cmd
+cppgraph index --mode full
 cppgraph dataflow local --function bump --depth 2
 cppgraph dataflow A::x --depth 3
 cppgraph dataflow g_total --depth 2
@@ -870,22 +924,17 @@ cppgraph dataflow g_total --depth 2
 - 局部变量、参数、全局变量、结构体/类字段；
 - 直接调用的实参 → 形参、return → 调用者赋值（`[inferred]`）；
 - 字面量/表达式来源（例如 `literal/expr 3 -> bump::x`）；
-- 地址/解引用事件；`*p` 会标 `[unresolved pointee]`。
+- 简单局部绑定如 `p=&x; *p=5` 可推断对 `x` 的写入。可识别的外部
+  `memcpy` 和 `memmove` 调用会记录复制关系。用 `status` 查看未解析事件的原因分布。
 
 限制：
 
-- 静态源码顺序，不是执行顺序；不做 CFG/reaching definitions；
-- 不做 points-to/alias；`p=&x; *p=5` 不会推出 `x=5`；
+- 时间线保留静态引用历史。局部赋值来源估计覆盖顺序语句和简单分支，循环和复杂控制流仍有局限；
+- 复杂别名和动态数组下标仍可能无法解析；
 - 只展开直接调用；虚函数/函数指针/回调不展开；
 - 字段按类符号聚合，不区分具体对象实例；
 - 宏、模板、动态派发近似；
-- dataflow 需要额外 AST 遍历，大项目索引会变慢；7 寸屏 80 TU 约 48 秒。
-
-```text
-note: static source-order references, not execution order; no CFG/reaching-definition analysis.
-note: pointer/alias analysis is not performed; *p and indirect pointees are marked unresolved.
-note: cross-function flows are limited to direct calls.
-```
+- dataflow 需要额外 AST 遍历，大项目索引会变慢。
 
 ---
 
@@ -941,8 +990,8 @@ cppgraph agent --local
 cppgraph agent --global
 ```
 
-- `agent --local`：Claude 用 local scope；Codex/DSH 写全局条目但不带 `--db`，MCP 服务
-  启动时从客户端 cwd 向上找 `.cppgraph/config.json`。Codex/DSH 必须在项目目录启动。
+- `agent --local` 下 Claude 用 local scope，Codex 从客户端工作目录向上找 `.cppgraph/config.json`。
+  DSH 用户级条目带项目数据库的绝对路径，切换项目后重新运行 `cppgraph agent --client dsh`。
 - `agent --global`：Claude 用 user scope；Codex/DSH 写显式固定 DB。
 - 不带 `--client` 时显示二级菜单（1 Claude / 2 Codex / 3 DSH / 4 全部 / 0 取消），
   可多选如 `1,3`；非交互环境必须显式 `--client`。
@@ -1062,7 +1111,27 @@ python -m cppgraph.mcp_server --db D:\proj\.cppgraph\graph.db
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cppgraph_path","arguments":{"from":"main","to":"SomeFunction"}}}
 ```
 
-应分别看到 initialize 结果、14 个工具、路径文本。
+应分别看到 initialize 结果、16 个工具、路径文本。
+
+#### 双语帮助
+
+```powershell
+cppgraph help --cn
+cppgraph help index --cn
+cppgraph help --cn sources add
+cppgraph help modes --cn
+cppgraph help performance --cn
+cppgraph help recovery --cn
+cppgraph help troubleshooting --cn
+```
+
+省略 `--cn` 使用英文。MCP 工具 `cppgraph_help` 只读取帮助，不会执行命令或修改索引。
+`topic` 使用 CLI 命令名，例如 `show` 对应 `cppgraph_node`，`tree` 对应 `cppgraph_call_tree`。
+也可使用以上专题名。省略 `language` 默认英文，设为 `cn` 返回中文。
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cppgraph_help","arguments":{"topic":"sources add","language":"cn"}}}
+```
 
 ### 7.7 MCP 工具速查
 
@@ -1070,8 +1139,8 @@ python -m cppgraph.mcp_server --db D:\proj\.cppgraph\graph.db
 |---|---|
 | `cppgraph_search` | `query`, `limit` |
 | `cppgraph_node` | `symbol`，或 `file` + `start` / `end` |
-| `cppgraph_callers` | `symbol`, `depth`, `limit` |
-| `cppgraph_callees` | `symbol`, `depth`, `limit` |
+| `cppgraph_callers` | `symbol`, `depth`, `limit`, `relation`, `include_candidates` |
+| `cppgraph_callees` | `symbol`, `depth`, `limit`, `relation`, `include_candidates` |
 | `cppgraph_call_tree` | `symbol`, `direction`(`callees`/`callers`), `depth`, `max_nodes`, `max_children` |
 | `cppgraph_path` | `from`, `to`, `max_paths`, `max_depth` |
 | `cppgraph_impact` | `symbol`, `depth`, `limit` |
@@ -1079,9 +1148,49 @@ python -m cppgraph.mcp_server --db D:\proj\.cppgraph\graph.db
 | `cppgraph_implementations` | `symbol` |
 | `cppgraph_affected` | `files`（可选数组）, `tests_only` |
 | `cppgraph_cycles` | `limit` |
-| `cppgraph_unresolved` | `limit`, `tu`, `file` |
-| `cppgraph_dataflow` | `variable`, `function`, `depth`, `limit` |
-| `cppgraph_status` | 无 |
+| `cppgraph_unresolved` | `limit`, `tu`, `file`, `category`, `reason`, `function`, `group_by`, `cursor` |
+| `cppgraph_dataflow` | `variable`, `function`, `depth`, `limit`, `access`, `scope`, `direction`, `shared`, `group_by`, `cursor` |
+| `cppgraph_help` | `topic`（默认 overview）、`language`（en 或 cn）、`max_chars` |
+| `cppgraph_status` | `detail`, `max_chars` |
+| `cppgraph_diagnostics` | `file`, `tu`, `function`, `severity`, `message`, `group_by`, `limit`, `cursor` |
+
+### 7.8 分页、诊断与查询范围
+
+同名类型可在 CLI 和 MCP 的符号参数中加类型前缀，例如 `cppgraph show "struct Item"` 和
+`cppgraph show "typedef Item"`。同样支持 `enum`、`union` 和 `class`。反向调用树会展开相关虚方法，
+`impact` 单独列出推断的重写关系和基类方法。路径数量按不同的符号序列统计，同一对函数的多处调用只计一次。
+
+变量访问的 `scope` 支持 `local`、`parameter`、`global`、`field`、`array`、`return` 和 `pointer`。
+查看完整访问记录时，CLI 可用 `--access all --limit 0`，MCP 使用 `access="all"` 并按 `cursor` 翻页。
+
+升级后执行一次 `cppgraph index`，让旧索引补齐诊断和变量短名。索引覆盖率的分母是本次配置选中的去重翻译单元数，分子包括成功和部分解析的单元。无错误解析率只计成功单元。两项指标都不衡量测试执行覆盖率。
+
+```powershell
+cppgraph status --detail summary
+cppgraph diagnostics --function main --severity error
+cppgraph diagnostics --file common.h --group-by none --limit 10
+cppgraph unresolved --category external --group-by function
+cppgraph unresolved --group-by reason
+cppgraph unresolved --category unknown --group-by location
+cppgraph unresolved --reason dependent_member --detail full
+cppgraph unresolved --reason overloaded_reference --detail full
+cppgraph unresolved --reason callable_parameter
+cppgraph unresolved --category indirect --detail full --max-chars 4000
+cppgraph callees main --relation all --include-candidates
+cppgraph dataflow state --access write --group-by function
+cppgraph dataflow --function main --scope global --access read
+cppgraph dataflow --shared --limit 20
+cppgraph dataflow state --direction upstream
+```
+
+- `diagnostics` 默认合并位置、级别和消息相同的记录，显示受影响的翻译单元数。`--function` 选取索引中包含该函数的翻译单元，诊断也可能来自头文件或同一单元内的其他函数。支持关联诊断的查询可加 `--no-include-diagnostics` 关闭提示，MCP 中传 `include_diagnostics=false`。
+- `diagnostics`、`unresolved` 和变量访问列表支持分页。看到 `Next cursor: 20` 时，在相同查询上加 `--cursor 20`。游标表示记录偏移量，重建索引或变更过滤条件后从第一页重新查询。预算容不下单条记录时提高 `--max-chars`，最低 256。普通树和追踪输出按行截断，需调整预算或深度。
+- 所有 MCP 工具的 `max_chars` 默认值为 12000 字符，显式设置可提高预算。`context` 还受 `max_tokens` 限制。支持 `detail` 的工具可选 `summary`、`normal` 或 `full`。未解析调用的普通模式最多列出每个调用点的前三个候选，完整模式显示证据链。分组和摘要查询跳过候选遍历。
+- `--group-by location` 按文件、行、列合并不同翻译单元中的记录，显示原始记录数和翻译单元数。同一位置可能有多个宏展开或嵌套表达式。取消分组可查看每条记录。
+- `--group-by reason` 按调用分类和 AST 证据汇总。`dependent_member` 给出能提取的成员名称、接收对象和类型。`overloaded_reference` 显示可见声明数量，最多保存 32 条签名及位置。即使只看到一个声明，模板实例化时的最终选择仍可能变化。零候选的引用仍保留在 `unknown`。
+- 间接调用可按 `lambda`、`functor`、`callable_parameter`、`dependent_callable` 和 `function_pointer` 筛选。模板参数的候选可能来自不同实例，仅用于追查来源。工具不会把推断候选写成直接调用边。`unclassified` 表示没有更细的原因标记，可配合 `--category unknown` 查看。
+- `relation` 可选 `direct`、`virtual`、`registered`、`indirect`、`candidate` 和 `all`。`virtual` 筛选声明为虚方法的调用，无法证明运行期发生了动态派发。间接调用和候选仅查询根符号的一跳，不参与确定调用图的递归展开。反向查询需要检查索引中的间接调用点。
+- 变量追踪支持 `upstream`、`downstream` 和 `both`。指定 `access`、`scope`、`shared` 或 `group_by` 时改查访问事件。复合赋值和自增同时算作读写，初始化单独用 `init` 查询。`shared` 按符号识别多个函数访问的全局变量或字段，字段可能属于不同实例，共享访问不能证明存在并发竞争。
 
 给 AI 的提示词示例：
 
@@ -1127,7 +1236,7 @@ python -m cppgraph doctor --project D:\proj
 
 1. 编译参数里还带着源文件/输出文件（本项目已自动剔除 `-c <file>` 和 `-o <file>`）。
 2. 交叉编译缺 sysroot 头目录（已自动注入 GCC 的 `arm-none-eabi/include` 等）。
-3. 编译参数本身无效（响应文件 `@file`、未知选项）。
+3. 编译参数本身无效。检查未知选项和 `@file` 读取警告。响应文件相对于编译工作目录展开，支持 UTF-8 和带 BOM 的 UTF-16，嵌套上限 12 层，每条命令累计 8 MiB。
 4. 文件被 DLP 加密——先看 `doctor` 的 `NUL bytes`。
 5. 源码是 UTF-16：本项目已自动识别 BOM 并转 UTF-8；如果 `doctor` 显示 `NUL bytes: (UTF-16 source; ...)` 属正常。
    若没有 BOM 的 UTF-16 文件仍报 NUL，请先转成 UTF-8 或补 BOM。
@@ -1150,8 +1259,7 @@ AST 里有符号，通常不影响调用图；这些诊断会出现在 `doctor` 
 
 ### 9.5 调用链断了
 
-- 宏里展开的调用、函数指针/`std::function` 间接调用：`referenced` 为空，记入
-  `unresolved_calls`，不会瞎连。
+- 间接调用请用 `unresolved --category indirect` 检查候选和证据链。
 - **叶子函数没有下游是正常的**：`callees` 为空 / `call_tree` 只有根节点，不代表漏边。
   `unresolved_calls` 记录的是“有调用但解析不到目标”，和“根本没有调用”是两回事。
 - 模板实例：USR 去重可能让个别实例合并。
@@ -1200,7 +1308,7 @@ python -m pytest -q --basetemp .pytest-tmp
 1. **已启动的 MCP 服务进程不会加载新代码**。升级 wheel/源码后，必须重启 Claude Code、
    Codex、dsh，或结束旧的 `cppgraph.mcp_server` 进程。
 2. **旧索引没有新的 `registers` 边**。`cppgraph status` 的 `edges` 里没有 `registers`，
-   说明索引还是旧的；运行 `cppgraph index`（0.2.1 会检测 extraction 版本变化，如 1/2→3，并自动全量重建）
+   说明索引还是旧的；运行 `cppgraph index`（0.5.0 会检测 extraction 版本变化，如 11→12，并自动全量重建）
    或 `cppgraph index --force`。
 3. 确认实际使用的是哪个包：
 
@@ -1209,7 +1317,7 @@ python -c "import cppgraph; print(cppgraph.__version__, cppgraph.__file__)"
 cppgraph status
 ```
 
-期望看到 `0.2.1`、`cppgraph: 0.2.1`，以及 `{'calls': ..., 'registers': ...}`。
+核对导入路径和 `cppgraph: 0.5.0`。边类型取决于项目，未发现注册关系时可能没有 registers。
 
 查找旧 MCP 进程（Windows）：
 
@@ -1251,11 +1359,9 @@ Get-CimInstance Win32_Process |
 
 ## 11. 安全与合规
 
-- 所有源码读取发生在运行命令的 `python.exe` 进程内；`libclang.dll` 同进程加载，
-  **没有子进程、没有外部 exe、没有网络、没有遥测**。
-- 索引库只存符号名、签名、文件/行号区间和调用边；**不存函数体**。源码片段在查询时
-  从原文件按需读取。
-- 读到 NUL 字节视为密文/二进制并跳过（UTF-16 BOM 源码例外，会先转 UTF-8）；解析失败不会覆盖旧索引。
+- Python 工作进程加载 libclang 读取源码。默认不执行编译数据库中的命令。显式传入 `--gcc-driver` 可运行指定的可信编译器进行探测。
+- 源码片段按需读取。索引、检查点和日志可能包含路径、签名、表达式和诊断，需按项目敏感数据处理。
+- 读到 NUL 字节视为密文/二进制并跳过（UTF-16 BOM 源码例外，会先转 UTF-8）；失败的 TU 可能保留旧图，部分解析仍会更新已提取的证据。
 - 索引库放在项目内受保护目录，静态时同样受 DLP 保护；不要复制到普通盘或提交到 Git。
 - MCP 服务只监听 stdio，不开放端口。
 
@@ -1270,17 +1376,14 @@ python -m cppgraph init    [--project P] [--compile-db D] [--keil] [--uvprojx FI
 python -m cppgraph uninit  [path] [--project P] [--yes]
 python -m cppgraph index   [--project P] [--compile-db D] [--db DB] [--jobs N]
                            [--source-encoding ENC] [--extra-source GLOB]
-python -m cppgraph extra add|list|remove ...
-                           [--force] [--exclude GLOB ...] [--max-file-mb MB] [--quiet]
+                           [--force] [--exclude GLOB ...] [--max-file-mb MB] [--quiet] [--log [FILE]]
                            (reads .cppgraph/config.json when flags are omitted)
-python -m cppgraph sync    [--project P] [--db DB] [--jobs N] [--exclude GLOB ...]
-                           (incremental index; alias)
+python -m cppgraph sources add|list|remove ...
 python -m cppgraph check   [--project P] [--sample FILE] [--compile-db D] [--python PY] [--db DB]
 python -m cppgraph status  [--project P] [--db DB]
 python -m cppgraph files   [--limit N] [--project P] [--db DB]
 python -m cppgraph search  QUERY [--limit N] [--project P] [--db DB]
-python -m cppgraph query   QUERY [--limit N] [--project P] [--db DB]   (alias of search)
-python -m cppgraph node    [SYMBOL] [--file F] [--start N] [--end N] [--project P] [--db DB]
+python -m cppgraph show    [SYMBOL] [--file F] [--start N] [--end N] [--project P] [--db DB]
 python -m cppgraph callers SYMBOL [--depth N] [--limit N] [--project P] [--db DB]
 python -m cppgraph callees SYMBOL [--depth N] [--limit N] [--project P] [--db DB]
 python -m cppgraph tree    SYMBOL [--direction callees|callers] [--depth N]
@@ -1294,7 +1397,6 @@ python -m cppgraph unresolved [--limit N] [--tu TU] [--file FILE] [--project P] 
 python -m cppgraph dataflow VARIABLE [--function FUNC] [--depth N] [--limit N]
                            [--project P] [--db DB]
 python -m cppgraph context QUERY [--max-files N] [--max-tokens N] [--project P] [--db DB]
-python -m cppgraph explore QUERY... [--max-files N] [--max-tokens N] [--project P] [--db DB]
                            (alias of context; takes multiple words)
 python -m cppgraph mcp     [--db DB] [--project P]
 python -m cppgraph watch   --project P [--compile-db D] [--interval S] [--exclude GLOB ...]

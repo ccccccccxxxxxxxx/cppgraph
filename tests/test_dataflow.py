@@ -62,12 +62,13 @@ def test_parameter_literal_and_call_result(tmp_path):
         q.close()
 
 
-def test_pointer_is_unresolved_and_has_no_pointee_flow(tmp_path):
+def test_local_address_binding_writes_pointee_not_pointer(tmp_path):
     proj, db = _project(tmp_path)
     q = Query(str(db), project=str(proj))
     try:
         text = q.dataflow("p", "bump", depth=1)
-        assert "[unresolved pointee]" in text
+        assert "[unresolved pointee]" not in text
+        assert "literal/expr 5 -> bump::local" in q.dataflow("local", "bump")
         assert "bump::local -> bump::p" in text
         # The pointer points at local, but *p = 5 must not become a value flow.
         assert "bump::p -> bump::local" not in text

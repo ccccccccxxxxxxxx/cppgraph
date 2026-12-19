@@ -38,11 +38,11 @@ def test_init_index_check(tmp_path):
     assert cfg2["compile_db"] == cfg["compile_db"]
 
     # graphify/CodeGraph-style aliases and file listing.
-    assert main(["query", "helper", "--project", str(proj)]) == 0
-    assert main(["explore", "helper", "--project", str(proj)]) == 0
+    assert main(["search", "helper", "--project", str(proj)]) == 0
+    assert main(["context", "helper", "--project", str(proj)]) == 0
     assert main(["files", "--project", str(proj), "--limit", "5"]) == 0
     assert main(["version"]) == 0
-    assert main(["sync", "--project", str(proj), "--jobs", "1"]) == 0
+    assert main(["index", "--project", str(proj), "--jobs", "1"]) == 0
 
     # uninit removes the local index/config.
     assert main(["uninit", "--project", str(proj), "--yes"]) == 0

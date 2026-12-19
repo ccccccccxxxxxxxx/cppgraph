@@ -202,10 +202,6 @@ def _arguments(target: KeilTarget, source: str, project: str, toolchain: dict[st
         for inc in toolchain.get("includes", []):
             args += ["-isystem", inc]
     for define in target.defines:
-        # ARMCC's __CC_ARM selects CMSIS' armcc intrinsics, which libclang cannot
-        # parse.  Leave it undefined so clang takes the __GNUC__ branch.
-        if define == "__CC_ARM" or define.startswith("__CC_ARM="):
-            continue
         args.append("-D" + define)
     args += ["-I", project]
     for inc in target.include_paths:

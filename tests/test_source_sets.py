@@ -231,7 +231,7 @@ def test_cli_extra_add_list_remove(tmp_path):
     ) == 0
     assert main(
         [
-            "extra", "add",
+            "sources", "add",
             "--project", str(proj),
             "--name", "foo",
             "--source-dir", "libs/foo/src",
@@ -241,14 +241,14 @@ def test_cli_extra_add_list_remove(tmp_path):
     ) == 0
     cfg = load_config(str(proj))
     assert cfg["source_sets"][0]["name"] == "foo"
-    assert main(["extra", "list", "--project", str(proj)]) == 0
+    assert main(["sources", "list", "--project", str(proj)]) == 0
     assert main(["index", "--project", str(proj), "--jobs", "1"]) == 0
     q = Query(str(proj / ".cppgraph" / "graph.db"), project=str(proj))
     try:
         assert "foo" in q.search("foo")
     finally:
         q.close()
-    assert main(["extra", "remove", "foo", "--project", str(proj)]) == 0
+    assert main(["sources", "remove", "foo", "--project", str(proj)]) == 0
     assert not load_config(str(proj))["source_sets"]
 
 

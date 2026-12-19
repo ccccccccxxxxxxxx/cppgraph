@@ -3,14 +3,14 @@ from __future__ import annotations
 import argparse
 import codecs
 import json
-import re
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
 
 from . import __version__
-from .config import default_db_path
+from .config import DEFAULT_BUDGET, default_db_path
 from .extra_sources import (
     global_macro_config,
     normalize_source_sets,
@@ -18,7 +18,9 @@ from .extra_sources import (
     source_set_config,
 )
 from .project import find_project_root, load_config, save_config
+from .help_topics import GROUPS, GUIDES, MODES, NOTES, help_page
 from .query import Query
+from .report_options import OPTIONS, options
 
 
 def _find_db(args: argparse.Namespace) -> str:
@@ -37,6 +39,23 @@ def _find_db(args: argparse.Namespace) -> str:
     raise SystemExit(
         "No index found. Run `cppgraph init` and `cppgraph index` in the project folder."
     )
+
+
+def _target_options(paths):
+    paths.add_argument("--output-glob", help="Select compile commands by output or -o path glob")
+    paths.add_argument("--gcc-driver", metavar="EXE",
+                       help="Probe a trusted absolute GCC executable for target and system includes")
+
+
+def _report_options(parser, command):
+    for key, (kind, help_text) in OPTIONS[command].items():
+        if kind is bool:
+            kwargs = {"action": argparse.BooleanOptionalAction}
+        elif isinstance(kind, list):
+            kwargs = {"choices": kind}
+        else:
+            kwargs = {"type": kind}
+        parser.add_argument("--" + key.replace("_", "-"), help=help_text, **kwargs)
 
 
 def _with_query(args: argparse.Namespace, fn) -> int:
@@ -64,13 +83,52 @@ def _compile_db_value(args: argparse.Namespace, cfg: dict) -> str | list[str] | 
     return resolve(str(value)) if value else None
 
 
+def _memory_size(value):
+    match = re.fullmatch(r"(\d+)([KMG]?)(?:IB|B)?", value.upper())
+    if not match or int(match[1]) <= 0:
+        raise argparse.ArgumentTypeError("use a positive size, e.g. 4096M or 8G")
+    return int(match[1]) << (10 * ["", "K", "M", "G"].index(match[2]))
+
+
+def _index_options(parser):
+    parser.add_argument("--mode", choices=("basic", "standard", "full"),
+                        help="Graph only, callable evidence (default for new indexes), or full dataflow")
+    parser.add_argument("--memory-limit", type=_memory_size, default=DEFAULT_BUDGET,
+                        help="Soft parser and writer memory budget (default: 8G)")
+    parser.add_argument("--timeout", type=float, default=0, metavar="SECONDS",
+                        help="Timeout per parser task (default: disabled)")
+
+
+def _build_inputs(args, cfg):
+    target = args.build_target
+    db_path = args.db or cfg.get("db_path") or None
+    if target:
+        from .store import Store
+        inputs = {}
+        if Path(db_path).is_file():
+            with Store(db_path) as previous:
+                inputs = json.loads(previous.meta_get("target_inputs") or "{}")
+        compile_db = args.compile_db or inputs.get("compile_db")
+        if not compile_db:
+            raise ValueError("First index of a named target requires --compile-db")
+        compile_db = os.path.abspath(compile_db)
+        args.output_glob = args.output_glob or inputs.get("output_glob")
+        if args.source_encoding is None and inputs.get("source_encoding") is not None:
+            args.source_encoding = inputs["source_encoding"]
+        if inputs.get("gcc_driver") and not args.gcc_driver:
+            raise ValueError("Repeat --gcc-driver with a trusted compiler for this target")
+    else:
+        compile_db = _compile_db_value(args, cfg)
+    return compile_db, db_path
+
+
 def cmd_index(args: argparse.Namespace) -> int:
     from .indexer import index_project
 
     project = os.path.abspath(args.project) if args.project else find_project_root()
     cfg = load_config(project)
-    compile_db = _compile_db_value(args, cfg)
-    db_path = args.db or cfg.get("db_path") or None
+    target = args.build_target
+    compile_db, db_path = _build_inputs(args, cfg)
     excludes = list(args.exclude or []) or list(cfg.get("excludes") or [])
     if args.max_file_mb is None:
         max_file_mb = float(cfg.get("max_file_mb", 2.0))
@@ -100,27 +158,31 @@ def cmd_index(args: argparse.Namespace) -> int:
         db_path=db_path,
         jobs=jobs,
         force=args.force,
+        build_target=target, output_glob=args.output_glob, gcc_driver=args.gcc_driver,
+        mode=args.mode, memory_limit=args.memory_limit, timeout=args.timeout,
         excludes=excludes,
         max_file_mb=max_file_mb,
         source_encoding=source_encoding,
         source_sets=source_sets,
         global_macros=global_macro_config(cfg),
         quiet=args.quiet,
+        log_path=(os.path.join(project, ".cppgraph", "index.log") if args.log == "" else args.log),
     )
-    if args.source_encoding is not None and cfg:
+    if args.source_encoding is not None and cfg and not target:
         cfg["source_encoding"] = source_encoding
         save_config(project, cfg)
     if args.quiet:
         print(
             f"indexed {summary['dirty']} TU -> {summary['db']} "
             f"({summary['nodes']} nodes, {summary['edges']} edges, "
-            f"{summary['partial']} partial, {summary['failed']} failed)"
+            f"{summary['partial']} partial, {summary['failed']} failed, "
+            f"{summary['missing_sources']} missing, mode={summary['mode']}, resumed={summary['resumed']})"
         )
     return 0
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    return _with_query(args, lambda q: q.status())
+    return _with_query(args, lambda q: q.status(**options("status", vars(args))))
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
@@ -128,6 +190,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
 
     project = os.path.abspath(args.project) if args.project else os.getcwd()
     cfg = load_config(project)
+    compile_db, db_path = _build_inputs(args, cfg)
     source_encoding = (
         args.source_encoding
         if args.source_encoding is not None
@@ -140,15 +203,15 @@ def cmd_watch(args: argparse.Namespace) -> int:
     )
     watch(
         project,
-        compile_db=_compile_db_value(args, cfg),
-        db_path=args.db,
-        jobs=args.jobs,
-        excludes=args.exclude or [],
+        compile_db=compile_db, db_path=db_path,
+        build_target=args.build_target, output_glob=args.output_glob, gcc_driver=args.gcc_driver,
+        jobs=args.jobs or cfg.get("jobs"),
+        excludes=args.exclude or cfg.get("excludes") or [],
         max_file_mb=args.max_file_mb,
         source_encoding=source_encoding,
         source_sets=normalize_source_sets(raw_sets or [], project),
         global_macros=global_macro_config(cfg),
-        interval=args.interval,
+        interval=args.interval, mode=args.mode, memory_limit=args.memory_limit, timeout=args.timeout,
     )
     return 0
 
@@ -299,16 +362,15 @@ def cmd_agent(args: argparse.Namespace) -> int:
         elif name == "dsh":
             out.append(
                 install_dsh(
-                    project, python, db, print_only=args.print, use_db=use_db, replace=True
+                    project, python, db, print_only=args.print, use_db=True, replace=True
                 )
             )
     print("\n".join(x for x in out if x))
     if not args.print:
         if scope == "local":
             print(
-                "\nlocal: Claude uses local scope; Codex/DSH use a global entry "
-                "without --db and the server discovers .cppgraph from the client's "
-                "cwd. Start those clients in the project directory, or use --global."
+                "\nlocal: Claude uses local scope. Codex discovers the project from its "
+                "working directory. DSH uses the project DB in its user-level entry."
             )
         else:
             print(f"\nglobal: a fixed DB is configured: {db}")
@@ -528,6 +590,7 @@ def cmd_init(args: argparse.Namespace) -> int:
                 compile_db=(cfg.get("compile_dbs") or cfg["compile_db"]),
                 db_path=cfg["db_path"],
                 jobs=cfg.get("jobs") or None,
+                mode=args.mode, memory_limit=args.memory_limit, timeout=args.timeout,
                 excludes=cfg.get("excludes") or [],
                 max_file_mb=float(cfg.get("max_file_mb", 2.0)),
                 source_encoding=cfg.get("source_encoding") or "",
@@ -577,15 +640,15 @@ def cmd_node(args: argparse.Namespace) -> int:
     if args.file:
         return _with_query(args, lambda q: q.file_view(args.file, args.start, args.end))
     if not args.symbol:
-        print("node needs a symbol or --file")
+        print("show needs a symbol or --file")
         return 1
-    return _with_query(args, lambda q: q.node(args.symbol))
+    return _with_query(args, lambda q: q.node(args.symbol, **options("node", vars(args))))
 
 
 def cmd_dataflow(args: argparse.Namespace) -> int:
     return _with_query(
         args,
-        lambda q: q.dataflow(args.variable, args.function, args.depth, args.limit),
+        lambda q: q.dataflow(args.variable, args.function, args.depth, args.limit, **options("dataflow", vars(args))),
     )
 
 
@@ -644,13 +707,12 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
 
 
 COMPILE_DB_HELP = (
-    "compile_commands.json or the build directory containing it; supplies "
-    "include/define/target flags. It does NOT select which files to index "
-    "(use --project / --exclude)."
+    "compile_commands.json or its directory. Provides files and compiler flags. "
+    "It does NOT select which files survive --project and --exclude filters."
 )
 EXTRA_SOURCE_HELP = (
     "Add source files/dirs not present in the main compile DB; repeatable. "
-    "For per-set include/define/macro/exact DB use `cppgraph extra add`."
+    "For per-set include/define/macro/exact DB use `cppgraph sources add`."
 )
 PATH_EPILOG = r"""Path options:
   --project      source root; also the index scope
@@ -659,71 +721,64 @@ PATH_EPILOG = r"""Path options:
 
 Supplemental sources:
   --extra-source GLOB    add files outside the main compile DB; repeatable
-  cppgraph extra add ... per-set include/define/macro/exact DB; see extra -h
+  cppgraph sources add ... per-set include/define/macro/exact DB; see sources -h
 
 Examples:
   cppgraph init --compile-db build --index
   cppgraph init --compile-db D:/proj/build/compile_commands.json
-  cppgraph extra add --name foo --source-dir libs/foo/src --include libs/foo/include
+  cppgraph sources add --name foo --source-dir libs/foo/src --include libs/foo/include
 """
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="cppgraph",
         usage="cppgraph <subcommand> [options] [positional arguments]",
-        description="""Compiler-accurate C++ call graph for AI assistants (libclang, all in-process).
+        description=f"""cppgraph {__version__}  |  C/C++ code navigation
 
 Command format:
-  cppgraph <subcommand> [options] [positional arguments]
+  cppgraph init --auto       Configure the current project
+  cppgraph index -j 4 --log  Build or refresh the index
+  cppgraph status            Check results and diagnostics
+  cppgraph help <command>    Show detailed usage, e.g. cppgraph help tree
 
-  <subcommand>           required; see the subcommands list below
-  [options]              flags such as --project, --db, --depth
-  [positional arguments] symbol/file arguments, e.g. path FROM TO
-  -h, --help             show this help
-  --version              show the installed version
-
-Key path options (init/index):
-  --project              source root; also the index scope
-  --compile-db           compile_commands.json or its build dir; per-file
-                         include/define/target flags (does NOT select files)
-  --db                   cppgraph graph.db; the call-graph index (SQLite)
-
-Supplemental sources:
-  cppgraph extra add ...  index files not covered by the main compile DB
-
-""",
-        epilog="""Examples:
-  cppgraph init --auto --index --jobs 4
-  cppgraph status
-  cppgraph path main send_data --max-depth 10
-  cppgraph callers send_data --depth 2
-  cppgraph node --file USER/main.c --start 1 --end 120
-  cppgraph unresolved --file rs422.c
-  cppgraph dataflow local --function bump --depth 2
-  cppgraph extra add --name foo --source-dir libs/foo/src --include libs/foo/include
-  cppgraph agent --local
-
-If `cppgraph` is not on PATH, use:
-  python -m cppgraph <subcommand> [options] [positional arguments]
-
-Run `cppgraph <subcommand> -h` for subcommand-specific options.""",
+{MODES}""",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("--version", action="version", version=f"cppgraph {__version__}")
-    sub = p.add_subparsers(
-        dest="command",
-        required=True,
-        title="subcommands",
-        metavar="<subcommand>",
-    )
+    sub = p.add_subparsers(dest="command", required=True, help=argparse.SUPPRESS)
+    descriptions = {}
+    examples = {
+        "search": "search send_data -n 10",
+        "show": "show main\n  cppgraph show --file src/main.c --start 10 --end 40",
+        "callers": "callers send_data -d 2",
+        "callees": "callees main -d 2",
+        "tree": "tree main -d 3\n  cppgraph tree send_data --direction callers",
+        "path": "path main send_data --max-depth 10",
+        "context": "context motor control --max-files 4",
+        "impact": "impact send_data -d 2",
+        "affected": "affected src/main.c --tests-only",
+        "watch": "watch --interval 10 -j 4",
+        "keil": "keil --uvprojx USER/Project.uvprojx",
+        "agent": "agent --local --print",
+    }
 
-    pinit = sub.add_parser(
+    def command(name, *, help, **kwargs):
+        descriptions[name] = help
+        kwargs.setdefault("description", help)
+        if name in NOTES:
+            kwargs["description"] += "\n" + NOTES[name]
+        kwargs.setdefault("formatter_class", argparse.RawDescriptionHelpFormatter)
+        if name in examples:
+            kwargs.setdefault("epilog", "Examples:\n  cppgraph " + examples[name])
+        return sub.add_parser(name, **kwargs)
+
+    pinit = command(
         "init",
         help="Initialize the project (.cppgraph/config.json)",
         description="Initialize a C/C++ project and write .cppgraph/config.json.",
         epilog=PATH_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    pinit.add_argument("--project", default=None, help="Source root; also the index scope (default: cwd)")
+    pinit.add_argument("-p", "--project", metavar="DIR", default=None, help="Source root; also the index scope (default: cwd)")
     pinit.add_argument("--compile-db", default=None, help=COMPILE_DB_HELP)
     pinit.add_argument("--keil", action="store_true", help="Generate the compile DB from a Keil .uvprojx")
     pinit.add_argument("--uvprojx", default=None, help="Specific Keil .uvprojx (with --keil)")
@@ -733,92 +788,101 @@ Run `cppgraph <subcommand> -h` for subcommand-specific options.""",
     pinit.add_argument("--index", action="store_true", help="Build the index after init")
     pinit.add_argument("--sample", default=None, help="Sample source for cppgraph check")
     pinit.add_argument("--exclude", action="append", default=[], help="Default exclude glob (repeatable)")
-    pinit.add_argument("--max-file-mb", type=float, default=None)
-    pinit.add_argument("--jobs", type=int, default=None)
+    pinit.add_argument("--max-file-mb", type=float, default=None, help="Maximum source size in MB")
+    _index_options(pinit)
+    pinit.add_argument("-j", "--jobs", type=int, default=None, help="Number of parallel parser workers")
     pinit.add_argument("--source-encoding", default=None, help="Source encoding, e.g. gbk/gb18030 (default: UTF-8/UTF-16 BOM)")
     pinit.add_argument("--extra-source", action="append", default=None, metavar="GLOB", help=EXTRA_SOURCE_HELP)
     pinit.set_defaults(func=cmd_init)
 
-    pun = sub.add_parser("uninit", help="Remove .cppgraph/ from a project")
-    pun.add_argument("path", nargs="?", default=None)
-    pun.add_argument("--project", default=None)
-    pun.add_argument("--yes", action="store_true")
+    pun = command("uninit", help="Remove .cppgraph/ from a project")
+    pun.add_argument("path", nargs="?", default=None, help="Project directory (default: current directory)")
+    pun.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
+    pun.add_argument("--yes", action="store_true", help="Skip the confirmation prompt")
     pun.set_defaults(func=cmd_uninit)
 
-    pi = sub.add_parser(
-        "index",
-        help="Build or update the index (reads .cppgraph/config.json)",
-        description="Build or update the C/C++ call-graph index.",
-        epilog=PATH_EPILOG,
+    pi = command(
+        "index", usage="cppgraph index [options]",
+        help="Build or update the index",
+        description=(
+            "Index changed C/C++ sources using .cppgraph/config.json.\n"
+            "Parse and Write count files separately. Long waits show a status every 10s.\n\n"
+            + MODES + "\nSee cppgraph help performance and cppgraph help recovery."
+        ),
+        epilog="""Examples:
+  cppgraph index --log
+  cppgraph index --jobs 4 --log logs/build.log
+  cppgraph index --mode standard --memory-limit 8G --timeout 600
+  cppgraph index --mode full
+  cppgraph index --target debug --compile-db build/debug
+  cppgraph index --quiet --log
+  cppgraph index --compile-db D:/proj/build/compile_commands.json""",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    pi.add_argument("--project", default=None, help="Source root; also the index scope (default: cwd / config)")
-    pi.add_argument("--compile-db", default=None, help=COMPILE_DB_HELP)
-    pi.add_argument("--db", default=None, help="cppgraph graph.db (SQLite index), not the compile database")
-    pi.add_argument("--jobs", type=int, default=None, help="Parser workers (default: config / CPU count, capped at 8)")
-    pi.add_argument("--force", action="store_true", help="Re-parse every translation unit")
-    pi.add_argument("--exclude", action="append", default=[], help="Additional glob to exclude (repeatable)")
-    pi.add_argument("--max-file-mb", type=float, default=None, help="Skip files larger than this (default: config / 2.0)")
-    pi.add_argument("--source-encoding", default=None, help="Source encoding, e.g. gbk/gb18030 (default: config or UTF-8)")
-    pi.add_argument("--extra-source", action="append", default=None, metavar="GLOB", help=EXTRA_SOURCE_HELP)
-    pi.add_argument("--quiet", action="store_true")
+    output = pi.add_argument_group("Progress and logs")
+    output.add_argument("--log", nargs="?", const="", metavar="FILE",
+                        help="Append timestamped UTF-8 logs, file paths and diagnostics "
+                             "(default: PROJECT/.cppgraph/index.log). Relative paths use the current directory.")
+    output.add_argument("-q", "--quiet", action="store_true",
+                        help="Print only the final summary. File logging stays enabled when requested.")
+    run = pi.add_argument_group("Indexing")
+    run.add_argument("-j", "--jobs", type=int, metavar="N",
+                     help="Parallel parsers (default: config or up to 8 CPUs)")
+    _index_options(run)
+    run.add_argument("--force", action="store_true", help="Re-parse every translation unit")
+    run.add_argument("--max-file-mb", type=float, metavar="MB",
+                     help="Skip larger source files (default: config or 2 MB)")
+    run.add_argument("--source-encoding", metavar="ENC",
+                     help="Source encoding, e.g. gbk or gb18030")
+    paths = pi.add_argument_group("Project and files")
+    paths.add_argument("-p", "--project", metavar="DIR", help="Source root (default: detected project)")
+    paths.add_argument("--compile-db", metavar="PATH", help=COMPILE_DB_HELP)
+    _target_options(paths)
+    paths.add_argument("--db", metavar="FILE",
+                       help="SQLite graph index, not the compile database")
+    paths.add_argument("--exclude", action="append", default=[], metavar="GLOB",
+                       help="Exclude matching files (repeatable, overrides configured patterns)")
+    paths.add_argument("--extra-source", action="append", metavar="GLOB", help=EXTRA_SOURCE_HELP)
     pi.set_defaults(func=cmd_index)
 
-    psync = sub.add_parser("sync", help="Sync changes since the last index (alias of incremental index)")
-    psync.add_argument("--project", default=None)
-    psync.add_argument("--compile-db", default=None, help=COMPILE_DB_HELP)
-    psync.add_argument("--db", default=None, help="cppgraph graph.db (SQLite index), not the compile database")
-    psync.add_argument("--jobs", type=int, default=None)
-    psync.add_argument("--exclude", action="append", default=[])
-    psync.add_argument("--max-file-mb", type=float, default=None)
-    psync.add_argument("--source-encoding", default=None)
-    psync.add_argument("--extra-source", action="append", default=None, metavar="GLOB", help=EXTRA_SOURCE_HELP)
-    psync.add_argument("--quiet", action="store_true")
-    psync.set_defaults(func=cmd_index, force=False)
-
-    pcheck = sub.add_parser("check", help="Check environment, config, and index status")
-    pcheck.add_argument("--project", default=None)
-    pcheck.add_argument("--sample", default=None)
+    pcheck = command("check", help="Check environment, config, and index status")
+    pcheck.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
+    pcheck.add_argument("--sample", default=None, help="Source file to test parsing")
     pcheck.add_argument("--compile-db", default=None, help=COMPILE_DB_HELP)
-    pcheck.add_argument("--python", default=None)
-    pcheck.add_argument("--db", default=None)
+    pcheck.add_argument("--python", default=None, help="Python executable for client configuration")
+    pcheck.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
     pcheck.set_defaults(func=cmd_check)
 
-    ps = sub.add_parser("status", help="Show index health and pending files")
-    ps.add_argument("--project", default=None)
-    ps.add_argument("--db", default=None)
+    ps = command("status", help="Show index health and pending files")
+    ps.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
+    ps.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
+    _report_options(ps, "status")
     ps.set_defaults(func=cmd_status)
 
-    pfl = sub.add_parser("files", help="List indexed files")
-    pfl.add_argument("--limit", type=int, default=200, help="0 = all")
-    pfl.add_argument("--project", default=None)
-    pfl.add_argument("--db", default=None)
+    pfl = command("files", help="List indexed files")
+    pfl.add_argument("-n", "--limit", metavar="N", type=int, default=200, help="0 = all")
+    pfl.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
+    pfl.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
     pfl.set_defaults(func=cmd_files)
 
-    pq = sub.add_parser("search", help="Search symbols by name")
-    pq.add_argument("query")
-    pq.add_argument("--limit", type=int, default=15)
-    pq.add_argument("--project", default=None)
-    pq.add_argument("--db", default=None)
+    pq = command("search", help="Search symbols by name")
+    pq.add_argument("query", help="Symbol or search text")
+    pq.add_argument("-n", "--limit", metavar="N", type=int, default=15, help="Maximum results (default: %(default)s)")
+    pq.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
+    pq.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
     pq.set_defaults(func=lambda a: _with_query(a, lambda q: q.search(a.query, a.limit)))
 
-    pqy = sub.add_parser("query", help="Search for symbols (alias of search)")
-    pqy.add_argument("query")
-    pqy.add_argument("--limit", type=int, default=15)
-    pqy.add_argument("--project", default=None)
-    pqy.add_argument("--db", default=None)
-    pqy.set_defaults(func=lambda a: _with_query(a, lambda q: q.search(a.query, a.limit)))
-
-    pn = sub.add_parser("node", help="Show a symbol, or a file with line numbers + dependents")
-    pn.add_argument("symbol", nargs="?", default=None)
+    pn = command("show", help="Show a symbol, or a file with line numbers + dependents")
+    pn.add_argument("symbol", nargs="?", default=None, help='Symbol name, e.g. main, "struct Item" or "typedef Item"')
     pn.add_argument("--file", default=None, help="Read a project file instead of a symbol")
-    pn.add_argument("--start", type=int, default=None)
-    pn.add_argument("--end", type=int, default=None)
-    pn.add_argument("--project", default=None)
-    pn.add_argument("--db", default=None)
+    pn.add_argument("--start", type=int, default=None, help="First source line (1-based)")
+    pn.add_argument("--end", type=int, default=None, help="Last source line, inclusive")
+    pn.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
+    pn.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
+    _report_options(pn, "node")
     pn.set_defaults(func=cmd_node)
 
-    pdf = sub.add_parser(
+    pdf = command(
         "dataflow",
         help="Trace a variable's static declare/init/read/write chain",
         description=(
@@ -829,6 +893,7 @@ Run `cppgraph <subcommand> -h` for subcommand-specific options.""",
             "are approximate or unresolved."
         ),
         epilog="""Examples:
+  cppgraph index --mode full
   cppgraph dataflow local --function bump --depth 2
   cppgraph dataflow A::x --depth 3
   cppgraph dataflow g_total --depth 2
@@ -836,171 +901,173 @@ Run `cppgraph <subcommand> -h` for subcommand-specific options.""",
 """,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    pdf.add_argument("variable")
+    _report_options(pdf, "dataflow")
+    pdf.add_argument("variable", nargs="?", help="Variable or field name")
     pdf.add_argument("--function", default=None, help="Disambiguate a local/parameter by owner function")
-    pdf.add_argument("--depth", type=int, default=1, help="Flow hops to follow upstream/downstream (0 = timeline only)")
-    pdf.add_argument("--limit", type=int, default=50, help="Max timeline/flow entries (0 = all)")
-    pdf.add_argument("--project", default=None)
-    pdf.add_argument("--db", default=None)
+    pdf.add_argument("-d", "--depth", metavar="N", type=int, default=1, help="Flow hops to follow upstream/downstream (0 = timeline only)")
+    pdf.add_argument("-n", "--limit", metavar="N", type=int, default=50, help="Max timeline/flow entries (0 = all)")
+    pdf.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
+    pdf.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
     pdf.set_defaults(func=cmd_dataflow)
 
     for name, help_text in (("callers", "Who calls a symbol"), ("callees", "What a symbol calls")):
-        sp = sub.add_parser(name, help=help_text)
-        sp.add_argument("symbol")
-        sp.add_argument("--depth", type=int, default=1)
-        sp.add_argument("--limit", type=int, default=25)
-        sp.add_argument("--project", default=None)
-        sp.add_argument("--db", default=None)
+        sp = command(name, help=help_text)
+        sp.add_argument("symbol", help="Symbol name, e.g. main or Motor::start")
+        sp.add_argument("-d", "--depth", metavar="N", type=int, default=1, help="Number of hops (default: %(default)s)")
+        sp.add_argument("-n", "--limit", metavar="N", type=int, default=25, help="Maximum results (default: %(default)s)")
+        sp.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
+        sp.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
+        _report_options(sp, name)
         if name == "callers":
-            sp.set_defaults(func=lambda a: _with_query(a, lambda q: q.callers(a.symbol, a.depth, a.limit)))
+            sp.set_defaults(func=lambda a: _with_query(a, lambda q: q.callers(a.symbol, a.depth, a.limit, **options("callers", vars(a)))))
         else:
-            sp.set_defaults(func=lambda a: _with_query(a, lambda q: q.callees(a.symbol, a.depth, a.limit)))
+            sp.set_defaults(func=lambda a: _with_query(a, lambda q: q.callees(a.symbol, a.depth, a.limit, **options("callees", vars(a)))))
 
-    pt = sub.add_parser("tree", help="Compact call tree")
-    pt.add_argument("symbol")
-    pt.add_argument("--direction", choices=["callees", "callers"], default="callees")
-    pt.add_argument("--depth", type=int, default=3)
-    pt.add_argument("--max-nodes", type=int, default=120)
-    pt.add_argument("--max-children", type=int, default=25)
-    pt.add_argument("--project", default=None)
-    pt.add_argument("--db", default=None)
+    pt = command("tree", help="Compact call tree")
+    pt.add_argument("symbol", help="Symbol name, e.g. main or Motor::start")
+    pt.add_argument("--direction", choices=["callees", "callers"], default="callees", help="Follow callers or callees (default: %(default)s)")
+    pt.add_argument("-d", "--depth", metavar="N", type=int, default=3, help="Number of hops (default: %(default)s)")
+    pt.add_argument("--max-nodes", type=int, default=120, help="Maximum total nodes (default: %(default)s)")
+    pt.add_argument("--max-children", type=int, default=25, help="Children per node (default: %(default)s)")
+    pt.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
+    pt.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
+    _report_options(pt, "call_tree")
     pt.set_defaults(
         func=lambda a: _with_query(
             a,
             lambda q: q.call_tree(
-                a.symbol, a.direction, a.depth, a.max_nodes, a.max_children
+                a.symbol, a.direction, a.depth, a.max_nodes, a.max_children, **options("call_tree", vars(a))
             ),
         )
     )
 
-    pp = sub.add_parser("path", help="Shortest call paths between two symbols")
-    pp.add_argument("from_symbol", metavar="FROM")
-    pp.add_argument("to_symbol", metavar="TO")
-    pp.add_argument("--max-paths", type=int, default=3)
-    pp.add_argument("--max-depth", type=int, default=8)
-    pp.add_argument("--project", default=None)
-    pp.add_argument("--db", default=None)
+    pp = command("path", help="Shortest call paths between two symbols")
+    pp.add_argument("from_symbol", metavar="FROM", help="Starting function (caller)")
+    pp.add_argument("to_symbol", metavar="TO", help="Destination function (callee)")
+    pp.add_argument("--max-paths", type=int, default=3, help="Maximum paths to return (default: %(default)s)")
+    pp.add_argument("--max-depth", type=int, default=8, help="Maximum call depth (default: %(default)s)")
+    pp.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
+    pp.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
     pp.set_defaults(
         func=lambda a: _with_query(
             a, lambda q: q.path(a.from_symbol, a.to_symbol, a.max_paths, a.max_depth)
         )
     )
 
-    pim = sub.add_parser("impact", help="Impact of changing a symbol")
-    pim.add_argument("symbol")
-    pim.add_argument("--depth", type=int, default=2)
-    pim.add_argument("--limit", type=int, default=30)
-    pim.add_argument("--project", default=None)
-    pim.add_argument("--db", default=None)
+    pim = command("impact", help="Impact of changing a symbol")
+    pim.add_argument("symbol", help="Symbol name, e.g. main or Motor::start")
+    pim.add_argument("-d", "--depth", metavar="N", type=int, default=2, help="Number of hops (default: %(default)s)")
+    pim.add_argument("-n", "--limit", metavar="N", type=int, default=30, help="Maximum results (default: %(default)s)")
+    pim.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
+    pim.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
     pim.set_defaults(func=lambda a: _with_query(a, lambda q: q.impact(a.symbol, a.depth, a.limit)))
 
-    pimpl = sub.add_parser("implementations", help="List derived/implementing types or method overrides")
-    pimpl.add_argument("symbol")
-    pimpl.add_argument("--project", default=None)
-    pimpl.add_argument("--db", default=None)
+    pimpl = command("implementations", help="List derived/implementing types or method overrides")
+    pimpl.add_argument("symbol", help="Symbol name, e.g. main or Motor::start")
+    pimpl.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
+    pimpl.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
     pimpl.set_defaults(func=lambda a: _with_query(a, lambda q: q.implementations(a.symbol)))
 
-    paf = sub.add_parser("affected", help="Find tests/dependents affected by changed files")
-    paf.add_argument("files", nargs="*", default=[])
-    paf.add_argument("--tests-only", action="store_true")
-    paf.add_argument("--project", default=None)
-    paf.add_argument("--db", default=None)
+    paf = command("affected", help="Find tests/dependents affected by changed files")
+    paf.add_argument("files", nargs="*", default=[], help="Changed files (default: detect changes)")
+    paf.add_argument("--tests-only", action="store_true", help="Only show affected test files")
+    paf.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
+    paf.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
     paf.set_defaults(func=lambda a: _with_query(a, lambda q: q.affected(a.files or None, a.tests_only)))
 
-    pcy = sub.add_parser("cycles", help="List circular #include chains (exit 1 if any)")
-    pcy.add_argument("--limit", type=int, default=50)
-    pcy.add_argument("--project", default=None)
-    pcy.add_argument("--db", default=None)
+    pcy = command("cycles", help="List circular #include chains (exit 1 if any)")
+    pcy.add_argument("-n", "--limit", metavar="N", type=int, default=50, help="Maximum results (default: %(default)s)")
+    pcy.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
+    pcy.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
     pcy.set_defaults(func=cmd_cycles)
 
-    pu = sub.add_parser("unresolved", help="List calls whose target could not be resolved")
-    pu.add_argument("--limit", type=int, default=100, help="0 = all")
+    pu = command("unresolved", help="Audit unresolved calls by category and inspect indirect targets")
+    pu.add_argument("-n", "--limit", metavar="N", type=int, default=100, help="0 = all")
     pu.add_argument("--tu", default=None, help="Filter by translation unit")
     pu.add_argument("--file", default=None, help="Filter by call-site file")
-    pu.add_argument("--project", default=None)
-    pu.add_argument("--db", default=None)
+    pu.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
+    pu.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
+    _report_options(pu, "unresolved")
     pu.set_defaults(
         func=lambda a: _with_query(
-            a, lambda q: q.unresolved(a.limit, a.tu, a.file)
+            a, lambda q: q.unresolved(a.limit, a.tu, a.file, **options("unresolved", vars(a)))
         )
     )
 
-    pc = sub.add_parser("context", help="Token-budgeted context for a task")
-    pc.add_argument("query")
-    pc.add_argument("--max-files", type=int, default=6)
-    pc.add_argument("--max-tokens", type=int, default=12000)
-    pc.add_argument("--project", default=None)
-    pc.add_argument("--db", default=None)
+    pd = command("diagnostics", help="Inspect compiler diagnostics by file, function or TU")
+    _report_options(pd, "diagnostics")
+    pd.add_argument("-p", "--project", metavar="DIR", help="Project root directory")
+    pd.add_argument("--db", help="SQLite index file")
+    pd.add_argument("-n", "--limit", type=int, default=50, help="Maximum records (0 = all)")
+    pd.set_defaults(func=lambda a: _with_query(
+        a, lambda q: q.diagnostics(limit=a.limit, **options("diagnostics", vars(a)))))
+
+    pc = command("context", help="Token-budgeted context for a task")
+    pc.add_argument("query", nargs="+", help="Symbol or search text")
+    pc.add_argument("--max-files", type=int, default=6, help="Maximum source files (default: %(default)s)")
+    pc.add_argument("--max-tokens", type=int, default=12000, help="Approximate token budget (default: %(default)s)")
+    pc.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
+    pc.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
     pc.set_defaults(
-        func=lambda a: _with_query(a, lambda q: q.context(a.query, a.max_files, a.max_tokens))
+        func=lambda a: _with_query(a, lambda q: q.context(" ".join(a.query), a.max_files, a.max_tokens))
     )
 
-    pex = sub.add_parser("explore", help="Explore an area: source + call paths (alias of context)")
-    pex.add_argument("query", nargs="+")
-    pex.add_argument("--max-files", type=int, default=6)
-    pex.add_argument("--max-tokens", type=int, default=12000)
-    pex.add_argument("--project", default=None)
-    pex.add_argument("--db", default=None)
-    pex.set_defaults(
-        func=lambda a: _with_query(
-            a, lambda q: q.context(" ".join(a.query), a.max_files, a.max_tokens)
-        )
-    )
-
-    pm = sub.add_parser("mcp", help="Run the MCP stdio server")
-    pm.add_argument("--db", default=None)
-    pm.add_argument("--project", default=None)
+    pm = command("mcp", help="Run the MCP stdio server")
+    pm.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
+    pm.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
     pm.set_defaults(func=cmd_mcp)
 
-    pw = sub.add_parser("watch", help="Re-index on a polling interval")
-    pw.add_argument("--project", default=".")
+    pw = command("watch", help="Re-index on a polling interval")
+    _index_options(pw)
+    _target_options(pw)
+    pw.add_argument("-p", "--project", metavar="DIR", default=".", help="Project root directory")
     pw.add_argument("--compile-db", default=None, help=COMPILE_DB_HELP)
-    pw.add_argument("--db", default=None)
-    pw.add_argument("--jobs", type=int, default=None)
-    pw.add_argument("--exclude", action="append", default=[])
-    pw.add_argument("--max-file-mb", type=float, default=2.0)
-    pw.add_argument("--source-encoding", default=None)
+    pw.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
+    pw.add_argument("-j", "--jobs", type=int, default=None, help="Number of parallel parser workers")
+    pw.add_argument("--exclude", action="append", default=[], help="Exclude files matching this glob (repeatable)")
+    pw.add_argument("--max-file-mb", type=float, default=2.0, help="Maximum source size in MB")
+    pw.add_argument("--source-encoding", default=None, help="Source encoding, e.g. gb18030")
     pw.add_argument("--extra-source", action="append", default=None, metavar="GLOB", help=EXTRA_SOURCE_HELP)
-    pw.add_argument("--interval", type=float, default=5.0)
+    pw.add_argument("--interval", type=float, default=5.0, help="Seconds between checks (default: %(default)s)")
     pw.set_defaults(func=cmd_watch)
 
-    pk = sub.add_parser("keil", help="Generate compile_commands.json from a Keil .uvprojx")
-    pk.add_argument("--project", default=".")
-    pk.add_argument("--uvprojx", default=None)
+    pk = command("keil", help="Generate compile_commands.json from a Keil .uvprojx")
+    pk.add_argument("-p", "--project", metavar="DIR", default=".", help="Project root directory")
+    pk.add_argument("--uvprojx", default=None, help="Path to the Keil project file")
     pk.add_argument("--target", default=None, help="Keil target name (default: first target with sources)")
     pk.add_argument("--out", default=None, help="Output JSON (default: <project>/.cppgraph/compile_commands.json)")
     pk.add_argument("--print", action="store_true", help="Print JSON instead of writing a file")
     pk.set_defaults(func=cmd_keil)
 
-    pd = sub.add_parser("doctor", help="Check Python/libclang/decryption and print client configs")
-    pd.add_argument("--project", default=".")
+    pd = command("doctor", help="Check Python/libclang/decryption and print client configs")
+    pd.add_argument("-p", "--project", metavar="DIR", default=".", help="Project root directory")
     pd.add_argument("--sample", default=None, help="A source file to read and parse")
     pd.add_argument("--compile-db", default=None, help=COMPILE_DB_HELP)
     pd.add_argument("--python", default=None, help="Python executable to put in client configs")
     pd.add_argument("--db", default=None, help="Index path used in the printed MCP/client configs")
     pd.set_defaults(func=cmd_doctor)
 
-    pin = sub.add_parser("install", help="Register the MCP server with Claude/Codex/DSH")
-    pin.add_argument("--client", choices=["claude", "codex", "dsh", "all", "print"], default="all")
-    pin.add_argument("--project", default=None)
-    pin.add_argument("--python", default=None)
-    pin.add_argument("--db", default=None)
+    pin = command("install", help="Register the MCP server with Claude/Codex/DSH")
+    pin.add_argument("--client", choices=["claude", "codex", "dsh", "all", "print"], default="all", help="MCP client (default: %(default)s)")
+    pin.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
+    pin.add_argument("--python", default=None, help="Python executable for client configuration")
+    pin.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
     pin.add_argument("--print", action="store_true", help="Only print the configuration")
     pin.set_defaults(func=cmd_install)
 
-    puni = sub.add_parser("uninstall", help="Remove cppgraph MCP config from Claude/Codex/DSH")
-    puni.add_argument("--client", choices=["claude", "codex", "dsh", "all"], default="all")
-    puni.add_argument("--scope", choices=["all", "project", "local", "user"], default="all")
-    puni.add_argument("--project", default=None)
-    puni.add_argument("--yes", action="store_true")
+    puni = command("uninstall", help="Remove cppgraph MCP config from Claude/Codex/DSH")
+    puni.add_argument("--client", choices=["claude", "codex", "dsh", "all"], default="all", help="MCP client (default: %(default)s)")
+    puni.add_argument("--scope", choices=["all", "project", "local", "user"], default="all", help="Configuration scope (default: %(default)s)")
+    puni.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
+    puni.add_argument("--yes", action="store_true", help="Skip the confirmation prompt")
     puni.set_defaults(func=cmd_uninstall)
 
-    pagent = sub.add_parser(
+    pagent = command(
         "agent", help="Configure MCP clients (interactive menu by default)"
     )
     mode = pagent.add_mutually_exclusive_group()
-    mode.add_argument("--local", dest="scope", action="store_const", const="local")
-    mode.add_argument("--global", dest="scope", action="store_const", const="global")
+    mode.add_argument("--local", dest="scope", action="store_const", const="local", help="Configure this project (default)")
+    mode.add_argument("--global", dest="scope", action="store_const", const="global", help="Configure the current user")
     pagent.set_defaults(scope="local")
     pagent.add_argument(
         "--client",
@@ -1008,15 +1075,15 @@ Run `cppgraph <subcommand> -h` for subcommand-specific options.""",
         default=None,
         help="Client to configure; omit for an interactive menu",
     )
-    pagent.add_argument("--project", default=None)
-    pagent.add_argument("--python", default=None)
-    pagent.add_argument("--db", default=None)
+    pagent.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
+    pagent.add_argument("--python", default=None, help="Python executable for client configuration")
+    pagent.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
     pagent.add_argument("--print", action="store_true", help="Only print the configuration")
     pagent.set_defaults(func=cmd_agent)
 
-    pex = sub.add_parser(
-        "extra",
-        help="Manage supplemental source sets (files not in the main compile DB)",
+    pex = command(
+        "sources",
+        help="Manage additional source files (add, list, remove)",
         description=(
             "Manage supplemental source sets: files not covered by the main "
             "compile_commands.json.\n\n"
@@ -1024,10 +1091,10 @@ Run `cppgraph <subcommand> -h` for subcommand-specific options.""",
             "template -> nearest main TU."
         ),
         epilog="""Examples:
-  cppgraph extra add --name foo --source-dir libs/foo/src --include libs/foo/include
-  cppgraph extra add --name ext --source-dir D:/ext/src --allow-external --compile-db D:/ext/build/compile_commands.json
-  cppgraph extra list
-  cppgraph extra remove foo
+  cppgraph sources add --name foo --source-dir libs/foo/src --include libs/foo/include
+  cppgraph sources add --name ext --source-dir D:/ext/src --allow-external --compile-db D:/ext/build/compile_commands.json
+  cppgraph sources list
+  cppgraph sources remove foo
   cppgraph index
 """,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1042,14 +1109,14 @@ Run `cppgraph <subcommand> -h` for subcommand-specific options.""",
             "are include paths; headers are parsed through source TUs."
         ),
         epilog="""Examples:
-  cppgraph extra add --name foo --source-dir libs/foo/src --include libs/foo/include
-  cppgraph extra add --name ext --source-dir D:/ext/src --allow-external --compile-db D:/ext/build/compile_commands.json
-  cppgraph extra add --name gen --glob "generated/**/*.c" --compiler arm-none-eabi-gcc --target arm-none-eabi
+  cppgraph sources add --name foo --source-dir libs/foo/src --include libs/foo/include
+  cppgraph sources add --name ext --source-dir D:/ext/src --allow-external --compile-db D:/ext/build/compile_commands.json
+  cppgraph sources add --name gen --glob "generated/**/*.c" --compiler arm-none-eabi-gcc --target arm-none-eabi
 """,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    pea.add_argument("--name", default=None)
-    pea.add_argument("--project", default=None)
+    pea.add_argument("--name", default=None, help="Source set name")
+    pea.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
     pea.add_argument("--source-dir", action="append", default=[], metavar="DIR",
                      help="Source directory; recursive. Repeatable.")
     pea.add_argument("--glob", action="append", default=[], metavar="GLOB",
@@ -1060,10 +1127,10 @@ Run `cppgraph <subcommand> -h` for subcommand-specific options.""",
                      help="Macro for this source set. Repeatable.")
     pea.add_argument("--define-file", action="append", default=[], metavar="FILE",
                      help="Macro file (text/JSON/simple #define). Repeatable.")
-    pea.add_argument("--undefine", action="append", default=[], metavar="NAME")
+    pea.add_argument("--undefine", action="append", default=[], metavar="NAME", help="Remove a macro definition (repeatable)")
     pea.add_argument("--preinclude", action="append", default=[], metavar="FILE",
                      help="Force-include header (-include). Repeatable.")
-    pea.add_argument("--exclude", action="append", default=[], metavar="GLOB")
+    pea.add_argument("--exclude", action="append", default=[], metavar="GLOB", help="Exclude files matching this glob (repeatable)")
     pea.add_argument("--compile-db", default=None, metavar="FILE",
                      help="Exact external compile_commands.json; not generated from source.")
     pea.add_argument("--compiler", default=None,
@@ -1081,24 +1148,64 @@ Run `cppgraph <subcommand> -h` for subcommand-specific options.""",
     pea.set_defaults(func=cmd_extra_add)
 
     pel = exsub.add_parser("list", help="List supplemental source sets")
-    pel.add_argument("--project", default=None)
+    pel.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
     pel.set_defaults(func=cmd_extra_list)
 
     per = exsub.add_parser("remove", help="Remove a supplemental source set")
-    per.add_argument("name_or_index")
-    per.add_argument("--project", default=None)
+    per.add_argument("name_or_index", help="Source set name or index from cppgraph sources list")
+    per.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
     per.set_defaults(func=cmd_extra_remove)
 
-    pver = sub.add_parser("version", help="Print the installed cppgraph version")
+    pver = command("version", help="Print the installed cppgraph version")
     pver.set_defaults(func=cmd_version)
 
+    for name in ("index search show callers callees tree path impact implementations affected cycles "
+                 "context unresolved diagnostics files status dataflow mcp watch").split():
+        sub.choices[name].add_argument("--target", dest="build_target", metavar="NAME",
+                                       help="Use a separate named build index (first index requires --compile-db)")
+
+    lines = ["subcommands:"]
+    for title, names in GROUPS.items():
+        lines.append(f"\n{title}:")
+        lines.extend(f"  {key:17} {descriptions[key]}" for key in names.split())
+    lines.extend(["", "Examples:", "  cppgraph path main send_data",
+                  "  cppgraph index --mode full", "  cppgraph dataflow local --function bump",
+                  "  cppgraph sources add --name foo --source-dir libs/foo/src"])
+    lines.extend(["", "Help topics:", "  cppgraph help modes             Choose an index mode",
+                  "  cppgraph help performance       Jobs, memory, timeouts and logging",
+                  "  cppgraph help recovery          Incremental updates and checkpoints",
+                  "  cppgraph help troubleshooting   Diagnose missing or partial results",
+                  "  cppgraph help --cn              中文帮助，例如 cppgraph help index --cn"])
+    p.epilog = "\n".join(lines)
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
+    argv = sys.argv[1:] if argv is None else argv
+    if not argv:
+        parser.print_help()
+        return 0
+    if argv[:1] == ["help"]:
+        language = "cn" if "--cn" in argv[1:] else "en"
+        topic = " ".join(a for a in argv[1:] if a != "--cn") or "overview"
+        if language == "cn" or topic in GUIDES or topic == "overview":
+            try:
+                print(help_page(parser, topic, language))
+            except ValueError as exc:
+                parser.error(str(exc))
+            parser.exit()
+        argv = [*argv[1:], "--help"]
     args = parser.parse_args(argv)
     try:
+        target = getattr(args, "build_target", None)
+        if target is not None:
+            if args.db or not re.fullmatch(r"[\w-][\w.-]{0,79}", target):
+                raise ValueError("Use --target NAME without --db (letters, numbers, dots, _ or -)")
+            root = os.path.abspath(args.project) if args.project else find_project_root()
+            args.db = str(Path(root) / ".cppgraph" / "targets" / ("graph-" + target + ".db"))
+            if args.command != "index" and not Path(args.db).is_file():
+                raise ValueError(f"No index for target {target}. Run cppgraph index --target {target} --compile-db PATH")
         return int(args.func(args) or 0)
     except KeyboardInterrupt:
         return 130

@@ -1,25 +1,29 @@
 from __future__ import annotations
 
+import fnmatch
 import hashlib
+import json
+import math
+import re
 import os
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor
-from dataclasses import asdict
+from pathlib import Path
 from typing import Any
 
-from . import extract
-from .compdb import CompileEntry, find_compile_db, load_compile_db, select_entries
+from .compdb import CompileEntry, compile_profile, find_compile_db, load_compile_db, select_entries
 from .extra_sources import normalize_source_sets, source_set_roots, synthesize_entries
 from .config import (
+    DEFAULT_BUDGET,
     EXTRACTION_VERSION,
-    app_dir,
     default_db_path,
     ensure_app_dir,
     libclang_version,
     setup_libclang,
 )
-from .store import Store
+from .progress import IndexProgress
+from .store import Store, summarize_diagnostics
+from .stream import memory, stream
 
 
 def _sha256_file(path: str) -> str:
@@ -46,6 +50,7 @@ def _load_entries(
     excludes: list[str],
     source_sets: list[dict[str, Any]] | None = None,
     global_macros: dict[str, Any] | None = None,
+    *, output_glob=None, gcc_driver=None, strict_target=False,
 ) -> tuple[list[CompileEntry], list[str], list[str]]:
     dbs: list[str] = []
     if isinstance(compile_db, (list, tuple)):
@@ -60,21 +65,36 @@ def _load_entries(
     real: list[CompileEntry] = []
     for db in dbs:
         try:
-            entries = load_compile_db(db, strict=True)
+            entries = load_compile_db(db, strict=True, infer_system=not gcc_driver)
+            if output_glob:
+                entries = [e for e in entries if e.output and
+                           fnmatch.fnmatch(e.output, output_glob.replace("\\", "/"))]
             selected = select_entries(entries, project, excludes)
             if not selected:
                 warnings.append(f"no translation units selected from {db}")
+            warnings.extend(dict.fromkeys(w for entry in selected for w in entry.warnings))
             real.extend(selected)
         except Exception as exc:
             raise RuntimeError(f"cannot read compile DB {db}: {exc}") from exc
     deduped: list[CompileEntry] = []
     seen: set[str] = set()
+    configs = {}
     for e in real:
         key = os.path.normcase(os.path.normpath(e.file))
         if key not in seen:
             seen.add(key)
+            configs[key] = e.args_digest
             deduped.append(e)
+        elif configs[key] != e.args_digest:
+            warnings.append(f"multiple compile configurations for {e.file}, using first")
     real = deduped
+    if (strict_target or output_glob) and not real:
+        raise ValueError("No translation units selected for this target. Check --compile-db and --output-glob.")
+    if strict_target and any(w.startswith("multiple compile configurations") for w in warnings):
+        raise ValueError("Conflicting compile configurations in target. Use --output-glob or separate databases.")
+    if gcc_driver:
+        from .toolchain import align_gcc
+        align_gcc(real, gcc_driver)
 
     specs = normalize_source_sets(source_sets or [], project)
     extra, extra_warnings = synthesize_entries(
@@ -101,29 +121,6 @@ def _load_entries(
     return merged, extra_roots, warnings
 
 
-def _run_tasks(
-    tasks: list[dict[str, Any]],
-    project: str,
-    excludes: list[str],
-    max_file_mb: float,
-    jobs: int,
-    libclang_path: str,
-    extra_roots: list[str] | None = None,
-) -> list[dict[str, Any]]:
-    if jobs <= 1 or len(tasks) <= 1:
-        extract.init_worker(libclang_path, project, excludes, max_file_mb, extra_roots)
-        return [extract.parse_and_extract(t) for t in tasks]
-    results: list[dict[str, Any]] = []
-    with ProcessPoolExecutor(
-        max_workers=jobs,
-        initializer=extract.init_worker,
-        initargs=(libclang_path, project, excludes, max_file_mb, extra_roots),
-    ) as ex:
-        for res in ex.map(extract.parse_and_extract, tasks, chunksize=1):
-            results.append(res)
-    return results
-
-
 def index_project(
     project: str,
     compile_db: str | list[str] | None = None,
@@ -136,48 +133,119 @@ def index_project(
     source_sets: list[dict[str, Any]] | None = None,
     global_macros: dict[str, Any] | None = None,
     quiet: bool = False,
+    log_path: str | None = None,
+    mode: str | None = "full",
+    memory_limit: int = DEFAULT_BUDGET,
+    timeout: float = 0,
+    build_target: str | None = None,
+    output_glob: str | None = None,
+    gcc_driver: str | None = None,
 ) -> dict[str, Any]:
     project = os.path.abspath(project)
     if not os.path.isdir(project):
         raise RuntimeError(f"project directory not found: {project}")
+    if build_target is not None:
+        if not re.fullmatch(r"[\w-][\w.-]{0,79}", build_target):
+            raise ValueError("Invalid build target name")
+        db_path = db_path or str(Path(project) / ".cppgraph" / "targets" / ("graph-" + build_target + ".db"))
     db_path = os.path.abspath(db_path or default_db_path(project))
     excludes = list(excludes or [])
     source_encoding = str(source_encoding or "").strip().lower()
     ensure_app_dir(project)
+    log = Path(log_path).absolute() if log_path else None
+    if log and log.resolve() == Path(db_path).resolve():
+        raise ValueError("Log file and index must have different paths")
+    with IndexProgress(quiet, log) as progress:
+        if log:
+            progress.message(f"Log: {log}")
+        return _index_project(
+            project, compile_db, db_path, jobs, force, excludes, max_file_mb,
+            source_encoding, source_sets, global_macros, progress, mode, memory_limit, timeout,
+            build_target, output_glob, gcc_driver,
+        )
+
+
+def _index_project(
+    project: str,
+    compile_db: str | list[str] | None,
+    db_path: str,
+    jobs: int | None,
+    force: bool,
+    excludes: list[str],
+    max_file_mb: float,
+    source_encoding: str,
+    source_sets: list[dict[str, Any]] | None,
+    global_macros: dict[str, Any] | None,
+    progress: IndexProgress,
+    mode: str | None,
+    memory_limit: int,
+    timeout: float,
+    build_target, output_glob, gcc_driver,
+) -> dict[str, Any]:
+    progress.stage(f"Loading libclang for {project}")
     libclang_path = setup_libclang()
     libclang_ver = libclang_version()
-    started = time.time()
 
+    progress.stage("Reading compilation database and source sets")
     entries, extra_roots, entry_warnings = _load_entries(
-        project, compile_db, excludes, source_sets, global_macros
+        project, compile_db, excludes, source_sets, global_macros,
+        output_glob=output_glob, gcc_driver=gcc_driver, strict_target=bool(build_target)
     )
-    if not quiet:
-        for warning in entry_warnings[:10]:
-            print(f"  warning: {warning}", file=sys.stderr)
+    profiles = {e.file: compile_profile(e) for e in entries}
+    for flag, path in sorted({pair for profile in profiles.values() for pair in profile["paths"]}):
+        if path and not os.path.exists(path):
+            entry_warnings.append(f"missing compile path {flag} {path}")
+    environment = [libclang_ver, libclang_path, *(os.getenv(name) for name in
+                   ("INCLUDE", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "SDKROOT"))]
+    fingerprint = hashlib.sha256(json.dumps(environment, default=str).encode()).hexdigest()
+    for i, warning in enumerate(entry_warnings):
+        progress.message(f"  warning: {warning}", console=i < 10)
     entry_by_file = {os.path.normpath(e.file): e for e in entries}
     jobs = jobs or min(max(1, os.cpu_count() or 4), 8)
 
+    progress.stage(f"Opening SQLite index: {db_path}")
     store = Store(db_path, create=True)
     try:
+        store.con.execute("BEGIN IMMEDIATE")
+        if store.meta_get("indexed_at") and store.meta_get("build_target", "") != (build_target or ""):
+            raise ValueError("Index belongs to a different build target")
+        if build_target:
+            store.meta_set("build_target", build_target)
+            store.meta_set("target_inputs", json.dumps({
+                "compile_db": compile_db, "output_glob": output_glob, "gcc_driver": gcc_driver,
+                "source_encoding": source_encoding
+            }))
+        progress.stage("Checking files and dependencies")
+        resume = not force
+        old_mode = store.meta_get("mode")
+        if old_mode is None and store.meta_get("indexed_at"):
+            old_mode = "full"
+        mode = mode or old_mode or "standard"
+        if (mode not in {"basic", "standard", "full"} or not math.isfinite(timeout)
+                or timeout < 0 or memory_limit <= 0 or jobs < 1):
+            raise ValueError("invalid mode, jobs, memory limit or timeout")
+        if old_mode and mode != old_mode:
+            progress.message(f"Index mode changed ({old_mode} -> {mode}), rebuilding")
+            force = True
+        scope = json.dumps([sorted(excludes), sorted(extra_roots), float(max_file_mb)])
+        old_scope = store.meta_get("extraction_scope")
+        if old_scope is not None and old_scope != scope:
+            progress.message("Source roots or exclusions changed, rebuilding")
+            force = True
         if not force:
             old_enc = store.meta_get("source_encoding") or ""
             if old_enc != source_encoding:
                 force = True
-                if not quiet:
-                    print(
-                        "cppgraph: source encoding changed "
-                        f"({old_enc or 'default'} -> {source_encoding or 'default'}); "
-                        "full reindex"
-                    )
+                progress.message(f"Source encoding changed ({old_enc} -> {source_encoding}), rebuilding")
         if not force:
             old_ver = store.meta_get("extraction_version")
             if old_ver is not None and old_ver != str(EXTRACTION_VERSION):
                 force = True
-                if not quiet:
-                    print(
-                        "cppgraph: extraction semantics changed "
-                        f"({old_ver} -> {EXTRACTION_VERSION}); full reindex"
-                    )
+                progress.message(f"Extraction version changed ({old_ver} -> {EXTRACTION_VERSION}), rebuilding")
+        if (store.meta_get("parse_environment") not in (None, fingerprint)
+                or store.meta_get("libclang") not in (None, libclang_ver)):
+            progress.message("libclang or include environment changed, rebuilding")
+            force = True
         existing = {row["path"]: row for row in store.files()}
         migrate = store.meta_get("unit_ownership") != "1"
         force = force or (migrate and bool(existing))
@@ -185,10 +253,13 @@ def index_project(
         deleted_tus = previous.keys() - entry_by_file.keys()
         dirty: dict[str, CompileEntry] = {}
 
-        for path, entry in entry_by_file.items():
+        absent = []
+        for i, (path, entry) in enumerate(entry_by_file.items()):
+            progress.update("Scan", i, len(entry_by_file), path)
             st = _stat(path)
             if st is None:
                 deleted_tus.add(path)
+                absent.append(path)
                 continue
             row = existing.get(path)
             if (
@@ -203,6 +274,13 @@ def index_project(
             ):
                 dirty[path] = entry
 
+        if entry_by_file:
+            progress.update("Scan", len(entry_by_file), len(entry_by_file), "")
+        if absent:
+            progress.message(f"  warning: {len(absent)} selected source file(s) missing, "
+                             f"e.g. {absent[0]}. Check generated build inputs.")
+            for path in absent:
+                progress.message(f"Missing source: {path}", console=False)
         # Keep lost include dependencies separate from the live include graph.
         # A restored header must invalidate partial parses even if no TU changed.
         missing: dict[str, set[str]] = {}
@@ -214,8 +292,23 @@ def index_project(
             else:
                 dirty[tu] = entry_by_file[tu]
 
+        # A generated header missing on the first parse has no include edge.
+        for tu, origin, message in store.con.execute(
+            "SELECT tu,file,message FROM diagnostics WHERE message LIKE '%file not found%'"
+        ):
+            match = re.search(r"""['"]([^'"]+)['"] file not found""", message)
+            if not match or tu not in profiles or tu in deleted_tus:
+                continue
+            dirs = [os.path.dirname(origin), os.path.dirname(tu)]
+            dirs.extend(path for flag, path in profiles[tu]["paths"]
+                        if flag in ("-I", "-isystem", "-iquote", "-idirafter", "-cxx-isystem"))
+            if any(os.path.isfile(os.path.join(d, match[1])) for d in dirs if d):
+                dirty[tu] = entry_by_file[tu]
+
+        progress.stage("Checking header dependencies")
         # Headers are not compilation entries but they drive re-indexing.
         changed_headers: list[str] = []
+        touched_headers: list[tuple[float, str]] = []
         deleted_headers: set[str] = set()
         for path, row in existing.items():
             if path in entry_by_file:
@@ -230,7 +323,9 @@ def index_project(
                 or abs(float(row["mtime"]) - float(st.st_mtime)) > 1e-6
             ):
                 sha = _sha256_file(path)
-                if sha and sha != (row["sha"] or ""):
+                if sha and sha == row["sha"] and st.st_size == row["size"]:
+                    touched_headers.append((st.st_mtime, path))
+                else:
                     changed_headers.append(path)
 
         for header in changed_headers:
@@ -243,7 +338,7 @@ def index_project(
 
         tasks = [
             {
-                "tu": e.file,
+                "tu": e.file, "mode": mode,
                 "args": e.args,
                 "args_digest": e.args_digest,
                 "source_encoding": source_encoding,
@@ -252,64 +347,74 @@ def index_project(
             }
             for e in sorted(dirty.values(), key=lambda x: x.file)
         ]
-        if not quiet:
-            print(
-                f"cppgraph: {len(entries)} translation units, "
-                f"{len(tasks)} to index, {jobs} worker(s)",
-                file=sys.stderr,
-            )
-
-        results = _run_tasks(
-            tasks, project, excludes, max_file_mb, jobs, libclang_path, extra_roots
+        progress.stage(
+            f"{len(entries)} translation units, {len(tasks)} to index, {jobs} worker(s)"
         )
-
+        metrics = {"resumed": 0, "peak_bytes": memory(os.getpid())}
+        paths = []
+        settings = [EXTRACTION_VERSION, fingerprint, project, scope]
+        results = stream(tasks, (libclang_path, project, excludes, max_file_mb, extra_roots),
+                         jobs, db_path, settings, memory_limit, timeout, progress, metrics, paths, resume)
         now = time.time()
-        failed = [r for r in results if r.get("errors") and not r.get("nodes")]
-        partial = [r for r in results if r.get("errors") and r.get("nodes")]
-        if migrate and existing and failed:
-            raise RuntimeError(
-                "Cannot migrate incomplete index; previous graph retained: "
-                + str(failed[0]["errors"][0])
-            )
-        store.begin()
+        failed, partial = [], []
+        progress.stage(f"Streaming {mode} index into SQLite")
         try:
             if migrate:
                 store.reset_legacy_graph()
                 store.meta_set("unit_ownership", "1")
+            store.con.executemany("UPDATE files SET mtime=? WHERE path=?", touched_headers)
             for tu in deleted_tus:
                 store.delete_tu(tu)
                 store.set_file_synthetic(tu, False, clear_args=True)
             for header in deleted_headers:
                 store.delete_file(header)
-            for res in results:
+            indexes = store.defer_secondary_indexes() if not previous and len(tasks) >= 16 else []
+            written_files: set[str] = set()
+            for i, res in enumerate(results):
+                progress.update("Write", i, len(tasks), res["tu"])
                 tu = os.path.normpath(res["tu"])
                 errors = res.get("errors", [])
-                if errors and not res.get("nodes"):
-                    store.record_unit(tu, "failed", errors)
+                state = ("partial" if res.get("nodes") else "failed") if errors else "success"
+                if progress.log:
+                    progress.message(f"Parsed {tu} ({state})", console=False)
+                    for error in errors:
+                        progress.message(f"  warning: {error}", console=False)
+                if errors:
+                    (failed if state == "failed" else partial).append({"tu": tu, "errors": errors})
+                if state == "failed":
+                    if (migrate or mode != (old_mode or "full")) and existing:
+                        raise RuntimeError("Cannot migrate incomplete index; previous graph retained: " + str(errors[0]))
+                    store.record_unit(tu, "failed", errors, res.get("diagnostics", ()))
                     continue
-                store.delete_tu(tu)
-                store.record_unit(tu, "partial" if errors else "success", errors)
+                replacing = tu in previous and not migrate
+                if replacing:
+                    store.delete_tu(tu, keep_calls=True)
+                store.record_unit(tu, "partial" if errors else "success", errors, res.get("diagnostics", ()))
                 if errors and tu in missing:
                     store.con.executemany(
                         "INSERT INTO missing_headers(tu,path) VALUES(?,?)",
                         ((tu, path) for path in missing[tu]),
                     )
                 store.add_unit_nodes(tu, res.get("nodes", []))
-                for edge in res.get("edges", []):
-                    store.insert_edge(edge)
-                for inc in res.get("includes", []):
-                    store.insert_include(inc)
-                for unresolved in res.get("unresolved", []):
-                    store.insert_unresolved(unresolved)
+                store.insert_edges(res.get("edges", ()))
+                store.insert_includes(res.get("includes", ()))
+                store.insert_unresolved_calls(res.get("unresolved", ()), replace_tu=tu if replacing else None)
                 store.insert_variable_events(res.get("variable_events", []))
-                store.insert_variable_flows(res.get("variable_flows", []))
+                if mode == "standard":
+                    store.add_callables(tu, res.get("variable_flows", []))
+                else:
+                    store.insert_variable_flows(res.get("variable_flows", []))
 
                 seen = set(res.get("files", []))
+                del res
                 seen.add(tu)
                 for f in seen:
+                    if f in written_files:
+                        continue
                     st = _stat(f)
                     if st is None:
                         continue
+                    written_files.add(f)
                     old = existing.get(f)
                     if (
                         old
@@ -332,44 +437,98 @@ def index_project(
                         synthetic=bool(f_entry and f_entry.synthetic),
                         source_set=(f_entry.source_set if f_entry else ""),
                     )
-            if migrate or results or deleted_tus:
+            if tasks:
+                progress.update("Write", len(tasks), len(tasks), "")
+            if indexes:
+                progress.stage("Building SQLite indexes")
+                for sql in indexes:
+                    store.con.execute(sql)
+            if migrate or tasks or deleted_tus:
+                progress.stage("Merging symbols and cleaning stale records")
                 store.gc()
                 incomplete = store.con.execute(
                     "SELECT COUNT(*) FROM translation_units WHERE state!='success'"
                 ).fetchone()[0]
                 store.meta_set("incomplete_units", str(incomplete))
+            if tasks or deleted_tus or migrate or not store.meta_get("call_catalog"):
+                progress.stage("Aggregating unresolved call evidence")
+                store.refresh_call_reports(rebuild=migrate or not previous)
+            store.meta_set("parse_environment", fingerprint)
+            store.meta_set("compile_summary", json.dumps({
+                "gcc_probe": gcc_driver or "disabled",
+                "drivers": sorted({os.path.basename(p["compiler"]) for p in profiles.values()}),
+                "targets": sorted({p["target"] for p in profiles.values()}),
+                "standards": sorted({p["standard"] for p in profiles.values()}),
+                "macro_sets": len({p["macro_digest"] for p in profiles.values()}),
+                "system_dirs": len({path for p in profiles.values() for flag, path in p["paths"]
+                                    if flag in ("-isystem", "-cxx-isystem", "-idirafter")}),
+                "warnings": entry_warnings,
+            }))
+            store.meta_set("missing_sources", json.dumps(absent))
+            store.meta_set("mode", mode)
+            store.meta_set("short_variable_names", "1")
+            store.meta_set("selected_units", str(len(entry_by_file)))
             store.meta_set("indexed_at", f"{now:.0f}")
             store.meta_set("libclang", libclang_ver)
             store.meta_set("project", project)
             store.meta_set("source_encoding", source_encoding)
+            store.meta_set("extraction_scope", scope)
             store.meta_set("source_sets", str(len(source_sets or [])))
             store.meta_set(
                 "compile_dbs",
                 str(len(compile_db) if isinstance(compile_db, (list, tuple)) else (1 if compile_db else 0)),
             )
             store.meta_set("extraction_version", str(EXTRACTION_VERSION))
+            progress.stage("Collecting index statistics")
+            cached = store.meta_get("graph_stats") if not (tasks or deleted_tus or migrate) else None
+            if cached:
+                stats = json.loads(cached)
+                for key in ("indexed_at", "libclang", "project", "source_encoding", "mode", "extraction_version"):
+                    stats[key] = store.meta_get(key)
+            else:
+                stats = store.stats()
+            store.meta_set("graph_stats", json.dumps(stats))
+            metrics["peak_bytes"] = max(metrics["peak_bytes"], memory(os.getpid()))
+            progress.stage("Committing index")
             store.commit()
-            if force:
+            for path in paths:
+                try:
+                    path.unlink(missing_ok=True)
+                    if path.suffix == ".z":
+                        path.with_suffix(".tmp").unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if paths:
+                try:
+                    paths[0].parent.rmdir()
+                except OSError:
+                    pass
+            if force and store.con.execute("PRAGMA freelist_count").fetchone()[0] > 0:
                 # A forced rebuild is the natural point to compact the database;
                 # incremental runs avoid the extra rewrite.
+                progress.stage("Compacting database")
                 try:
                     store.con.execute("VACUUM")
                 except Exception:
                     pass
-        except Exception:
+        except BaseException:
             store.rollback()
             raise
+        finally:
+            results.close()
 
-        stats = store.stats()
-        elapsed = time.time() - started
+        elapsed = time.monotonic() - progress.started
         summary = {
             "project": project,
             "db": db_path,
             "entries": len(entries),
             "dirty": len(tasks),
+            "mode": mode,
+            "missing_sources": len(absent),
+            **metrics,
             "failed": len(failed),
             "partial": len(partial),
-            "success": len(results) - len(failed) - len(partial),
+            "success": len(tasks) - len(failed) - len(partial),
             "elapsed": round(elapsed, 2),
             "nodes": stats.get("nodes", 0),
             "edges": stats.get("edges", 0),
@@ -382,20 +541,22 @@ def index_project(
             "source_sets": len(source_sets or []),
             "synthetic": sum(1 for e in entries if e.synthetic),
             "extra": sum(1 for e in entries if e.source_set),
-            "errors": [
-                f"{res['tu']}: {e}" for res in failed + partial for e in res["errors"]
-            ][:10],
+            "errors": summarize_diagnostics(
+                (r["tu"], r["errors"]) for r in failed + partial
+            ),
         }
-        if not quiet:
-            print(
-                f"cppgraph: indexed {summary['dirty']} TU in {summary['elapsed']}s; "
-                f"{len(partial)} partial, {len(failed)} failed; "
-                f"graph now {summary['nodes']} nodes / {summary['edges']} edges "
-                f"({summary['files']} files).",
-                file=sys.stderr,
-            )
-            for err in summary["errors"]:
-                print(f"  warning: {err}", file=sys.stderr)
+        progress.message(
+            f"cppgraph: indexed {summary['dirty']} TU in {summary['elapsed']}s; "
+            f"{len(partial)} partial, {len(failed)} failed; "
+            f"graph now {summary['nodes']} nodes / {summary['edges']} edges "
+            f"({summary['files']} files)."
+        )
+        progress.message(f"cppgraph: mode={mode}, resumed={metrics['resumed']}, "
+                         f"sampled peak={metrics['peak_bytes'] / 2**20:.0f} MiB")
+        if mode != "full":
+            progress.message("cppgraph: variable dataflow requires `cppgraph index --mode full`.")
+        for err in summary["errors"]:
+            progress.message(f"  warning: {err}", log=False)
         return summary
     finally:
         store.close()
@@ -439,6 +600,12 @@ def watch(
     source_sets: list[dict[str, Any]] | None = None,
     global_macros: dict[str, Any] | None = None,
     interval: float = 5.0,
+    mode: str | None = None,
+    memory_limit: int = DEFAULT_BUDGET,
+    timeout: float = 0,
+    build_target: str | None = None,
+    output_glob: str | None = None,
+    gcc_driver: str | None = None,
 ) -> None:
     print(f"cppgraph: watching {project} every {interval:.0f}s (Ctrl+C to stop)", file=sys.stderr)
     while True:
@@ -453,7 +620,8 @@ def watch(
                 source_encoding=source_encoding,
                 source_sets=source_sets,
                 global_macros=global_macros,
-                quiet=True,
+                quiet=True, mode=mode, memory_limit=memory_limit, timeout=timeout,
+                build_target=build_target, output_glob=output_glob, gcc_driver=gcc_driver,
             )
         except KeyboardInterrupt:
             raise

@@ -7,7 +7,8 @@ from pathlib import Path
 
 APP_DIR = ".cppgraph"
 DB_NAME = "graph.db"
-EXTRACTION_VERSION = 4
+EXTRACTION_VERSION = 12
+DEFAULT_BUDGET = 8 << 30
 
 # Directory names that are tool output, dependencies or caches.  These are
 # matched against every path component, so "build/foo.cpp" is skipped too.

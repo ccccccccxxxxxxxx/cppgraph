@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import time
+from functools import lru_cache
 from typing import Any, Iterable
 
 from .compdb import is_excluded, is_excluded_for_extra
@@ -138,6 +139,7 @@ def init_worker(
         os.path.abspath(os.path.normpath(p)) for p in (extra_roots or []) if p
     ]
     _MAX_BYTES = int(max_file_mb * 1024 * 1024)
+    _included.cache_clear()
 
 
 def _get_index() -> Any:
@@ -149,6 +151,13 @@ def _get_index() -> Any:
     return _INDEX
 
 
+@lru_cache(maxsize=8192)
+def source_path(path: str) -> str:
+    """Normalize Clang's mixed include separators before building IDs and rows."""
+    return os.path.normpath(path) if path else ""
+
+
+@lru_cache(maxsize=8192)
 def _included(path: str | None) -> bool:
     if not path:
         return False
@@ -161,66 +170,38 @@ def _included(path: str | None) -> bool:
     return not is_excluded(path, _PROJECT, _EXCLUDES)
 
 
-# Compiler/CMSIS intrinsics are frequently reached through macros such as
-# POSITION_VAL(VAL) -> __CLZ(__RBIT(VAL)).  They are not useful call-graph
-# edges: their "definition" is a macro expansion site, not project code.
-_INTRINSIC_NAMES = {
-    "__CLZ",
-    "__RBIT",
-    "__REV",
-    "__REV16",
-    "__REVSH",
-    "__SSAT",
-    "__USAT",
-    "__NOP",
-    "__WFI",
-    "__WFE",
-    "__SEV",
-    "__ISB",
-    "__DSB",
-    "__DMB",
-    "__enable_irq",
-    "__disable_irq",
-    "__get_PRIMASK",
-    "__set_PRIMASK",
-    "__get_CONTROL",
-    "__set_CONTROL",
-    "__get_IPSR",
-    "__get_MSP",
-    "__set_MSP",
-    "__get_PSP",
-    "__set_PSP",
-    "__get_FPSCR",
-    "__set_FPSCR",
-}
+def _builtin(ref: Any) -> bool:
+    # A user definition always takes precedence over reserved-name heuristics.
+    return bool(ref and ref.kind in CALLABLE_KINDS and not ref.is_definition()
+                and (ref.spelling or "").startswith("__builtin_"))
 
 
-def _is_intrinsic_name(name: str) -> bool:
-    name = (name or "").strip()
-    return (
-        name.startswith("__builtin_")
-        or name.startswith("__cmsis_")
-        or name in _INTRINSIC_NAMES
-    )
-
-
-def _is_intrinsic(target: Any, call: Any) -> bool:
-    try:
-        name = target.spelling or ""
-    except Exception:
-        name = ""
-    if _is_intrinsic_name(name):
-        return True
-    try:
-        if call.location.is_macro_expansion() and name.startswith("__"):
-            return True
-    except Exception:
-        pass
-    return False
+def _call_target(call: Any):
+    ref = call.referenced
+    if _builtin(ref):
+        return "builtin", ref
+    if ref and ref.kind in CALLABLE_KINDS:
+        target = ref.get_definition() or ref
+        loc = target.location
+        if loc.file and _included(loc.file.name):
+            return "direct", target
+        return ("external" if loc.file else "unknown"), target
+    if ref and ref.kind == ci.CursorKind.OVERLOADED_DECL_REF:
+        return "ambiguous", ref
+    callee = next(iter(call.get_children()), None)
+    if callee is not None:
+        typ = callee.type.get_canonical()
+        if typ.kind in (ci.TypeKind.POINTER, ci.TypeKind.MEMBERPOINTER):
+            typ = typ.get_pointee().get_canonical()
+        if typ.kind in (ci.TypeKind.FUNCTIONPROTO, ci.TypeKind.FUNCTIONNOPROTO):
+            return "indirect", ref
+    return "unknown", ref
 
 
 def _arg_function(arg: Any) -> Any:
     """Return a function referenced by a call argument (callback/task entry)."""
+    if arg.kind in CALL_KINDS:
+        return None
     try:
         ref = arg.referenced
     except Exception:
@@ -241,6 +222,35 @@ def _arg_function(arg: Any) -> Any:
     return None
 
 
+def _overridden_methods(cursor):
+    """Read immediate overrides from the same libclang that owns the TU."""
+    if hasattr(cursor, "get_overridden_cursors"):
+        return list(cursor.get_overridden_cursors() or ())
+    # The libclang wheel exports these C functions but does not wrap them
+    # in cindex.Cursor. Copy the CXCursor values before releasing the array.
+    from ctypes import POINTER, byref, c_uint
+    array_type = POINTER(ci.Cursor)
+    get = ci.conf.lib.clang_getOverriddenCursors
+    dispose = ci.conf.lib.clang_disposeOverriddenCursors
+    get.argtypes = [ci.Cursor, POINTER(array_type), POINTER(c_uint)]
+    get.restype = None
+    dispose.argtypes = [array_type]
+    dispose.restype = None
+    array = array_type()
+    count = c_uint()
+    get(cursor, byref(array), byref(count))
+    result = []
+    try:
+        for i in range(count.value):
+            base = ci.Cursor.from_buffer_copy(array[i])
+            base._tu = cursor.translation_unit
+            result.append(base)
+    finally:
+        if array:
+            dispose(array)
+    return result
+
+
 def _nid(cur: Any) -> str:
     try:
         usr = cur.get_usr()
@@ -249,7 +259,7 @@ def _nid(cur: Any) -> str:
     if usr:
         return usr
     loc = cur.location
-    f = loc.file.name if loc.file else ""
+    f = source_path(loc.file.name) if loc.file else ""
     return f"{f}:{loc.line}:{loc.column}:{cur.kind.name}:{cur.spelling}"
 
 
@@ -339,6 +349,7 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
     """Parse one translation unit and return plain dicts (picklable)."""
     started = time.time()
     tu_path = task["tu"]
+    mode = task.get("mode", "full")
     args = list(task.get("args") or [])
     source_encoding = str(task.get("source_encoding") or "").strip().lower()
     result: dict[str, Any] = {
@@ -427,12 +438,13 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
             result["error_count"] = 1
             return result
 
+        from .call_details import enrich
+
         index = _get_index()
         parse_options = ci.TranslationUnit.PARSE_INCOMPLETE
         tu = index.parse(
             tu_path, args=args, unsaved_files=unsaved, options=parse_options
         )
-
         nodes_by_id: dict[str, dict[str, Any]] = {}
         edges: list[dict[str, Any]] = []
         unresolved: list[dict[str, Any]] = []
@@ -475,7 +487,7 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
                 "kind": KIND_MAP.get(target.kind, "symbol"),
                 "name": target.spelling or "<anonymous>",
                 "qualified": _qualified(target),
-                "file": tf,
+                "file": source_path(tf),
                 "line": int(loc.line or 0),
                 "col": int(loc.column or 0),
                 "end_line": max(int(loc.line or 0), end_line),
@@ -486,7 +498,7 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
 
         def walk(cur: Any, caller: str | None, enclosing_class: str | None) -> None:
             try:
-                f = cur.location.file.name if cur.location.file else None
+                f = source_path(cur.location.file.name) if cur.location.file else None
             except Exception:
                 f = None
 
@@ -509,65 +521,28 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
                         add_node(rec)
 
             if cur.kind in CALL_KINDS:
-                try:
-                    ref = cur.referenced
-                except Exception:
-                    ref = None
-                if ref is not None and _is_intrinsic(ref, cur):
-                    # Macro-expanded compiler/CMSIS intrinsic; not a project call.
-                    ref = None
-                    intrinsic = True
-                else:
-                    intrinsic = False
-                if not intrinsic:
-                    if ref is None:
-                        name = (cur.displayname or cur.spelling or "?")[:200]
-                        if caller and not _is_intrinsic_name(name):
-                            unresolved.append(
-                                {
-                                    "src": caller,
-                                    "ref_name": name,
-                                    "file": f or "",
-                                    "line": int(cur.location.line or 0),
-                                    "tu": os.path.normpath(tu_path),
-                                }
-                            )
+                if caller:
+                    category, target = _call_target(cur)
+                    loc = target.location if target else None
+                    tf = source_path(loc.file.name) if loc and loc.file else ""
+                    site = dict(src=caller, file=f or "", line=int(cur.location.line or 0),
+                                col=int(cur.location.column or 0), tu=os.path.normpath(tu_path))
+                    if category == "direct":
+                        target_id = _nid(target)
+                        if target_id not in nodes_by_id:
+                            add_node(stub_for(target))
+                        edges.append(dict(site, dst=target_id, kind="calls", confidence=1.0))
+                        seen_files.add(os.path.normpath(tf))
                     else:
-                        try:
-                            target = ref.get_definition() or ref
-                        except Exception:
-                            target = ref
-                        try:
-                            tf = target.location.file.name if target.location.file else None
-                        except Exception:
-                            tf = None
-                        if caller and tf and _included(tf):
-                            target_id = _nid(target)
-                            if target_id not in nodes_by_id:
-                                add_node(stub_for(target))
-                            edges.append(
-                                {
-                                    "src": caller,
-                                    "dst": target_id,
-                                    "kind": "calls",
-                                    "file": f or "",
-                                    "line": int(cur.location.line or 0),
-                                    "col": int(cur.location.column or 0),
-                                    "confidence": 1.0,
-                                    "tu": os.path.normpath(tu_path),
-                                }
-                            )
-                            seen_files.add(os.path.normpath(tf))
-                        elif caller:
-                            unresolved.append(
-                                {
-                                    "src": caller,
-                                    "ref_name": (cur.displayname or cur.spelling or "?")[:200],
-                                    "file": f or "",
-                                    "line": int(cur.location.line or 0),
-                                    "tu": os.path.normpath(tu_path),
-                                }
-                            )
+                        name = (target.spelling if target else "") or cur.spelling or cur.displayname or "?"
+                        row = dict(site, ref_name=name[:200], category=category,
+                                   declaration=f"{tf}:{loc.line}" if tf else "")
+                        if mode != "basic":
+                            enrich(cur, target, row)
+                        if row["category"] == "indirect":
+                            # Distinct nested calls may share a macro expansion site.
+                            row["cursor_hash"] = cur.hash
+                        unresolved.append(row)
 
                 # A function passed as an argument is a callback/task entry.
                 # This is how RTOS projects create tasks: OSTaskCreate(task_entry, ...)
@@ -579,7 +554,7 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
                         call_args = []
                     for arg in call_args:
                         fn = _arg_function(arg)
-                        if fn is None or _is_intrinsic(fn, cur):
+                        if fn is None or _builtin(fn):
                             continue
                         try:
                             ff = fn.location.file.name if fn.location.file else None
@@ -609,10 +584,12 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
                         )
                         seen_files.add(os.path.normpath(ff))
 
-            if cur.kind in OVERRIDE_KINDS and me and hasattr(cur, "get_overridden_cursors"):
+            if cur.kind in OVERRIDE_KINDS and me and rec["is_virtual"]:
                 try:
-                    bases = cur.get_overridden_cursors() or []
-                except Exception:
+                    bases = _overridden_methods(cur)
+                except Exception as exc:
+                    if not errors:
+                        errors.append(f"override extraction failed: {exc}")
                     bases = []
                 for base in bases:
                     try:
@@ -670,7 +647,7 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
                             "src": pid,
                             "dst": bid,
                             "kind": "inherits",
-                            "file": edge_file or bf,
+                            "file": source_path(edge_file or bf),
                             "line": int(cur.location.line or 0),
                             "col": int(cur.location.column or 0),
                             "confidence": 1.0,
@@ -687,6 +664,7 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
             for child in children:
                 walk(child, next_caller, next_class)
 
+        errors: list[str] = []
         walk(tu.cursor, None, None)
 
         # Include graph (project files only).  Used for header-change impact.
@@ -711,24 +689,32 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
                 )
                 seen_files.add(src)
                 seen_files.add(dst)
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(f"include extraction failed: {exc}")
 
-        errors: list[str] = []
+        result["diagnostics"] = []
         error_count = 0
         try:
             for diag in tu.diagnostics:
                 sev = int(getattr(diag, "severity", 0) or 0)
+                if sev:
+                    loc = getattr(diag, "location", None)
+                    result["diagnostics"].append((
+                        {1: "note", 2: "warning", 3: "error", 4: "fatal"}.get(sev, "unknown"),
+                        source_path(loc.file.name) if getattr(loc, "file", None) else "",
+                        getattr(loc, "line", 0), getattr(loc, "column", 0),
+                        getattr(diag, "spelling", "") or "",
+                    ))
                 if sev >= 3:
                     error_count += 1
                     if len(errors) < 5:
                         loc = getattr(diag, "location", None)
                         where = ""
                         if loc is not None and getattr(loc, "file", None):
-                            where = f"{loc.file.name}:{getattr(loc, 'line', 0)}: "
+                            where = f"{source_path(loc.file.name)}:{getattr(loc, 'line', 0)}: "
                         errors.append(where + (getattr(diag, "spelling", "") or "")[:300])
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(f"diagnostic extraction failed: {exc}")
 
         result["nodes"] = list(nodes_by_id.values())
         result["edges"] = edges
@@ -740,9 +726,10 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
         try:
             from .dataflow_extract import extract_dataflow
 
-            result["variable_events"], result["variable_flows"] = extract_dataflow(
-                tu, tu_path, _PROJECT, _EXCLUDES
-            )
+            if mode != "basic":
+                result["variable_events"], result["variable_flows"] = extract_dataflow(
+                    tu, tu_path, _PROJECT, _EXCLUDES, unresolved, pointers_only=mode == "standard"
+                )
         except Exception as exc:  # dataflow must not break call-graph extraction
             result["errors"].append(f"dataflow extraction failed: {type(exc).__name__}: {exc}")
     except Exception as exc:  # never let one TU kill the batch

@@ -57,6 +57,14 @@ def test_mcp_handshake_and_path(tmp_path):
         assert "cppgraph_callers" in names
         assert "cppgraph_unresolved" in names
         assert "cppgraph_dataflow" in names
+        assert "cppgraph_help" in names
+        assert "cppgraph_help" in init["result"]["instructions"]
+        _send(proc, {"jsonrpc": "2.0", "id": 20, "method": "tools/call",
+                     "params": {"name": "cppgraph_help", "arguments": {
+                         "topic": "performance", "language": "cn"}}})
+        reply = _recv(proc)["result"]
+        assert not reply["isError"]
+        assert "内存软预算" in reply["content"][0]["text"]
 
         _send(
             proc,
