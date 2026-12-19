@@ -52,8 +52,8 @@ TU 覆盖、诊断分布、原始及去重数量、证据抽查、TP / FP / FN
 
 ## 2026-12-19 未发布工作区：OpenCV 旧库的 call report 汇总
 
-在独立副本上重算既有 742 TU、2,539,335 条 unresolved 记录的 0.5.0 后工作区：首次汇总 36.762 s → 11.754 s；进程峰值 Working Set 290.5 → 1299.7 MB。uc_facts 102,380、uc_locations 65,984、uc_seek 1,455 与分类计数不变。只重算汇总，没有重新解析工程。单 TU 删除后汇总 5 次复测中位数 1.419 s（1.308–1.470）；早先冷缓存单次 1.949 s 未复现。未采用额外 file 索引（+355 MB）。完整条件、复测变体和受阻项见 [验证记录](VALIDATION-0.6.md)。
+在独立副本上重算既有 742 TU、2,539,335 条 unresolved 记录的 0.5.0 后工作区：首次汇总 36.762 s → 11.754 s；进程峰值 Working Set 290.5 → 1299.7 MB。uc_facts 102,380、uc_locations 65,984、uc_seek 1,455 与分类计数不变。只重算汇总，没有重新解析工程。单 TU 删除后汇总 5 次复测中位数 1.419 s（1.308–1.470）；早先冷缓存单次 1.949 s 未复现。未采用额外 file 索引（+355 MB）。完整条件、复测变体和受阻项见 [验证记录](VALIDATION-0.5.1.md)。
 
 ## 2026-12-20 OpenCV 5.x 全量重建（MSVC standard）
 
-源码提交 `7c255ac`。MSVC vcvars64 环境、`build-msvc/compile_commands.json`（1,019 条、选中 749 个源文件）、`--mode standard --jobs 8 --memory-limit 8G --timeout 0`，独立新库：**742 TU，676 success、66 partial、0 failed、7 missing；754.28 s，采样峰值 1,721 MiB，主库 5,582,553,088 B**。相比 extraction 11 旧库：calls/inherits/includes/unresolved/diagnostics/状态一致；nodes 68,457→68,478、registers 209,565→209,620、新增 overrides 11,078（边差 11,133 = 11,078 + 55）。26 个既有查询重放 26/26、isError=0；SQLite quick_check=ok、外键 0。细节见 [验证记录](VALIDATION-0.6.md)。
+源码提交 `7c255ac`。MSVC vcvars64 环境、`build-msvc/compile_commands.json`（1,019 条、选中 749 个源文件）、`--mode standard --jobs 8 --memory-limit 8G --timeout 0`，独立新库：**742 TU，676 success、66 partial、0 failed、7 missing；754.28 s，采样峰值 1,721 MiB，主库 5,582,553,088 B**。相比 extraction 11 旧库：calls/inherits/includes/unresolved/diagnostics/状态一致；nodes 68,457→68,478、registers 209,565→209,620、新增 overrides 11,078（边差 11,133 = 11,078 + 55）。26 个既有查询重放 26/26、isError=0；SQLite quick_check=ok、外键 0。细节见 [验证记录](VALIDATION-0.5.1.md)。

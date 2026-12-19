@@ -2,7 +2,7 @@
 
 [交接入口](HANDOFF.md) · [决策](DECISIONS.md) · [验证方法](BENCHMARKS.md)
 
-这里是截至 0.5.0 的候选优先级，供用户选择下一项工作。当前请求和实际缺陷优先。旧文档中的 `index --dataflow` 是早期设想，已由 `--mode basic|standard|full` 取代。不要重复引入该开关。
+这里是截至 0.5.1 的候选优先级，供用户选择下一项工作。当前请求和实际缺陷优先。旧文档中的 `index --dataflow` 是早期设想，已由 `--mode basic|standard|full` 取代。不要重复引入该开关。
 
 ## 已有实现
 
@@ -12,9 +12,9 @@
 | 原始 TU 溯源、按证据去重、签名和 ID 选择、覆盖率与诊断 | [查询可靠性](QUERY-RELIABILITY.md)、[回归样例](../tests/test_reliability.py) |
 | 命名构建目标、GCC 可选探测、原生虚方法重写、深分页和增量证据复用 | [0.5.0 记录](BUILD-TARGETS.md)、[准确性测试](../tests/test_call_accuracy.py) |
 
-## 2026-12-19 工作区进展（未发布，提取版本 13）
+## 0.5.1 工作区进展（提取版本 13）
 
-- 已做：扩充多重继承、条件回调、模板特化的真值例；条件表达式全部回调注册；循环读标记未知；增量差分覆盖 diagnostics/callable flows/report 表；诊断 extras（ranges、notes、fix-its、category、option）；首次汇总改用 NOT INDEXED 与 MEMORY 临时存储，36.762 → 11.754 秒。详见 [验证记录](VALIDATION-0.6.md)。
+- 已做：扩充多重继承、条件回调、模板特化的真值例；条件表达式全部回调注册；循环读标记未知；增量差分覆盖 diagnostics/callable flows/report 表；诊断 extras（ranges、notes、fix-its、category、option）；首次汇总改用 NOT INDEXED 与 MEMORY 临时存储，36.762 → 11.754 秒。详见 [验证记录](VALIDATION-0.5.1.md)。
 - 已做：STM32Cube 的 CMake 4.4.0、Ninja 1.13.2、Arm GNU 14.3.1 下，`test_gcc_build.py` 两项通过；fmt 12.2.2 新构建目录的 GCC 全量核对完成（32 选中 TU：29 success、3 partial、0 failed，29/29 成功 TU 的项目内 include 集合与 Ninja depfile 一致；3 partial 是 bare-metal 缺 std::thread/mutex 的测试 TU，编译器同样失败）。另用 MSVC vcvars64 和 build-msvc 编译库完成 OpenCV 5.x（7c255ac）742 TU 全量重建：676 success、66 partial、0 failed、7 missing；26 个既有查询重放 0 error。
 - 仍待：单 TU 删除已复测（5 次中位数 1.419 秒，最初冷缓存 1.949 秒未复现）；复杂别名（分支/多候选/字段实例）、结构体数组、深层控制流的数据流扩展；失败 TU 等真值补例。简单局部指针副本别名已完成。P0/P1 其余内容仍按下文。
 

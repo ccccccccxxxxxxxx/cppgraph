@@ -78,14 +78,14 @@ python -m pip install -e .
 
 ```cmd
 python -m pip install libclang
-python scripts/build_bundled_wheel.py --stage build/package-0.5.0 --dist build/out-0.5.0
-:: 产物: build\out-0.5.0\cppgraph-0.5.0-py3-none-win_amd64.whl（约 26 MB）
+python scripts/build_bundled_wheel.py --stage build/package-0.5.1 --dist build/out-0.5.1
+:: 产物: build\out-0.5.1\cppgraph-0.5.1-py3-none-win_amd64.whl（约 26 MB）
 ```
 
 新电脑只需要：
 
 ```cmd
-python -m pip install cppgraph-0.5.0-py3-none-win_amd64.whl
+python -m pip install cppgraph-0.5.1-py3-none-win_amd64.whl
 cppgraph -h
 ```
 

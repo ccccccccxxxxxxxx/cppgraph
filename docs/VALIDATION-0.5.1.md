@@ -1,4 +1,4 @@
-# 0.5.0 后工作区验证记录（提取版本 13）
+# cppgraph 0.5.1 验证记录（提取版本 13）
 
 [交接入口](HANDOFF.md) · [基准索引](BENCHMARKS.md) · [路线图](ROADMAP.md)
 
