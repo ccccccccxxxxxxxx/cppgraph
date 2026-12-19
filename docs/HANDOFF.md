@@ -1,6 +1,6 @@
 # 新会话从这里开始
 
-**交接基线为 cppgraph 0.5.2，提取器版本 14。** 本轮完成工具链诊断分类，记录见 [0.5.2 验证](VALIDATION-0.5.2.md)。先看用户当前请求，再决定需要阅读的文件。
+**交接基线为 cppgraph 0.5.3，提取器版本 15。** 本轮优化 `_operator_text()` 并复核 OpenCV 全量索引，记录见 [0.5.3 验证](VALIDATION-0.5.3.md)。先看用户当前请求，再决定需要阅读的文件。
 
 ## 恢复现场
 
@@ -28,10 +28,12 @@ python -m cppgraph help index --cn
 - 上次功能回归为 **166 passed，44.79 秒**。独立环境离线安装 Windows x64 单文件 wheel 后验证了中文帮助、命名目标、3 个 TU 的解析和虚方法调用者。安装包位于本机 `dist/cppgraph-0.5.0-py3-none-win_amd64.whl`，dist 被 Git 忽略。该制品早于本次文档整理。
 - 0.5.1：把 STM32Cube bundles 中的 CMake 4.4.0、Ninja 1.13.2、Arm GNU 14.3.1 的 bin 目录加入当前进程 PATH 后，全量回归 **173 passed，0 skipped，42.62 秒**（不设 PATH 时为 170 passed、2 skipped）。两项 `test_gcc_build.py` 真实 C/C++ CMake+Ninja 构建通过。扩充了调用真值集、循环数据流边界、简单局部指针副本别名和增量全量差分；首次 call report 汇总 36.762 → 11.754 秒，但峰值内存 290.5 → 1299.7 MB；单 TU 删除后汇总 5 次复测中位数 1.419 秒（最初冷缓存 1.949 秒未复现）。诊断新增 libclang ranges、notes、fix-its、category、option 的 JSON 列，提取版本升到 13。已用该工具链对 fmt 12.2.2 做新构建目录的 GCC 全量核对：32 个选中 TU，29 success、3 partial、0 failed；3 个 partial 对应 bare-metal 缺 std::thread/std::mutex 的测试 TU，编译器同样失败。29/29 个成功 TU 的项目内 include 集合与 Ninja depfile 完全一致。另用 MSVC vcvars64 环境和 build-msvc 编译库对 OpenCV 5.x（7c255ac）新库做了 742 TU 全量重建：676 success、66 partial、0 failed、7 missing，耗时 754.28 s，详情见验证记录。
 - 0.5.1 wheel：`dist/cppgraph-0.5.1-py3-none-win_amd64.whl`，bundled libclang 18.1.1，SHA256 `5DE2AE5AB5F4A12E188BC6CC602612395D9A148FA4D5E11F517774B06A3A8C8A`；旧 `dist/cppgraph-0.5.0-py3-none-win_amd64.whl` 与 `dist/cppgraph-0.5.0-1-py3-none-win_amd64.whl` 保留。新包在干净 venv 离线安装，版本、中文帮助和 1 TU 原生解析 smoke 通过，EXTRACTION_VERSION=13。
+- 0.5.3 wheel：`dist/cppgraph-0.5.3-py3-none-win_amd64.whl`，bundled libclang 18.1.1，SHA256 `3E095DC4DA9056AD6875D696E729185F56938108E97CE6A967778148EC8EA94D`（27,480,755 字节）。旧 0.5.2 wheel 保留。干净 venv 离线安装验证了版本 0.5.3、中文帮助、bundled libclang 和 1 TU smoke（2 nodes / 1 edge / 0 partial）。
 - 0.5.2 wheel：`dist/cppgraph-0.5.2-py3-none-win_amd64.whl`，bundled libclang 18.1.1，SHA256 `45756988650F71E5958608EC5EF0BEB79A7A404EE311A90A1EB586B505C87A47`（27,480,246 字节）。旧 0.5.1 wheel 保留。干净 venv 离线安装验证了版本 0.5.2、中文帮助、bundled libclang、1 TU toolchain-header smoke（2 nodes / 1 edge / 0 partial）、默认 diagnostics 隐藏提示和 `--origin toolchain` 展开。
 - 性能数据覆盖旧 OpenCV 数据库副本的查询与汇总；另已完成 fmt GCC 和 OpenCV MSVC 两套当前源码的全量重建验证（见 [验证记录](VALIDATION-0.5.1.md)）。小样例的调用准确率不能外推。首次汇总与删除 TU 曾变慢，详情见 [基准](BENCHMARKS.md)。
 
 - 0.5.2：新增工具链诊断分类，`EXTRACTION_VERSION=14`。libclang 解析追加 `-ferror-limit=0`；诊断按 `project` / `toolchain` 存入 `diagnostics.origin`。只有工具链诊断的 TU 不再计为 partial；`status` 显示 `Toolchain diagnostics: ... (warning; not project errors)` 并提示 `cppgraph diagnostics --origin toolchain`。`diagnostics` 默认只显示 project，`--origin toolchain|all` 和 `--group-by origin` 用于展开，MCP schema 已同步。全量回归 **177 passed, 55.55 s**。STM32F407_LED 重索引后 26 success / 0 partial，1573 nodes / 722 edges，toolchain diagnostics 555 in 22 TUs；节点和边数量与改动前一致。旧库由提取版本变化触发重建。
+- 0.5.3：`_operator_text()` 改用 libclang binary operator kind API（失败回退 token 扫描），`EXTRACTION_VERSION=15`。全量回归 **178 passed, 42.23 s**；0.5.3 wheel 的 OpenCV 742 TU 全量重建 **755.36 → 502.31 s（−33.50%）**，676 success / 66 partial / 0 failed，节点、边、诊断一致，callable_flows 387,797 → 397,351。改动尚未提交。
 
 ## 按任务选入口
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import os
 from itertools import islice
 from pathlib import Path
@@ -18,6 +19,8 @@ ARRAY_SUBSCRIPT_EXPR = _kind("ARRAY_SUBSCRIPT_EXPR")
 UNEXPOSED_EXPR = _kind("UNEXPOSED_EXPR")
 PAREN_EXPR = _kind("PAREN_EXPR")
 MEMBER_CALL = _kind("CXX_MEMBER_CALL_EXPR")
+BINARY_OPERATOR = _kind("BINARY_OPERATOR")
+COMPOUND_ASSIGNMENT_OPERATOR = _kind("COMPOUND_ASSIGNMENT_OPERATOR")
 TYPE_REF = _kind("TYPE_REF")
 NAMESPACE = _kind("NAMESPACE")
 
@@ -147,6 +150,10 @@ def _expr_text(cur: Any) -> str:
 
 
 def _operator_text(cur: Any) -> str:
+    if cur.kind in (BINARY_OPERATOR, COMPOUND_ASSIGNMENT_OPERATOR):
+        op = _binary_operator_text(cur)
+        if op is not None:
+            return op
     for attr in ("spelling", "displayname"):
         try:
             value = getattr(cur, attr, "") or ""
@@ -174,6 +181,56 @@ def _operator_text(cur: Any) -> str:
     except Exception:
         pass
     return ""
+
+
+_BINARY_OP_KIND_FN: Any = None
+_BINARY_OP_SPELLING_FN: Any = None
+_BINARY_OP_TEXT: dict[int, str] = {}
+
+
+def _binary_operator_text(cur: Any) -> str | None:
+    """Return the operator spelling via libclang, without scanning tokens.
+
+    clang_getCursorBinaryOperatorKind() and clang_getBinaryOperatorKindSpelling()
+    are C API functions not exposed by clang.cindex's function table, so bind
+    them once with ctypes. Fall back to the old token scan if unavailable.
+    """
+    global _BINARY_OP_KIND_FN, _BINARY_OP_SPELLING_FN
+    if _BINARY_OP_KIND_FN is None:
+        try:
+            lib = ex.ci.conf.lib
+            kind_fn = getattr(lib, "clang_getCursorBinaryOperatorKind", None)
+            spelling_fn = getattr(lib, "clang_getBinaryOperatorKindSpelling", None)
+            if kind_fn is None or spelling_fn is None:
+                _BINARY_OP_KIND_FN = False
+                return None
+            kind_fn.argtypes = [type(cur)]
+            kind_fn.restype = ctypes.c_int
+            spelling_fn.argtypes = [ctypes.c_int]
+            spelling_fn.restype = ex.ci._CXString
+            _BINARY_OP_KIND_FN = kind_fn
+            _BINARY_OP_SPELLING_FN = spelling_fn
+        except Exception:
+            _BINARY_OP_KIND_FN = False
+            return None
+    if not _BINARY_OP_KIND_FN:
+        return None
+    try:
+        kind = int(_BINARY_OP_KIND_FN(cur))
+        if not kind:
+            return None
+        text = _BINARY_OP_TEXT.get(kind)
+        if text is None:
+            raw = _BINARY_OP_SPELLING_FN(kind)
+            text = ex.ci._CXString.from_result(raw)
+            try:
+                ex.ci.conf.lib.clang_disposeString(raw)
+            except Exception:
+                pass
+            _BINARY_OP_TEXT[kind] = text
+        return text
+    except Exception:
+        return None
 
 
 def _is_unevaluated(cur: Any) -> bool:

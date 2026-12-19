@@ -216,3 +216,34 @@ int reassigned_alias() {
         assert "literal/expr 1 -> reassigned_alias::x" not in reassigned
     finally:
         q.close()
+
+
+def test_operator_text_uses_binary_operator_kind_api(tmp_path, monkeypatch):
+    import clang.cindex as ci
+    from cppgraph.config import setup_libclang
+    from cppgraph.dataflow_extract import _operator_text
+
+    setup_libclang()
+    path = tmp_path / "ops.cpp"
+    path.write_text(
+        "void f(int &a, int b) { a = b; a += b; a -= b; a *= b; a /= b; a %= b;"
+        " a <<= b; a >>= b; a &= b; a ^= b; a |= b; int x = a + b; int y = a == b; }\n",
+        encoding="utf-8",
+    )
+    tu = ci.Index.create().parse(str(path), args=["-std=c++17"])
+
+    def no_tokens(self):
+        raise AssertionError("binary operators should not tokenize their subtree")
+
+    monkeypatch.setattr(ci.Cursor, "get_tokens", no_tokens)
+    found = []
+
+    def walk(cur):
+        if cur.kind in (ci.CursorKind.BINARY_OPERATOR, ci.CursorKind.COMPOUND_ASSIGNMENT_OPERATOR):
+            found.append(_operator_text(cur))
+        for child in cur.get_children():
+            walk(child)
+
+    walk(tu.cursor)
+    assert found.count("=") == 1 and found.count("+=") == 1 and found.count("+") == 1
+    assert {"=", "*=", "/=", "%=", "+=", "-=", "<<=", ">>=", "&=", "^=", "|=", "=="} <= set(found)
