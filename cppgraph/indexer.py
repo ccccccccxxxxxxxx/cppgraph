@@ -487,6 +487,12 @@ def _index_project(
                     stats[key] = store.meta_get(key)
             else:
                 stats = store.stats()
+            toolchain_diagnostics = 0
+            toolchain_tus = 0
+            if store._has_column("diagnostics", "origin"):
+                toolchain_diagnostics, toolchain_tus = store.con.execute(
+                    "SELECT count(*),count(distinct tu) FROM diagnostics WHERE origin='toolchain'"
+                ).fetchone()
             store.meta_set("graph_stats", json.dumps(stats))
             metrics["peak_bytes"] = max(metrics["peak_bytes"], memory(os.getpid()))
             progress.stage("Committing index")
@@ -544,6 +550,8 @@ def _index_project(
             "errors": summarize_diagnostics(
                 (r["tu"], r["errors"]) for r in failed + partial
             ),
+            "toolchain_diagnostics": toolchain_diagnostics,
+            "toolchain_tus": toolchain_tus,
         }
         progress.message(
             f"cppgraph: indexed {summary['dirty']} TU in {summary['elapsed']}s; "
@@ -555,6 +563,14 @@ def _index_project(
                          f"sampled peak={metrics['peak_bytes'] / 2**20:.0f} MiB")
         if mode != "full":
             progress.message("cppgraph: variable dataflow requires `cppgraph index --mode full`.")
+        if summary["toolchain_diagnostics"]:
+            progress.message(
+                f"cppgraph: warning: {summary['toolchain_diagnostics']} toolchain diagnostics "
+                f"in {summary['toolchain_tus']} TU(s); not counted as project errors"
+            )
+            progress.message(
+                "cppgraph:   inspect details: cppgraph diagnostics --origin toolchain"
+            )
         for err in summary["errors"]:
             progress.message(f"  warning: {err}", log=False)
         return summary

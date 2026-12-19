@@ -2,7 +2,7 @@
 
 [交接入口](HANDOFF.md) · [决策](DECISIONS.md) · [验证方法](BENCHMARKS.md)
 
-这里是截至 0.5.1 的候选优先级，供用户选择下一项工作。当前请求和实际缺陷优先。旧文档中的 `index --dataflow` 是早期设想，已由 `--mode basic|standard|full` 取代。不要重复引入该开关。
+这里是截至 0.5.2 的候选优先级，供用户选择下一项工作。当前请求和实际缺陷优先。旧文档中的 `index --dataflow` 是早期设想，已由 `--mode basic|standard|full` 取代。不要重复引入该开关。
 
 ## 已有实现
 
@@ -11,6 +11,10 @@
 | 分层索引、内存预算、检查点恢复、进度日志、可选变量分析 | [大型工程记录](SCALE-0.4.0.md)、[模式与恢复测试](../tests/test_scaling.py) |
 | 原始 TU 溯源、按证据去重、签名和 ID 选择、覆盖率与诊断 | [查询可靠性](QUERY-RELIABILITY.md)、[回归样例](../tests/test_reliability.py) |
 | 命名构建目标、GCC 可选探测、原生虚方法重写、深分页和增量证据复用 | [0.5.0 记录](BUILD-TARGETS.md)、[准确性测试](../tests/test_call_accuracy.py) |
+
+## 0.5.2（提取版本 14）
+
+- 工具链诊断与项目诊断分开：`diagnostics.origin` 为 `project` / `toolchain`，工具链诊断只作警告、不计入 TU 状态；解析追加 `-ferror-limit=0`；`diagnostics` 默认只看 project，`--origin toolchain|all` 与 `--group-by origin` 展开。全量回归 177 passed；STM32F407_LED 重索引后 26 success、1573 nodes、722 edges、555 toolchain diagnostics in 22 TUs（节点/边数量不变）。详见 [0.5.2 验证](VALIDATION-0.5.2.md)。
 
 ## 0.5.1 工作区进展（提取版本 13）
 

@@ -79,6 +79,7 @@ OPTIONS_CN = {
     'Restrict to calls from this function': '仅查看指定函数发起的调用',
     'Group repeated diagnostics by location and message by default': '默认按源码位置和消息合并重复诊断',
     'Compiler severity': '编译器诊断级别',
+    'Diagnostic origin (default: project)': '诊断来源（默认 project）',
     'All translation units containing the function': '包含指定函数的所有编译单元',
     'Message substring': '诊断消息包含的文本',
     'Diagnostic file path or suffix': '诊断所在文件的路径或后缀',
@@ -219,7 +220,7 @@ NOTES_CN = {
     "watch": "默认沿用已有索引模式。资源设置见 cppgraph help performance --cn。",
     "status": "每个构建目标可单独启动 cppgraph mcp --target NAME。遇到空结果时，请先确认当前模式、完整解析率和编译诊断。",
     "mcp": '可通过 cppgraph_help 查询帮助，例如 {"topic":"index","language":"cn"}。',
-    "diagnostics": "detail=full 且 group_by=none 时还显示 libclang 的 ranges、notes、fix-it、category、option；fix-it 不会自动应用。",
+    "diagnostics": "默认只显示项目诊断；工具链头文件或编译器内建导致的诊断归为 toolchain，用 --origin toolchain 展开，--origin all 显示全部。detail=full 且 group_by=none 时还显示 libclang 的 ranges、notes、fix-it、category、option；fix-it 不会自动应用。",
 }
 
 

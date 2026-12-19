@@ -210,14 +210,14 @@ cppgraph --version
 
 ```cmd
 python -m pip install libclang
-python scripts/build_bundled_wheel.py --stage build/package-0.5.1 --dist build/out-0.5.1
-:: build\out-0.5.1\cppgraph-0.5.1-py3-none-win_amd64.whl（约 26 MB）
+python scripts/build_bundled_wheel.py --stage build/package-0.5.2 --dist build/out-0.5.2
+:: build\out-0.5.2\cppgraph-0.5.2-py3-none-win_amd64.whl（约 26 MB）
 ```
 
 新电脑：
 
 ```cmd
-python -m pip install cppgraph-0.5.1-py3-none-win_amd64.whl
+python -m pip install cppgraph-0.5.2-py3-none-win_amd64.whl
 cppgraph -h
 ```
 
@@ -1152,7 +1152,7 @@ cppgraph help troubleshooting --cn
 | `cppgraph_dataflow` | `variable`, `function`, `depth`, `limit`, `access`, `scope`, `direction`, `shared`, `group_by`, `cursor` |
 | `cppgraph_help` | `topic`（默认 overview）、`language`（en 或 cn）、`max_chars` |
 | `cppgraph_status` | `detail`, `max_chars` |
-| `cppgraph_diagnostics` | `file`, `tu`, `function`, `severity`, `message`, `group_by`, `limit`, `cursor` |
+| `cppgraph_diagnostics` | `file`, `tu`, `function`, `severity`, `message`, `origin`, `group_by`, `limit`, `cursor` |
 
 ### 7.8 分页、诊断与查询范围
 
@@ -1169,6 +1169,8 @@ cppgraph help troubleshooting --cn
 cppgraph status --detail summary
 cppgraph diagnostics --function main --severity error
 cppgraph diagnostics --file common.h --group-by none --limit 10
+cppgraph diagnostics --origin toolchain --limit 10
+cppgraph diagnostics --origin all --group-by origin
 cppgraph unresolved --category external --group-by function
 cppgraph unresolved --group-by reason
 cppgraph unresolved --category unknown --group-by location
@@ -1185,6 +1187,7 @@ cppgraph dataflow state --direction upstream
 
 - `diagnostics` 默认合并位置、级别和消息相同的记录，显示受影响的翻译单元数。`--function` 选取索引中包含该函数的翻译单元，诊断也可能来自头文件或同一单元内的其他函数。支持关联诊断的查询可加 `--no-include-diagnostics` 关闭提示，MCP 中传 `include_diagnostics=false`。
 - 诊断的 `--group-by none --detail full` 额外显示 libclang 的 category、option、ranges、notes 和 fix-its；这些修复建议不会自动应用。默认分组输出保持原样。
+ - 诊断按来源分为 `project` 和 `toolchain`。来自系统头或因 GCC/MSVC 等目标工具链与 libclang 内建不兼容产生的诊断归为 `toolchain`；它们只作警告，不计入项目错误数，也不会让只有该告警的 TU 变成 partial。`diagnostics` 默认只看 `project`，并在有隐藏项时显示数量和 `--origin toolchain` 提示；`--origin all` 显示全部，`--group-by origin` 汇总。`status` 会显示 `Toolchain diagnostics: N in M TU(s)`。libclang 解析使用 `-ferror-limit=0`，工具链诊断再多也不会提前停止。
 - `diagnostics`、`unresolved` 和变量访问列表支持分页。看到 `Next cursor: 20` 时，在相同查询上加 `--cursor 20`。游标表示记录偏移量，重建索引或变更过滤条件后从第一页重新查询。预算容不下单条记录时提高 `--max-chars`，最低 256。普通树和追踪输出按行截断，需调整预算或深度。
 - 所有 MCP 工具的 `max_chars` 默认值为 12000 字符，显式设置可提高预算。`context` 还受 `max_tokens` 限制。支持 `detail` 的工具可选 `summary`、`normal` 或 `full`。未解析调用的普通模式最多列出每个调用点的前三个候选，完整模式显示证据链。分组和摘要查询跳过候选遍历。
 - `--group-by location` 按文件、行、列合并不同翻译单元中的记录，显示原始记录数和翻译单元数。同一位置可能有多个宏展开或嵌套表达式。取消分组可查看每条记录。
@@ -1309,7 +1312,7 @@ python -m pytest -q --basetemp .pytest-tmp
 1. **已启动的 MCP 服务进程不会加载新代码**。升级 wheel/源码后，必须重启 Claude Code、
    Codex、dsh，或结束旧的 `cppgraph.mcp_server` 进程。
 2. **旧索引没有新的 `registers` 边**。`cppgraph status` 的 `edges` 里没有 `registers`，
-   说明索引还是旧的；运行 `cppgraph index`（0.5.1 会检测 extraction 版本变化，如 12→13，并自动全量重建）
+   说明索引还是旧的；运行 `cppgraph index`（0.5.2 会检测 extraction 版本变化，如 13→14，并自动全量重建）
    或 `cppgraph index --force`。
 3. 确认实际使用的是哪个包：
 
@@ -1318,7 +1321,7 @@ python -c "import cppgraph; print(cppgraph.__version__, cppgraph.__file__)"
 cppgraph status
 ```
 
-核对导入路径和 `cppgraph: 0.5.1`。边类型取决于项目，未发现注册关系时可能没有 registers。
+核对导入路径和 `cppgraph: 0.5.2`。边类型取决于项目，未发现注册关系时可能没有 registers。
 
 查找旧 MCP 进程（Windows）：
 

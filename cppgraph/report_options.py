@@ -38,8 +38,9 @@ OPTIONS = {
     },
     "diagnostics": {
         **PAGED,
-        "group_by": (["message", "none", "file", "tu", "severity", "cause"], "Group repeated diagnostics by location and message by default"),
+        "group_by": (["message", "none", "file", "tu", "severity", "cause", "origin"], "Group repeated diagnostics by location and message by default"),
         "severity": (["note", "warning", "error", "fatal"], "Compiler severity"),
+        "origin": (["project", "toolchain", "all"], "Diagnostic origin (default: project)"),
         "function": (str, "All translation units containing the function"),
         "message": (str, "Message substring"),
         "file": (str, "Diagnostic file path or suffix"),

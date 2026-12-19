@@ -178,6 +178,12 @@ def cmd_index(args: argparse.Namespace) -> int:
             f"{summary['partial']} partial, {summary['failed']} failed, "
             f"{summary['missing_sources']} missing, mode={summary['mode']}, resumed={summary['resumed']})"
         )
+        if summary.get("toolchain_diagnostics"):
+            print(
+                f"warning: {summary['toolchain_diagnostics']} toolchain diagnostics "
+                f"in {summary['toolchain_tus']} TU(s); not counted as project errors"
+            )
+            print("hint: cppgraph diagnostics --origin toolchain")
     return 0
 
 

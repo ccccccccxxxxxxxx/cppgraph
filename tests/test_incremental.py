@@ -52,7 +52,7 @@ def evidence_snapshot(path):
     out = snapshot(path)
     with Store(path) as store:
         out["diagnostics"] = sorted(tuple(r) for r in store.con.execute(
-            "SELECT tu,severity,file,line,col,message,extras FROM diagnostics"))
+            "SELECT tu,severity,file,line,col,message,extras,origin FROM diagnostics"))
         out["translation_units"] = sorted(tuple(r) for r in store.con.execute(
             "SELECT path,state,diagnostics FROM translation_units"))
         out["files"] = sorted(tuple(r) for r in store.con.execute(

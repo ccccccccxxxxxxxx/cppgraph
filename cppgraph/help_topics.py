@@ -66,7 +66,7 @@ NOTES = {
     "status": "Use one cppgraph mcp --target NAME server per build. Check the mode and clean parse rate before interpreting missing results.",
     "watch": "Uses the current index mode by default. See cppgraph help performance.",
     "mcp": 'Use cppgraph_help with {"topic":"index","language":"cn"} for Chinese CLI help.',
-    "diagnostics": "detail=full with group_by=none also shows libclang ranges, notes, fix-its, category and option; fix-its are not applied.",
+    "diagnostics": "Project diagnostics are shown by default. Diagnostics caused by toolchain headers or compiler intrinsics are classified as toolchain: use --origin toolchain to expand them, or --origin all for both. detail=full with group_by=none also shows libclang ranges, notes, fix-its, category and option; fix-its are not applied.",
 }
 
 

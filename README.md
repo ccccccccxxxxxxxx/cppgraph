@@ -41,7 +41,7 @@
 | `cppgraph_dataflow` | 变量定义/初始化/赋值/使用链，含直接调用参数/返回值；静态近似 |
 | `cppgraph_help` | 按命令或专题查询双语帮助，例如 `{"topic":"index","language":"cn"}` |
 | `cppgraph_status` | 索引状态、所选源文件覆盖率、无错误解析率及待同步文件 |
-| `cppgraph_diagnostics` | 按文件、函数所属翻译单元、严重程度或消息查询诊断 |
+| `cppgraph_diagnostics` | 按文件、函数所属翻译单元、严重程度、消息或来源查询诊断 |
 
 CLI 的 `show` 对应 `cppgraph_node`，`tree` 对应 `cppgraph_call_tree`。多目标用法见 [构建目标与 GCC](docs/BUILD-TARGETS.md)。
 
@@ -54,6 +54,7 @@ CLI 的 `show` 对应 `cppgraph_node`，`tree` 对应 `cppgraph_call_tree`。多
 > 无法解析的调用用 `cppgraph unresolved` 审计。
 > 用 `cppgraph unresolved --category external --group-by function` 汇总外部调用。
 > 用 `cppgraph diagnostics --function main` 检查相关翻译单元的诊断。
+> 诊断默认只显示项目问题；工具链头/编译器内建导致的诊断以告警计数，用 `cppgraph diagnostics --origin toolchain` 展开。
 > 变量查询需要先运行 `cppgraph index --mode full`。
 > 用 `cppgraph dataflow --shared` 查找多个函数访问的全局变量和字段。
 > 变量来源链用 `cppgraph dataflow VARIABLE`（同名局部变量加 `--function`）。
@@ -78,14 +79,14 @@ python -m pip install -e .
 
 ```cmd
 python -m pip install libclang
-python scripts/build_bundled_wheel.py --stage build/package-0.5.1 --dist build/out-0.5.1
-:: 产物: build\out-0.5.1\cppgraph-0.5.1-py3-none-win_amd64.whl（约 26 MB）
+python scripts/build_bundled_wheel.py --stage build/package-0.5.2 --dist build/out-0.5.2
+:: 产物: build\out-0.5.2\cppgraph-0.5.2-py3-none-win_amd64.whl（约 26 MB）
 ```
 
 新电脑只需要：
 
 ```cmd
-python -m pip install cppgraph-0.5.1-py3-none-win_amd64.whl
+python -m pip install cppgraph-0.5.2-py3-none-win_amd64.whl
 cppgraph -h
 ```
 

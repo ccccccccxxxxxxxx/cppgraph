@@ -95,9 +95,15 @@ class Reports:
                 + "See diagnostics.")
 
     def diagnostics(self, *, file=None, tu=None, function=None, severity=None, message=None,
-                    group_by="message", detail="normal", limit=50, cursor=0, max_chars=0):
+                    origin="project", group_by="message", detail="normal", limit=50,
+                    cursor=0, max_chars=0):
         if not self.store._has_table("diagnostics"):
             return "Structured diagnostics unavailable. Run cppgraph index."
+        has_origin = self.store._has_column("diagnostics", "origin")
+        if origin not in (None, "all", "project", "toolchain"):
+            return f"Invalid diagnostic origin: {origin}"
+        if origin == "toolchain" and not has_origin:
+            return "Toolchain diagnostic classification unavailable. Run cppgraph index."
         clauses, params = [], []
         path_filter("file", file, clauses, params)
         path_filter("tu", tu, clauses, params)
@@ -114,6 +120,9 @@ class Reports:
         if message:
             clauses.append("instr(lower(message),lower(?))>0")
             params.append(message)
+        if origin not in (None, "all") and has_origin:
+            clauses.append("origin=?")
+            params.append(origin)
         base = " FROM diagnostics" + where(clauses)
         if group_by == "none":
             sql = "SELECT *,1 AS hits,1 AS units" + base + " ORDER BY file,line,col,tu,rowid"
@@ -121,7 +130,8 @@ class Reports:
             sql = ("SELECT severity,message,file,line,col,min(tu) tu,count(*) hits,count(distinct tu) units"
                    + base + " GROUP BY severity,message,file,line,col ORDER BY hits DESC,file,line,col,severity,message")
         else:
-            key = {"file": "file", "tu": "tu", "severity": "severity", "cause": DIAGNOSTIC_KIND}[group_by]
+            key = {"file": "file", "tu": "tu", "severity": "severity", "cause": DIAGNOSTIC_KIND,
+                   "origin": "origin"}[group_by]
             sql = (f"SELECT {key} AS label,count(*) hits,count(distinct tu) units"
                    + base + " GROUP BY 1 ORDER BY hits DESC,1")
         total = self.store.con.execute("SELECT count(*) FROM (" + sql + ")", params).fetchone()[0]
@@ -131,6 +141,8 @@ class Reports:
                 return f"{label}: {r['hits']} diagnostics in {r['units']} TU(s)"
             loc = f"{self._rel(r['file'])}:{r['line']}:{r['col']}"
             text = f"[{r['severity']}] {r['message']} ({r['units']} TU)"
+            if "origin" in r.keys() and r["origin"] == "toolchain":
+                text += " [toolchain]"
             if detail != "summary":
                 text += " at " + loc
             if detail == "full" or group_by == "none":
@@ -162,7 +174,14 @@ class Reports:
             return text
         rows = self._paged(sql, params, limit, cursor)
         scope = " in related translation units" if function else ""
-        return page(f"Diagnostics{scope}: {total} results (group_by={group_by})",
+        note = ""
+        if has_origin and origin == "project":
+            hidden = self.store.con.execute(
+                "SELECT count(*) FROM diagnostics WHERE origin='toolchain'"
+            ).fetchone()[0]
+            if hidden:
+                note = f"; {hidden} toolchain diagnostics hidden (use --origin toolchain)"
+        return page(f"Diagnostics{scope}: {total} results (group_by={group_by}){note}",
                     (render(r) for r in rows), total, cursor, max_chars)
 
     def unresolved(self, limit=100, tu=None, file=None, category=None, *, group_by="evidence", reason=None,

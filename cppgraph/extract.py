@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import json
+import re
 import time
 from functools import lru_cache
 from typing import Any, Iterable
@@ -366,6 +367,26 @@ def _diag_extra(diag: Any) -> str:
     return json.dumps(out, ensure_ascii=False, separators=(",", ":")) if out else ""
 
 
+def _diag_origin(diag: Any, message: str) -> str:
+    """Return project or toolchain for one libclang diagnostic."""
+    try:
+        if getattr(getattr(diag, "location", None), "is_in_system_header", False):
+            return "toolchain"
+    except Exception:
+        pass
+    lower = message.lower()
+    # Resolved intrinsics in a compiler header are caught by the location
+    # check above. Clang also reports a few GCC ARM intrinsics at the call
+    # site (for example __dmb / __wfi); those are toolchain incompatibilities,
+    # not project symbols, and must not be counted as project errors.
+    if "__builtin" in message:
+        return "toolchain"
+    if ("undeclared" in lower or "must be a constant integer" in lower) and re.search(
+            r"'(__[A-Za-z0-9_]+)'", message):
+        return "toolchain"
+    return "project"
+
+
 def _node_record(cur: Any, path: str, kind: str) -> dict[str, Any] | None:
     loc = cur.location
     if not loc.file or loc.line <= 0:
@@ -417,6 +438,9 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
     tu_path = task["tu"]
     mode = task.get("mode", "full")
     args = list(task.get("args") or [])
+    # Do not let the default 20-error limit stop parsing the rest of a TU:
+    # compiler-header diagnostics are classified as toolchain warnings below.
+    args.append("-ferror-limit=0")
     source_encoding = str(task.get("source_encoding") or "").strip().lower()
     result: dict[str, Any] = {
         "tu": tu_path,
@@ -429,6 +453,7 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
         "files": [],
         "errors": [],
         "error_count": 0,
+        "toolchain_count": 0,
         "elapsed": 0.0,
     }
     try:
@@ -767,21 +792,25 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
                 sev = int(getattr(diag, "severity", 0) or 0)
                 if sev:
                     loc = getattr(diag, "location", None)
+                    message = getattr(diag, "spelling", "") or ""
+                    origin = _diag_origin(diag, message)
                     result["diagnostics"].append((
                         {1: "note", 2: "warning", 3: "error", 4: "fatal"}.get(sev, "unknown"),
                         source_path(loc.file.name) if getattr(loc, "file", None) else "",
                         getattr(loc, "line", 0), getattr(loc, "column", 0),
-                        getattr(diag, "spelling", "") or "",
+                        message,
                         _diag_extra(diag),
+                        origin,
                     ))
-                if sev >= 3:
-                    error_count += 1
-                    if len(errors) < 5:
-                        loc = getattr(diag, "location", None)
-                        where = ""
-                        if loc is not None and getattr(loc, "file", None):
-                            where = f"{source_path(loc.file.name)}:{getattr(loc, 'line', 0)}: "
-                        errors.append(where + (getattr(diag, "spelling", "") or "")[:300])
+                    if origin == "toolchain":
+                        result["toolchain_count"] += 1
+                    elif sev >= 3:
+                        error_count += 1
+                        if len(errors) < 5:
+                            where = ""
+                            if loc is not None and getattr(loc, "file", None):
+                                where = f"{source_path(loc.file.name)}:{getattr(loc, 'line', 0)}: "
+                            errors.append(where + message[:300])
         except Exception as exc:
             errors.append(f"diagnostic extraction failed: {exc}")
 

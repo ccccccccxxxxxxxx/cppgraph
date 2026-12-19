@@ -1192,13 +1192,32 @@ class Query(Reports):
                 lines.append(f"  Source coverage (selected TUs): {indexed}/{selected} ({indexed/selected:.1%})")
                 lines.append(f"  Clean parse rate: {stats['success']}/{selected} ({stats['success']/selected:.1%})")
             if self.store._has_table("diagnostics"):
-                counts = self.store.con.execute("SELECT severity,count(*) FROM diagnostics GROUP BY severity")
-                lines.append("  Diagnostics: " + (", ".join(f"{k}={v}" for k,v in counts) or "none"))
+                has_origin = self.store._has_column("diagnostics", "origin")
+                diagnostic_where = "" if not has_origin else " WHERE origin!='toolchain'"
+                counts = self.store.con.execute(
+                    "SELECT severity,count(*) FROM diagnostics" + diagnostic_where +
+                    " GROUP BY severity"
+                )
+                label = "Project diagnostics" if has_origin else "Diagnostics"
+                lines.append(f"  {label}: " + (", ".join(f"{k}={v}" for k,v in counts) or "none"))
+                error_where = "WHERE severity IN ('error','fatal')"
+                if has_origin:
+                    error_where += " AND origin!='toolchain'"
                 causes = self.store.con.execute(
-                    f"SELECT {DIAGNOSTIC_KIND},count(*) FROM diagnostics "
-                    "WHERE severity IN ('error','fatal') GROUP BY 1 ORDER BY 1"
+                    f"SELECT {DIAGNOSTIC_KIND},count(*) FROM diagnostics " +
+                    error_where + " GROUP BY 1 ORDER BY 1"
                 )
                 lines.append("  Error classes (heuristic): " + (", ".join(f"{k}={v}" for k,v in causes) or "none"))
+                if has_origin:
+                    toolchain_count, toolchain_tus = self.store.con.execute(
+                        "SELECT count(*),count(distinct tu) FROM diagnostics WHERE origin='toolchain'"
+                    ).fetchone()
+                    if toolchain_count:
+                        lines.append(
+                            f"  Toolchain diagnostics: {toolchain_count} in {toolchain_tus} TU(s) "
+                            "(warning; not project errors)"
+                        )
+                        lines.append("    inspect: cppgraph diagnostics --origin toolchain")
             absent = json.loads(self.store.meta_get("missing_sources") or "[]")
             if selected:
                 lines.append(f"  Missing selected TUs: {max(0, selected-indexed-stats['failed'])}")

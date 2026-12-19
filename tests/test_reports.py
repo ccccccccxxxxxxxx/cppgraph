@@ -95,6 +95,8 @@ def test_diagnostics_native_detail_and_old_schema(tmp_path):
 
     with sqlite3.connect(db) as con:
         con.execute("ALTER TABLE diagnostics DROP COLUMN extras")
+        con.execute("DROP INDEX IF EXISTS ix_diag_origin")
+        con.execute("ALTER TABLE diagnostics DROP COLUMN origin")
     old = Query(str(db), project=str(tmp_path))
     try:
         old_text = old.diagnostics(group_by="none", detail="full", limit=30)
@@ -104,6 +106,7 @@ def test_diagnostics_native_detail_and_old_schema(tmp_path):
         old.close()
     with Store(db, create=True) as store:
         assert store._has_column("diagnostics", "extras")
+        assert store._has_column("diagnostics", "origin")
 
 def test_access_and_candidate_queries(tmp_path):
     code = """int state;

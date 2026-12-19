@@ -155,7 +155,8 @@ CREATE TABLE IF NOT EXISTS diagnostics(
   line INTEGER NOT NULL,
   col INTEGER NOT NULL,
   message TEXT NOT NULL,
-  extras TEXT NOT NULL DEFAULT ''
+  extras TEXT NOT NULL DEFAULT '',
+  origin TEXT NOT NULL DEFAULT 'project'
 );
 CREATE INDEX IF NOT EXISTS ix_diag_tu ON diagnostics(tu);
 CREATE INDEX IF NOT EXISTS ix_diag_file ON diagnostics(file,line);
@@ -309,6 +310,11 @@ class Store:
                 self.con.execute(
                     "ALTER TABLE diagnostics ADD COLUMN extras TEXT NOT NULL DEFAULT ''"
                 )
+            if not self._has_column("diagnostics", "origin"):
+                self.con.execute(
+                    "ALTER TABLE diagnostics ADD COLUMN origin TEXT NOT NULL DEFAULT 'project'"
+                )
+            self.con.execute("CREATE INDEX IF NOT EXISTS ix_diag_origin ON diagnostics(origin,tu)")
             self.con.execute("CREATE TEMP TABLE new_categories(category TEXT PRIMARY KEY)")
             self.con.execute("CREATE TEMP TABLE changed_calls(file TEXT PRIMARY KEY)")
             self.con.execute("CREATE TEMP TABLE changed_nodes(id TEXT PRIMARY KEY)")
@@ -554,13 +560,18 @@ class Store:
         )
 
         self.con.execute("DELETE FROM diagnostics WHERE tu=?", (tu,))
-        records = [tuple(r)[:5] + (tuple(r)[5] if len(r) > 5 else "",)
-                   for r in diagnostics]
-        if not any(d[0] in ("error", "fatal") for d in records):
-            records.extend(("error", tu, 0, 0, message, "") for message in errors)
+        records = []
+        for raw in diagnostics:
+            record = tuple(raw)
+            if len(record) < 6:
+                record += ("",) * (6 - len(record))
+            origin = record[6] if len(record) > 6 and record[6] in ("project", "toolchain") else "project"
+            records.append(record[:6] + (origin,))
+        if not any(d[0] in ("error", "fatal") and d[6] == "project" for d in records):
+            records.extend(("error", tu, 0, 0, message, "", "project") for message in errors)
         self.con.executemany(
-            "INSERT INTO diagnostics(tu,severity,file,line,col,message,extras) "
-            "VALUES(?,?,?,?,?,?,?)",
+            "INSERT INTO diagnostics(tu,severity,file,line,col,message,extras,origin) "
+            "VALUES(?,?,?,?,?,?,?,?)",
             ((tu, *record) for record in records),
         )
 
