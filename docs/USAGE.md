@@ -935,7 +935,23 @@ cppgraph ast --file src/main.cpp --line 42 --column 9
 - 输出为缩进树：Clang cursor 的 kind、spelling/type 及 file:line:column；达到深度/节点上限会明确提示；
 - 只读，不写索引。每次调用重新解析一个 TU，可能比普通 SQLite 查询慢。
 
+### 5.16 `declarations`、`type-definition`、`type-hierarchy`
+
+对应 IDE 的 Go to Declaration / Prototype、Go to Type Definition 和类型层次。
+
+```cmd
+cppgraph declarations compute
+cppgraph type-definition Holder::ptr
+cppgraph type-hierarchy Leaf --depth 4
+```
+
+- `declarations SYMBOL`：列出声明/原型和定义位置，包括头文件中的声明；同一 TU 内也分别保留声明与定义记录；
+- `type-definition SYMBOL`：用 libclang 解析声明的类型，指针/引用/数组取元素类型，再返回类型定义位置；内建类型会说明无可查类型定义；
+- `type-hierarchy CLASS [--depth N] [--limit N]`：沿 `inherits` 边向上列基类、向下列派生类型（默认 depth 4、limit 100）；方法重写用 `implementations`；
+- MCP 工具：`cppgraph_declarations`、`cppgraph_type_definition`、`cppgraph_type_hierarchy`；均支持 `max_chars`。
+
 ---
+
 
 
 ## 6. 典型工作流
@@ -1151,6 +1167,9 @@ cppgraph help troubleshooting --cn
 | `cppgraph_unresolved` | `limit`, `tu`, `file`, `category`, `reason`, `function`, `group_by`, `cursor` |
 | `cppgraph_references` | `symbol`, `limit`, `cursor`, `detail`, `max_chars` |
 | `cppgraph_ast` | `symbol` 或 `file`+`line`/`column`, `depth`, `limit`, `max_chars` |
+| `cppgraph_declarations` | `symbol`, `max_chars` |
+| `cppgraph_type_definition` | `symbol`, `max_chars` |
+| `cppgraph_type_hierarchy` | `symbol`, `depth`, `limit`, `max_chars` |
 | `cppgraph_help` | `topic`（默认 overview）、`language`（en 或 cn）、`max_chars` |
 | `cppgraph_status` | `detail`, `max_chars` |
 | `cppgraph_diagnostics` | `file`, `tu`, `function`, `severity`, `message`, `origin`, `group_by`, `limit`, `cursor` |
@@ -1397,6 +1416,9 @@ python -m cppgraph unresolved [--limit N] [--tu TU] [--file FILE] [--project P] 
 python -m cppgraph references SYMBOL [--limit N] [--cursor N] [--project P] [--db DB]
 python -m cppgraph ast [SYMBOL] [--file FILE] [--line N] [--column N] [--depth N] [--limit N]
                            [--project P] [--db DB]
+python -m cppgraph declarations SYMBOL [--project P] [--db DB]
+python -m cppgraph type-definition SYMBOL [--project P] [--db DB]
+python -m cppgraph type-hierarchy CLASS [--depth N] [--limit N] [--project P] [--db DB]
 python -m cppgraph context QUERY [--max-files N] [--max-tokens N] [--project P] [--db DB]
                            (alias of context; takes multiple words)
 python -m cppgraph mcp     [--db DB] [--project P]

@@ -537,6 +537,7 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
             tu_path, args=args, unsaved_files=unsaved, options=parse_options
         )
         nodes_by_id: dict[str, dict[str, Any]] = {}
+        node_records: dict[tuple[str, str, int, int, int], dict[str, Any]] = {}
         edges: list[dict[str, Any]] = []
         unresolved: list[dict[str, Any]] = []
         includes: list[dict[str, Any]] = []
@@ -550,6 +551,10 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
             cur = nodes_by_id.get(nid)
             if cur is None or (rec["is_def"] and not cur["is_def"]):
                 nodes_by_id[nid] = rec
+            # Keep separate declaration/definition records for one USR so
+            # declarations remain queryable even inside the same TU.
+            node_records[(nid, rec["file"], int(rec["line"]), int(rec["col"]),
+                          int(rec["is_def"]))] = rec
             seen_files.add(os.path.normpath(rec["file"]))
 
         def stub_for(target: Any) -> dict[str, Any] | None:
@@ -855,6 +860,7 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
             errors.append(f"diagnostic extraction failed: {exc}")
 
         result["nodes"] = list(nodes_by_id.values())
+        result["node_records"] = list(node_records.values())
         result["edges"] = edges
         result["includes"] = includes
         result["unresolved"] = unresolved

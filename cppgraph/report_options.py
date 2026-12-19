@@ -22,6 +22,9 @@ OPTIONS = {
         **PAGED,
     },
     "ast": {"max_chars": DISPLAY["max_chars"]},
+    "declarations": {"max_chars": DISPLAY["max_chars"]},
+    "type_definition": {"max_chars": DISPLAY["max_chars"]},
+    "type_hierarchy": {"max_chars": DISPLAY["max_chars"]},
     "unresolved": {
         "category": (["external", "builtin", "indirect", "ambiguous", "unknown"], "Filter by call classification"),
         **PAGED, **RELATED,

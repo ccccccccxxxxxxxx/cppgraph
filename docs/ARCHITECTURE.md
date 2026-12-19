@@ -46,7 +46,7 @@ CLI 未显式选模式时优先沿用已有索引模式。直接调用 Python �
 | 数据 | 作用与约束 |
 |---|---|
 | `meta`、`files`、`translation_units`、`diagnostics`、`missing_headers` | 索引版本、构建输入、文件变化、TU 状态与缺失依赖。成功、部分成功、失败和缺失输入分别统计 |
-| `node_variants`、`node_owners`、`nodes` | 按 TU 保存符号变体归属，合并为可查询节点。更新某个 TU 时保留其他 TU 仍持有的定义或声明 |
+| `node_variants`、`node_owners`、`nodes` | 按 TU 保存符号变体归属（包括同一 USR 的声明和定义记录），合并为可查询节点。更新某个 TU 时保留其他 TU 仍持有的定义或声明 |
 | `edges`、`includes` | 记录源、目标、类别、位置与所属 TU。反向包含遍历保持同一 TU，避免把互斥的宏配置拼在一起 |
 | `unresolved_calls` | 原始调用记录，保留 TU、源码位置、类别、原因和候选相关信息 |
 | `uc_facts`、`uc_locations`、`uc_seek`、`meta.call_catalog` | 证据聚合、位置聚合、原始分页起点和计数缓存。`call_catalog` 是 meta 表中的键。改动后核对原始行数、分组权重与不同 TU 数 |

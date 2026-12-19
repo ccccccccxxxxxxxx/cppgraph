@@ -24,7 +24,7 @@ Windows 上若 `python` 无法启动，先执行 `Get-Command python -All`。如
 |---|---|
 | 参数、宏、编码、构建目标 | `test_compdb.py`、`test_source_encoding.py`、`test_source_sets.py`、`test_keil.py`、`test_build_targets.py`、`test_gcc_build.py` |
 | AST、签名、模板和虚调用 | `test_cpp_calls.py`、`test_call_accuracy.py`、`test_navigation_regressions.py`、`test_pipeline.py` |
-| 函数指针、引用与语义 | `test_indirect.py`、`test_references.py`、`test_ast_query.py`、`test_semantics.py` |
+| 函数指针、引用与语义 | `test_indirect.py`、`test_references.py`、`test_ast_query.py`、`test_symbol_navigation.py`、`test_semantics.py` |
 | 写库、恢复、进度和分页 | `test_incremental.py`、`test_scaling.py`、`test_index_progress.py`、`test_reports.py`、`test_report_scaling.py`、`test_reliability.py` |
 | CLI、帮助、MCP 与安装 | `test_help_format.py`、`test_mcp.py`、`test_agent.py`、`test_uninstall.py` |
 

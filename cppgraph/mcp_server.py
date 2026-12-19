@@ -310,6 +310,44 @@ TOOLS.append({
 })
 
 
+TOOLS.append({
+    "name": "cppgraph_declarations",
+    "description": (
+        "Show declaration/prototype and definition sites for a symbol, including "
+        "separate declarations recorded in headers (from indexed node variants). "
+        "Use for Go to Declaration or Jump to Prototype."
+    ),
+    "inputSchema": {"type": "object", "properties": {
+        "symbol": {"type": "string"},
+    }, "required": ["symbol"]},
+})
+
+TOOLS.append({
+    "name": "cppgraph_type_definition",
+    "description": (
+        "Go to Type Definition: resolve the declared type of a symbol (variable, "
+        "field or parameter), unwrap pointer/reference/array types, and return "
+        "the type's definition site. Reparses one translation unit with libclang."
+    ),
+    "inputSchema": {"type": "object", "properties": {
+        "symbol": {"type": "string"},
+    }, "required": ["symbol"]},
+})
+
+TOOLS.append({
+    "name": "cppgraph_type_hierarchy",
+    "description": (
+        "Show the type hierarchy for a class or struct: base types upward and "
+        "derived types downward through inherits edges, with depth and node "
+        "limits. Use cppgraph_implementations for method overrides."
+    ),
+    "inputSchema": {"type": "object", "properties": {
+        "symbol": {"type": "string"},
+        "depth": {"type": "integer", "default": 4, "minimum": 1, "maximum": 12},
+        "limit": {"type": "integer", "default": 100, "minimum": 1, "maximum": 1000},
+    }, "required": ["symbol"]},
+})
+
 _add_report_options()
 
 
@@ -443,6 +481,24 @@ def _dispatch(q, name, args, opts):
             depth=_as_int(args.get("depth"), 2, 0, 12),
             limit=_as_int(args.get("limit"), 80, 1, 1000), **opts,
         )
+    if name == "cppgraph_declarations":
+        symbol = str(args.get("symbol", "")).strip()
+        if not symbol:
+            return "cppgraph_declarations needs a non-empty 'symbol' argument."
+        return q.declarations(symbol, **opts)
+    if name == "cppgraph_type_definition":
+        symbol = str(args.get("symbol", "")).strip()
+        if not symbol:
+            return "cppgraph_type_definition needs a non-empty 'symbol' argument."
+        return q.type_definition(symbol, **opts)
+    if name == "cppgraph_type_hierarchy":
+        symbol = str(args.get("symbol", "")).strip()
+        if not symbol:
+            return "cppgraph_type_hierarchy needs a non-empty 'symbol' argument."
+        return q.type_hierarchy(
+            symbol, depth=_as_int(args.get("depth"), 4, 1, 12),
+            limit=_as_int(args.get("limit"), 100, 1, 1000), **opts,
+        )
     if name == "cppgraph_status":
         return q.status(**opts)
     if name == "cppgraph_diagnostics":
@@ -500,8 +556,10 @@ def _handle(q: Query, msg: dict[str, Any]) -> dict[str, Any] | None:
                         "to audit unresolved call sites. Use cppgraph_references to find every "
                         "indexed use site of a symbol (fields and locals included). "
                         "Use cppgraph_ast to inspect the Clang AST for a symbol or a file/line "
-                        "(depth-limited; the TU is reparsed on demand). "
-                        "Use cppgraph_diagnostics to inspect related TUs."
+                        "(depth-limited; the TU is reparsed on demand). Use cppgraph_declarations "
+                        "for declaration/prototype sites, cppgraph_type_definition for a "
+                        "symbol's type definition, and cppgraph_type_hierarchy for "
+                        "base/derived types. Use cppgraph_diagnostics to inspect related TUs."
                     ),
                 },
             }

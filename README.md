@@ -40,6 +40,9 @@
 | `cppgraph_unresolved` | 列出无法解析目标的调用点（file:line + TU），审计用 |
 | `cppgraph_references` | 查找符号（函数、字段、变量、类型）在哪些地方被引用，类似 IDE 的 Find All References |
 | `cppgraph_ast` | 按需解析并查询 Clang AST：符号、文件、源码行，返回有深度/节点上限的 cursor 树 |
+| `cppgraph_declarations` | 查看符号的声明/原型位置和定义位置 |
+| `cppgraph_type_definition` | 根据变量/字段/参数等的声明类型查找类型定义位置 |
+| `cppgraph_type_hierarchy` | 查看类/结构体的基类和派生类型层次 |
 | `cppgraph_help` | 按命令或专题查询双语帮助，例如 `{"topic":"index","language":"cn"}` |
 | `cppgraph_status` | 索引状态、所选源文件覆盖率、无错误解析率及待同步文件 |
 | `cppgraph_diagnostics` | 按文件、函数所属翻译单元、严重程度、消息或来源查询诊断 |
@@ -59,6 +62,7 @@ CLI 的 `show` 对应 `cppgraph_node`，`tree` 对应 `cppgraph_call_tree`。多
 > 找字段、全局/局部变量、函数或类型的全部引用：`cppgraph references A::member`（MCP 工具 `cppgraph_references`），返回 file:line 和源码上下文。
 > 这是语义引用位置查询，不是变量数据流分析；同名符号可用限定名、签名或 id 消歧。
 > 查 Clang AST：`cppgraph ast bump`、`cppgraph ast --file path/to/file.cpp --line 20`，或 MCP `cppgraph_ast`；按需用 libclang 重解析一个编译单元，只读。
+> 查声明/原型用 `cppgraph declarations SYMBOL`；查声明类型的定义用 `cppgraph type-definition SYMBOL`；查基类/派生类型层次用 `cppgraph type-hierarchy CLASS`。
 > `cppgraph_path` 也会遍历 `[registered]` 边（与 callers/call_tree/impact 一致），
 > 因此“任务入口 → 业务函数”的链路可以直接查；输出会标 `[registered]`。
 

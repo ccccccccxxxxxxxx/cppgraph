@@ -399,7 +399,7 @@ def _index_project(
                         "INSERT INTO missing_headers(tu,path) VALUES(?,?)",
                         ((tu, path) for path in missing[tu]),
                     )
-                store.add_unit_nodes(tu, res.get("nodes", []))
+                store.add_unit_nodes(tu, res.get("node_records") or res.get("nodes", []))
                 store.insert_edges(res.get("edges", ()))
                 store.insert_includes(res.get("includes", ()))
                 store.insert_unresolved_calls(res.get("unresolved", ()), replace_tu=tu if replacing else None)

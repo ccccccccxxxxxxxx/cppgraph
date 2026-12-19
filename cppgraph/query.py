@@ -194,6 +194,40 @@ class Query(Reports):
             lines.append(note)
         return bounded("\n".join(lines), max_chars)
 
+    def declarations(self, symbol: str, *, max_chars: int = 0) -> str:
+        """List every indexed declaration/prototype site for a symbol."""
+        nodes, err = self._resolve(symbol)
+        if err:
+            return bounded(err, max_chars)
+        if not nodes:
+            return bounded(f"No symbol found for '{symbol}'.", max_chars)
+        lines: list[str] = []
+        for n in nodes[:5]:
+            records = self.store.node_variants(n["id"])
+            decls = [r for r in records if not int(r.get("is_def") or 0)]
+            defs = [r for r in records if int(r.get("is_def") or 0)]
+            lines.append(f"Declarations of {self._label(n)}: "
+                         f"{len(decls)} declaration(s), {len(defs)} definition(s)")
+            if decls:
+                for rec in decls:
+                    sig = _short(str(rec.get("sig") or ""), 200)
+                    lines.append(
+                        f"  declaration: {self._rel(str(rec.get('file') or ''))}:"
+                        f"{int(rec.get('line') or 0)}:{int(rec.get('col') or 0)}"
+                        + (f"  {sig}" if sig else "")
+                    )
+            else:
+                lines.append("  (no separate declaration or prototype indexed)")
+            for rec in defs:
+                lines.append(
+                    f"  definition: {self._rel(str(rec.get('file') or ''))}:"
+                    f"{int(rec.get('line') or 0)}:{int(rec.get('col') or 0)}"
+                )
+            if not defs:
+                lines.append("  (no definition in the indexed compile units)")
+            lines.append(f"  id:{n['id']}")
+        return bounded("\n".join(lines), max_chars)
+
     @staticmethod
     def _count_nodes(items: Iterable[dict[str, Any]]) -> int:
         return len({i["node"]["id"] for i in items})
@@ -507,6 +541,49 @@ class Query(Reports):
             else:
                 lines.append(f"{self._label(n)} is not a class or method; no implementations.")
         return chr(10).join(lines)
+
+    def type_hierarchy(
+        self, symbol: str, *, depth: int = 4, limit: int = 100, max_chars: int = 0,
+    ) -> str:
+        """Show base types (upward) and derived types (downward) for a class/struct."""
+        nodes, err = self._resolve(symbol)
+        if err:
+            return bounded(err, max_chars)
+        kinds = {"class", "struct", "union", "class_template"}
+        lines: list[str] = []
+        for n in nodes[:5]:
+            if n.get("kind") not in kinds:
+                lines.append(
+                    f"{self._label(n)} is not a class or struct; "
+                    "type hierarchy applies to types (use implementations for methods)."
+                )
+                continue
+            lines.append(f"Type hierarchy for {self._label(n)} (depth {max(1, int(depth))}):")
+            up = self.store.bfs([n["id"]], depth=max(1, int(depth)), direction="forward",
+                                kinds=("inherits",), max_nodes=int(limit) + 1)
+            lines.append("  base types:")
+            count = sum(len(level) for level in up)
+            if not count:
+                lines.append("    (none)")
+            for level, rows in enumerate(up, 1):
+                for item in rows:
+                    lines.append(
+                        f"    [depth {level}] {self._label(item['node'])}  "
+                        f"{self._where(item['node'])}"
+                    )
+            down = self.store.bfs([n["id"]], depth=max(1, int(depth)), direction="reverse",
+                                  kinds=("inherits",), max_nodes=int(limit) + 1)
+            lines.append("  derived types:")
+            count = sum(len(level) for level in down)
+            if not count:
+                lines.append("    (none)")
+            for level, rows in enumerate(down, 1):
+                for item in rows:
+                    lines.append(
+                        f"    [depth {level}] {self._label(item['node'])}  "
+                        f"{self._where(item['node'])}"
+                    )
+        return bounded("\n".join(lines), max_chars)
 
     def affected(self, files: list[str] | None = None, tests_only: bool = False) -> str:
         if not files:
@@ -968,6 +1045,12 @@ class Query(Reports):
 
         return ast_query(self, symbol, file=file, line=line, column=column,
                          depth=depth, limit=limit, max_chars=max_chars)
+
+    def type_definition(self, symbol: str, *, max_chars: int = 0) -> str:
+        """Resolve the declared type of a symbol and return its type-definition site."""
+        from .ast_query import type_definition_query
+
+        return type_definition_query(self, symbol, max_chars=max_chars)
 
     def _func_label(self, func_id: str) -> str:
         if not func_id:

@@ -668,6 +668,30 @@ def cmd_ast(args: argparse.Namespace) -> int:
     )
 
 
+def cmd_declarations(args: argparse.Namespace) -> int:
+    return _with_query(
+        args,
+        lambda q: q.declarations(args.symbol, **options("declarations", vars(args))),
+    )
+
+
+def cmd_type_definition(args: argparse.Namespace) -> int:
+    return _with_query(
+        args,
+        lambda q: q.type_definition(args.symbol, **options("type_definition", vars(args))),
+    )
+
+
+def cmd_type_hierarchy(args: argparse.Namespace) -> int:
+    return _with_query(
+        args,
+        lambda q: q.type_hierarchy(
+            args.symbol, depth=args.depth, limit=args.limit,
+            **options("type_hierarchy", vars(args)),
+        ),
+    )
+
+
 def cmd_cycles(args: argparse.Namespace) -> int:
     q = Query(_find_db(args), project=getattr(args, "project", None))
     try:
@@ -918,6 +942,29 @@ Command format:
     pa.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
     _report_options(pa, "ast")
     pa.set_defaults(func=cmd_ast)
+
+    pdecl = command("declarations", help="Show declaration/prototype and definition sites for a symbol")
+    pdecl.add_argument("symbol", help="Symbol name, e.g. helper or A::member")
+    pdecl.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
+    pdecl.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
+    _report_options(pdecl, "declarations")
+    pdecl.set_defaults(func=cmd_declarations)
+
+    ptd = command("type-definition", help="Go to the definition of a symbol's declared type")
+    ptd.add_argument("symbol", help="Symbol or variable name, e.g. Holder::ptr")
+    ptd.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
+    ptd.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
+    _report_options(ptd, "type_definition")
+    ptd.set_defaults(func=cmd_type_definition)
+
+    pth = command("type-hierarchy", help="Show base types and derived types for a class or struct")
+    pth.add_argument("symbol", help="Class or struct name, e.g. Derived")
+    pth.add_argument("-d", "--depth", type=int, default=4, help="Hierarchy depth to show (default: %(default)s)")
+    pth.add_argument("-n", "--limit", type=int, default=100, help="Maximum hierarchy nodes to show (default: %(default)s)")
+    pth.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
+    pth.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
+    _report_options(pth, "type_hierarchy")
+    pth.set_defaults(func=cmd_type_hierarchy)
 
     for name, help_text in (("callers", "Who calls a symbol"), ("callees", "What a symbol calls")):
         sp = command(name, help=help_text)

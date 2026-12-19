@@ -845,6 +845,27 @@ class Store:
         ph = ",".join("?" for _ in ids)
         return [dict(r) for r in self._rows(f"SELECT * FROM nodes WHERE id IN ({ph})", ids)]
 
+    def node_variants(self, node_id: str) -> list[dict[str, Any]]:
+        """All declaration/definition records merged into one node, de-duplicated."""
+        out: list[dict[str, Any]] = []
+        seen: set[tuple[str, int, int, int]] = set()
+        for row in self._rows("SELECT payload FROM node_variants WHERE node_id=?", (node_id,)):
+            try:
+                rec = json.loads(row["payload"])
+            except Exception:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            key = (str(rec.get("file") or ""), int(rec.get("line") or 0),
+                   int(rec.get("col") or 0), int(rec.get("is_def") or 0))
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(rec)
+        out.sort(key=lambda rec: (not rec.get("is_def"), str(rec.get("file") or ""),
+                                  int(rec.get("line") or 0), int(rec.get("col") or 0)))
+        return out
+
     def search(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
         tokens = _TOKEN_RE.findall(query or "")
         if not tokens:

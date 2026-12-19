@@ -171,6 +171,89 @@ def _node_line(query, cur: Any) -> str:
     return text[:300] + where
 
 
+def _symbol_cursor(query, symbol: str):
+    """Resolve an indexed symbol and return its largest AST cursor."""
+    nodes, err = query._resolve(symbol)
+    if err:
+        return None, None, err
+    node = next((n for n in nodes if n.get("is_def")), nodes[0])
+    file = node.get("file") or ""
+    line = int(node.get("line") or 0)
+    column = int(node.get("col") or 0)
+    if not file or not line:
+        return None, node, f"Symbol {symbol!r} has no source location."
+    if not os.path.isabs(file) and query.project:
+        file = os.path.join(query.project, file)
+    try:
+        entries = _load_entries(query)
+    except Exception as exc:
+        return None, node, f"cannot load the compile database for AST query: {exc}"
+    entry, tu_path = _entry_for(query, entries, file)
+    if entry is None:
+        return None, node, (
+            f"{file} is not a translation unit in the compile database and no indexed TU includes it."
+        )
+    try:
+        tu = _parse(query, entry, tu_path, file)
+    except Exception as exc:
+        return None, node, f"AST parse failed: {type(exc).__name__}: {exc}"
+    candidates = _find_nodes(tu, file, line, column)
+    if not candidates:
+        return None, node, f"No AST node at {file}:{line}:{column} in the indexed TU."
+    return candidates[0], node, None
+
+
+def type_definition_query(query, symbol: str, *, max_chars: int = 0) -> str:
+    """Go to Type Definition for a symbol's declared (possibly pointer/array) type."""
+    from .reports import bounded
+
+    cur, node, err = _symbol_cursor(query, symbol)
+    if err:
+        return bounded(err, max_chars)
+    try:
+        typ = cur.type
+        spelling = typ.spelling or ""
+    except Exception as exc:
+        return bounded(f"cannot inspect type: {type(exc).__name__}: {exc}", max_chars)
+    lines = [f"Type definition for {query._label(node)}", f"  declared type: {spelling}"]
+    try:
+        kind = typ.kind.name
+        # Go to the pointee/element type for pointer, reference and array types.
+        while kind in {"POINTER", "LVALUE_REFERENCE", "RVALUE_REFERENCE"}:
+            typ = typ.get_pointee()
+            kind = typ.kind.name
+        while "ARRAY" in kind or kind == "VECTOR":
+            typ = typ.element_type
+            kind = typ.kind.name
+        canonical = typ.get_canonical()
+        decl = canonical.get_declaration()
+    except Exception as exc:
+        return bounded("\n".join(lines + [f"  no usable type declaration: {exc}"]), max_chars)
+    lines.append(f"  type: {typ.spelling or spelling}")
+    if decl is None:
+        lines.append("  (builtin or opaque type; no source type definition)")
+        return bounded("\n".join(lines), max_chars)
+    dk = getattr(getattr(decl, "kind", None), "name", "")
+    if dk in {"TRANSLATION_UNIT", "NO_DECL_FOUND"}:
+        lines.append("  (builtin or opaque type; no source type definition)")
+        return bounded("\n".join(lines), max_chars)
+    try:
+        loc = decl.location
+        df = loc.file.name if loc.file else ""
+    except Exception:
+        df = ""
+    if not df:
+        lines.append("  (no source location for the type declaration)")
+        return bounded("\n".join(lines), max_chars)
+    lines.append(
+        f"  type definition: {decl.spelling} [{dk.lower()}]  "
+        f"{query._rel(os.path.abspath(df))}:{loc.line}:{loc.column}"
+    )
+    if decl.is_definition() is False:
+        lines.append("  (this is a declaration; no complete type definition was found)")
+    return bounded("\n".join(lines), max_chars)
+
+
 def ast_query(
     query, symbol: str | None = None, *, file: str | None = None,
     line: int | None = None, column: int | None = None,
