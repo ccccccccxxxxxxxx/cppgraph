@@ -21,6 +21,7 @@ OPTIONS = {
     "references": {
         **PAGED,
     },
+    "ast": {"max_chars": DISPLAY["max_chars"]},
     "unresolved": {
         "category": (["external", "builtin", "indirect", "ambiguous", "unknown"], "Filter by call classification"),
         **PAGED, **RELATED,

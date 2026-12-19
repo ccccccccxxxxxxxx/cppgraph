@@ -27,6 +27,7 @@ TU 是按某套编译参数解析的翻译单元。一个头文件可能同时�
 | 间接调用与引用 | [call_details.py](../cppgraph/call_details.py)、[callable_flow.py](../cppgraph/callable_flow.py) | 调用对象、候选、参数与返回值；standard 的 pointer-only flow 只用于间接调用候选；引用索引记录语义引用位置 |
 | 存储与读取 | [store.py](../cppgraph/store.py) 的 `Store` | 建表、迁移、归属、删除、合并、聚合、遍历和只读访问 |
 | 查询与呈现 | [query.py](../cppgraph/query.py) 的 `Query`、[reports.py](../cppgraph/reports.py) 的 `Reports` | 歧义、证据路径、分页、预算、完整性提示 |
+| AST 按需查询 | [ast_query.py](../cppgraph/ast_query.py) 的 `ast_query` | 用编译库重新解析一个 TU，输出有深度/节点上限的 Clang cursor 树；只读、不改索引 |
 | 对外接口 | [cli.py](../cppgraph/cli.py)、[mcp_server.py](../cppgraph/mcp_server.py)、[report_options.py](../cppgraph/report_options.py) | CLI 参数、MCP schema、默认值和校验、共享查询逻辑 |
 
 ## 索引模式

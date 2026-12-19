@@ -1,0 +1,265 @@
+"""On-demand Clang AST views for the ast command and cppgraph_ast MCP tool.
+
+The index stores derived facts, not the AST. This module reparses one TU with
+libclang using the same compilation-database flags and prints a bounded cursor
+tree. It is read-only and never changes the index.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+
+def _norm(path: str | None) -> str:
+    return os.path.normcase(os.path.abspath(path)) if path else ""
+
+
+def _load_entries(query):
+    from .extra_sources import global_macro_config, source_set_config
+    from .indexer import _load_entries
+    from .project import load_config
+
+    project = query.project or query.store.meta_get("project") or ""
+    cfg = load_config(project) if project else {}
+    compile_db = cfg.get("compile_db") or cfg.get("compile_dbs")
+    output_glob = None
+    gcc_driver = None
+    if query.store.meta_get("build_target"):
+        import json
+        try:
+            inputs = json.loads(query.store.meta_get("target_inputs") or "{}")
+        except Exception:
+            inputs = {}
+        compile_db = inputs.get("compile_db") or compile_db
+        output_glob = inputs.get("output_glob")
+        gcc_driver = inputs.get("gcc_driver")
+    entries, _roots, _warnings = _load_entries(
+        project,
+        compile_db,
+        cfg.get("excludes") or [],
+        source_set_config(cfg, project),
+        global_macro_config(cfg),
+        output_glob=output_glob,
+        gcc_driver=gcc_driver,
+    )
+    return entries
+
+
+def _entry_for(query, entries, wanted: str):
+    """Return (entry, translation-unit path) that contains wanted."""
+    by_file = {_norm(e.file): e for e in entries}
+    key = _norm(wanted)
+    if key in by_file:
+        return by_file[key], by_file[key].file
+    for tu in query.store.tus_including(wanted):
+        e = by_file.get(_norm(tu))
+        if e is not None:
+            return e, e.file
+    return None, None
+
+
+def _unsaved_for(path: str, source_encoding: str):
+    try:
+        raw = Path(path).read_bytes()
+    except OSError:
+        return None
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return [(path, raw.decode("utf-16").encode("utf-8"))]
+        except UnicodeError:
+            return None
+    if source_encoding and b"\x00" not in raw[:65536]:
+        try:
+            raw.decode("utf-8")
+        except UnicodeDecodeError:
+            try:
+                return [(path, raw.decode(source_encoding).encode("utf-8"))]
+            except (LookupError, UnicodeError):
+                return None
+    return None
+
+
+def _parse(query, entry, tu_path: str, wanted: str):
+    from .config import setup_libclang
+
+    setup_libclang()
+    import clang.cindex as ci
+
+    args = list(entry.args) + ["-ferror-limit=0"]
+    enc = (query.store.meta_get("source_encoding") or "").strip().lower()
+    unsaved = None
+    if enc and enc not in ("auto", "utf-8", "utf8", "utf_8", "utf-8-sig"):
+        unsaved = _unsaved_for(wanted, enc)
+    index = ci.Index.create()
+    tu = index.parse(
+        tu_path, args=args, unsaved_files=unsaved,
+        options=ci.TranslationUnit.PARSE_INCOMPLETE,
+    )
+    return tu
+
+
+def _cursor_file(cur: Any) -> str:
+    try:
+        f = cur.location.file
+        return os.path.normpath(f.name) if f else ""
+    except Exception:
+        return ""
+
+
+def _span(cur: Any) -> int:
+    try:
+        return max(1, int(cur.extent.end.offset) - int(cur.extent.start.offset))
+    except Exception:
+        return 1
+
+
+def _find_nodes(tu: Any, wanted: str, line: int | None, column: int | None):
+    """Find the best cursor(s) at a source location, or top-level nodes for a file."""
+    norm = _norm(wanted)
+    found: list[Any] = []
+    top: list[Any] = []
+
+    def walk(cur: Any, depth: int) -> None:
+        f = _cursor_file(cur)
+        if f and _norm(f) == norm:
+            loc = cur.location
+            if line is None and depth == 1:
+                top.append(cur)
+            if line is not None and int(loc.line or 0) == int(line):
+                if column is None or int(loc.column or 0) == int(column):
+                    found.append(cur)
+        try:
+            children = list(cur.get_children())
+        except Exception:
+            children = []
+        for child in children:
+            walk(child, depth + 1)
+
+    walk(tu.cursor, 0)
+    if line is None:
+        return top
+    if found:
+        found.sort(key=_span, reverse=True)
+        return found
+    # A cursor location may be at a slightly different column; retry by line.
+    if column is not None:
+        return _find_nodes(tu, wanted, line, None)
+    return []
+
+
+def _node_line(query, cur: Any) -> str:
+    kind = getattr(cur.kind, "name", str(cur.kind))
+    name = cur.spelling or ""
+    try:
+        typ = cur.type.spelling or ""
+    except Exception:
+        typ = ""
+    if name and typ and name not in typ and len(typ) <= 120:
+        text = f"{kind} {name}: {typ}"
+    elif name:
+        text = f"{kind} {name}"
+    else:
+        text = kind
+    loc = cur.location
+    where = ""
+    try:
+        if loc.file and loc.line:
+            where = f"  {query._rel(os.path.abspath(loc.file.name))}:{loc.line}:{loc.column}"
+    except Exception:
+        pass
+    return text[:300] + where
+
+
+def ast_query(
+    query, symbol: str | None = None, *, file: str | None = None,
+    line: int | None = None, column: int | None = None,
+    depth: int = 2, limit: int = 80, max_chars: int = 0,
+) -> str:
+    from .reports import bounded
+
+    if symbol:
+        nodes, err = query._resolve(symbol)
+        if err:
+            return bounded(err, max_chars)
+        node = next((n for n in nodes if n.get("is_def")), nodes[0])
+        file = node.get("file") or file
+        line = int(node.get("line") or 0) or line
+        column = int(node.get("col") or 0) or column
+        heading = f"AST for {query._label(node)}"
+    elif file:
+        heading = f"AST for {file}"
+    else:
+        return bounded("ast needs a symbol, or --file plus optional --line/--column.", max_chars)
+
+    project = query.project or ""
+    if file and not os.path.isabs(file):
+        base = project or os.getcwd()
+        if os.path.exists(os.path.join(base, file)):
+            file = os.path.join(base, file)
+    if not file or not os.path.isfile(file):
+        return bounded(f"source file not found: {file!r}", max_chars)
+
+    try:
+        entries = _load_entries(query)
+    except Exception as exc:
+        return bounded(f"cannot load the compile database for AST query: {exc}", max_chars)
+    entry, tu_path = _entry_for(query, entries, file)
+    if entry is None:
+        return bounded(
+            f"{file} is not a translation unit in the compile database and no indexed TU includes it. "
+            "AST query repares a TU from compile commands; add it to the index first.",
+            max_chars,
+        )
+    try:
+        tu = _parse(query, entry, tu_path, file)
+    except Exception as exc:
+        return bounded(f"AST parse failed: {type(exc).__name__}: {exc}", max_chars)
+
+    candidates = _find_nodes(tu, file, line, column)
+    if not candidates:
+        return bounded(f"No AST node at {file}:{line}:{column} in the indexed TU.", max_chars)
+
+    depth = max(0, min(int(depth), 12))
+    limit = max(1, min(int(limit), 1000))
+    lines = [heading + f"  ({query._rel(tu_path)}), depth={depth}, limit={limit}"]
+    state = {"shown": 0, "limit_hit": False, "depth_cut": False}
+
+    def render(cur: Any, level: int) -> None:
+        if state["shown"] >= limit:
+            state["limit_hit"] = True
+            return
+        state["shown"] += 1
+        lines.append("  " * level + _node_line(query, cur))
+        if level >= depth:
+            try:
+                if next(cur.get_children(), None) is not None:
+                    state["depth_cut"] = True
+            except Exception:
+                pass
+            return
+        try:
+            children = list(cur.get_children())
+        except Exception:
+            children = []
+        for child in children:
+            render(child, level + 1)
+
+    # Several cursors can share one coordinate (for example a call and its
+    # callee reference); show the largest one only to avoid duplicate trees.
+    # Without a line number, candidates are the file's top-level declarations.
+    roots = candidates if line is None else candidates[:1]
+    for root in roots:
+        render(root, 0)
+    if state["limit_hit"]:
+        lines.append(f"... node limit {limit} reached (raise --limit for more)")
+    if state["depth_cut"]:
+        lines.append(f"... children below depth {depth} omitted (raise --depth for more)")
+    diag_errors = sum(
+        1 for d in tu.diagnostics
+        if int(getattr(d, "severity", 0) or 0) >= 3
+    )
+    if diag_errors:
+        lines.append(f"note: parse produced {diag_errors} error diagnostic(s); "
+                     "run cppgraph diagnostics for details.")
+    return bounded("\n".join(lines), max_chars)

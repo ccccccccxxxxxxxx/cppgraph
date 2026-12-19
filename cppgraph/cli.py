@@ -658,6 +658,16 @@ def cmd_references(args: argparse.Namespace) -> int:
     )
 
 
+def cmd_ast(args: argparse.Namespace) -> int:
+    return _with_query(
+        args,
+        lambda q: q.ast(
+            args.symbol, file=args.file, line=args.line, column=args.column,
+            depth=args.depth, limit=args.limit, **options("ast", vars(args)),
+        ),
+    )
+
+
 def cmd_cycles(args: argparse.Namespace) -> int:
     q = Query(_find_db(args), project=getattr(args, "project", None))
     try:
@@ -895,6 +905,19 @@ Command format:
     pr.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
     _report_options(pr, "references")
     pr.set_defaults(func=cmd_references)
+
+    pa = command("ast", help="Inspect the Clang AST for a symbol, file, or source line")
+    pa.add_argument("symbol", nargs="?", default=None,
+                    help="Symbol name from the index (optional if --file is given)")
+    pa.add_argument("--file", metavar="PATH", help="Parse this translation unit or indexed header")
+    pa.add_argument("--line", type=int, metavar="N", help="Show the AST node at this line (with --file)")
+    pa.add_argument("--column", type=int, metavar="N", help="Optional column for --line disambiguation")
+    pa.add_argument("-d", "--depth", type=int, default=2, help="Tree depth to show (default: %(default)s)")
+    pa.add_argument("-n", "--limit", type=int, default=80, help="Maximum AST nodes to show (default: %(default)s)")
+    pa.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
+    pa.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
+    _report_options(pa, "ast")
+    pa.set_defaults(func=cmd_ast)
 
     for name, help_text in (("callers", "Who calls a symbol"), ("callees", "What a symbol calls")):
         sp = command(name, help=help_text)
@@ -1146,7 +1169,7 @@ Command format:
     pver.set_defaults(func=cmd_version)
 
     for name in ("index search show callers callees tree path impact implementations affected cycles "
-                 "context unresolved diagnostics files status references mcp watch").split():
+                 "context unresolved diagnostics files status references ast mcp watch").split():
         sub.choices[name].add_argument("--target", dest="build_target", metavar="NAME",
                                        help="Use a separate named build index (first index requires --compile-db)")
 
@@ -1155,7 +1178,7 @@ Command format:
         lines.append(f"\n{title}:")
         lines.extend(f"  {key:17} {descriptions[key]}" for key in names.split())
     lines.extend(["", "Examples:", "  cppgraph path main send_data",
-                  "  cppgraph index --mode standard", "  cppgraph references A::member",
+                  "  cppgraph index --mode standard", "  cppgraph references A::member", "  cppgraph ast main",
                   "  cppgraph sources add --name foo --source-dir libs/foo/src"])
     lines.extend(["", "Help topics:", "  cppgraph help modes             Choose an index mode",
                   "  cppgraph help performance       Jobs, memory, timeouts and logging",

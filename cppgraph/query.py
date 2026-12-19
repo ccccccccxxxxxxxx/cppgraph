@@ -958,6 +958,17 @@ class Query(Reports):
             lines.append(f"  ... {total - shown} more; next cursor: {shown}")
         return bounded("\n".join(lines), max_chars)
 
+    def ast(
+        self, symbol: str | None = None, *, file: str | None = None,
+        line: int | None = None, column: int | None = None,
+        depth: int = 2, limit: int = 80, max_chars: int = 0,
+    ) -> str:
+        """Inspect the on-demand Clang AST for a symbol, file, or source line."""
+        from .ast_query import ast_query
+
+        return ast_query(self, symbol, file=file, line=line, column=column,
+                         depth=depth, limit=limit, max_chars=max_chars)
+
     def _func_label(self, func_id: str) -> str:
         if not func_id:
             return ""

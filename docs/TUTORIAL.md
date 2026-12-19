@@ -342,6 +342,10 @@ cppgraph cycles
 cppgraph references A::member
 cppgraph references local --limit 20
 
+:: 按需查看 Clang AST（符号，或文件 + 行号）
+cppgraph ast A::member
+cppgraph ast --file Src/main.cpp --line 42
+
 :: 审计无法解析的调用（系统库/函数指针/未进 compile DB）
 cppgraph unresolved --limit 50
 
@@ -369,6 +373,7 @@ cppgraph index
 | 头文件循环包含 | `cycles` |
 | 了解一个区域 | `context` |
 | 某个符号在哪里被引用 | `references SYMBOL`（字段、全局/局部变量、函数、类型） |
+| 看 Clang AST 的节点和子树 | `ast SYMBOL` 或 `ast --file FILE --line N` |
 | 直接读源码上下文 | `show --file` |
 
 > 叶子函数的下游为空是正常结果，不是漏边；`unresolved_calls` 记录的是“有调用但解析不到目标”。
@@ -458,7 +463,7 @@ MCP 工具（16 个）：
 cppgraph_search  cppgraph_node     cppgraph_callers   cppgraph_callees
 cppgraph_call_tree cppgraph_path   cppgraph_impact    cppgraph_context
 cppgraph_implementations cppgraph_affected cppgraph_cycles cppgraph_unresolved
-cppgraph_references cppgraph_status cppgraph_diagnostics cppgraph_help
+cppgraph_references cppgraph_ast cppgraph_status cppgraph_diagnostics cppgraph_help
 ```
 
 用 `cppgraph help --cn` 查看中文总览，用 `cppgraph help index --cn` 查看索引说明。在 MCP 中调用 `cppgraph_help`，传入 `{"topic":"index","language":"cn"}` 可获得相同内容。
@@ -663,7 +668,7 @@ dir "E:\...\CtrlSW\.cppgraph"
 ```text
 init uninit index check status files search show
 callers callees tree path impact implementations affected cycles unresolved
-context mcp watch keil doctor sources references agent install uninstall version
+context mcp watch keil doctor sources references ast agent install uninstall version
 ```
 
 ### 7.2 `.cppgraph/config.json`

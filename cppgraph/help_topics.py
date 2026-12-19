@@ -4,7 +4,7 @@ import argparse
 GROUPS = {
     "Project and index": "init keil index status diagnostics check files watch uninit",
     "Supplemental sources": "sources",
-    "Code navigation": "search show references context implementations",
+    "Code navigation": "search show references ast context implementations",
     "Calls and references": "callers callees tree path",
     "Change analysis": "impact affected cycles unresolved",
     "MCP and tools": "agent install uninstall mcp doctor version",
@@ -58,10 +58,12 @@ GUIDES = {"modes": MODES, "performance": PERFORMANCE, "recovery": RECOVERY,
 
 EVIDENCE = "Indirect candidates require standard mode and are estimates."
 REFERENCES = "Lists indexed semantic references (use sites) with file:line and context. Not variable dataflow."
+AST_NOTE = "Reparses one translation unit on demand with libclang and prints a bounded Clang AST cursor tree. Read-only."
 NOTES = {
     "show": "Select overloads with a quoted qualified signature or id:<USR> from the candidate list.",
     "callers": EVIDENCE, "callees": EVIDENCE, "unresolved": EVIDENCE,
     "references": REFERENCES,
+    "ast": AST_NOTE,
     "status": "Use one cppgraph mcp --target NAME server per build. Check the mode and clean parse rate before interpreting missing results.",
     "watch": "Uses the current index mode by default. See cppgraph help performance.",
     "mcp": 'Use cppgraph_help with {"topic":"index","language":"cn"} for Chinese CLI help.',

@@ -287,6 +287,29 @@ def _add_report_options():
         props.setdefault("max_chars", {"type": "integer", "minimum": 256, "default": 12000, "description": "Output character budget"})
 
 
+TOOLS.append({
+    "name": "cppgraph_ast",
+    "description": (
+        "Inspect the Clang AST on demand: query an indexed symbol, or a source file "
+        "(optionally at a line/column), and return a depth-limited cursor tree with "
+        "kinds, names, types and source locations. Reparses one translation unit "
+        "with libclang using the compile database; read-only. Use for questions "
+        "about AST structure or expression/declaration details."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "symbol": {"type": "string", "description": "Symbol name from the index; optional if file is given."},
+            "file": {"type": "string", "description": "Translation-unit path or indexed header."},
+            "line": {"type": "integer", "minimum": 1, "description": "Line to locate (with file)."},
+            "column": {"type": "integer", "minimum": 1, "description": "Optional column to disambiguate a line."},
+            "depth": {"type": "integer", "default": 2, "minimum": 0, "maximum": 12},
+            "limit": {"type": "integer", "default": 80, "minimum": 1, "maximum": 1000},
+        },
+    },
+})
+
+
 _add_report_options()
 
 
@@ -410,6 +433,16 @@ def _dispatch(q, name, args, opts):
             symbol,
             limit=_as_int(args.get("limit"), 50, 1, 500), **opts,
         )
+    if name == "cppgraph_ast":
+        symbol = str(args.get("symbol", "")).strip() or None
+        file = str(args.get("file", "")).strip() or None
+        line = _as_int(args["line"], 1, 1, 10_000_000) if args.get("line") is not None else None
+        column = _as_int(args["column"], 1, 1, 10_000_000) if args.get("column") is not None else None
+        return q.ast(
+            symbol, file=file, line=line, column=column,
+            depth=_as_int(args.get("depth"), 2, 0, 12),
+            limit=_as_int(args.get("limit"), 80, 1, 1000), **opts,
+        )
     if name == "cppgraph_status":
         return q.status(**opts)
     if name == "cppgraph_diagnostics":
@@ -466,6 +499,8 @@ def _handle(q: Query, msg: dict[str, Any]) -> dict[str, Any] | None:
                         "cppgraph_callees for a flat list. Use cppgraph_unresolved "
                         "to audit unresolved call sites. Use cppgraph_references to find every "
                         "indexed use site of a symbol (fields and locals included). "
+                        "Use cppgraph_ast to inspect the Clang AST for a symbol or a file/line "
+                        "(depth-limited; the TU is reparsed on demand). "
                         "Use cppgraph_diagnostics to inspect related TUs."
                     ),
                 },

@@ -919,7 +919,24 @@ cppgraph references Holder::ptr --detail full
 结果只包含已索引的项目文件中的引用；它不是数据流分析，不表示值从哪里来、到哪里去。
 原 `--mode full` 与 `cppgraph dataflow` 变量数据流功能已移除。`standard` 模式保留的 pointer-only flow 仅用于间接调用候选（`unresolved --category indirect`）。
 
+### 5.15 `ast`：按需查询 Clang AST
+
+```cmd
+cppgraph ast bump
+cppgraph ast Payload::value --depth 3
+cppgraph ast --file src/main.cpp
+cppgraph ast --file src/main.cpp --line 42 --column 9
+```
+
+- 按索引符号找到所在文件和位置，用该 TU 的编译参数经 libclang 按需重新解析；
+- `--file` 可以给翻译单元，也可以给已索引的头文件（用包含它的 TU 解析）；
+- `--line`（可选 `--column`）返回该位置对应的 AST 节点，再展开它的子树；
+- `--depth` 默认 2，`--limit` 默认 80，`--max-chars` 控制输出预算；
+- 输出为缩进树：Clang cursor 的 kind、spelling/type 及 file:line:column；达到深度/节点上限会明确提示；
+- 只读，不写索引。每次调用重新解析一个 TU，可能比普通 SQLite 查询慢。
+
 ---
+
 
 ## 6. 典型工作流
 
@@ -1133,6 +1150,7 @@ cppgraph help troubleshooting --cn
 | `cppgraph_cycles` | `limit` |
 | `cppgraph_unresolved` | `limit`, `tu`, `file`, `category`, `reason`, `function`, `group_by`, `cursor` |
 | `cppgraph_references` | `symbol`, `limit`, `cursor`, `detail`, `max_chars` |
+| `cppgraph_ast` | `symbol` 或 `file`+`line`/`column`, `depth`, `limit`, `max_chars` |
 | `cppgraph_help` | `topic`（默认 overview）、`language`（en 或 cn）、`max_chars` |
 | `cppgraph_status` | `detail`, `max_chars` |
 | `cppgraph_diagnostics` | `file`, `tu`, `function`, `severity`, `message`, `origin`, `group_by`, `limit`, `cursor` |
@@ -1377,6 +1395,8 @@ python -m cppgraph affected [FILES...] [--tests-only] [--project P] [--db DB]
 python -m cppgraph cycles   [--limit N] [--project P] [--db DB]
 python -m cppgraph unresolved [--limit N] [--tu TU] [--file FILE] [--project P] [--db DB]
 python -m cppgraph references SYMBOL [--limit N] [--cursor N] [--project P] [--db DB]
+python -m cppgraph ast [SYMBOL] [--file FILE] [--line N] [--column N] [--depth N] [--limit N]
+                           [--project P] [--db DB]
 python -m cppgraph context QUERY [--max-files N] [--max-tokens N] [--project P] [--db DB]
                            (alias of context; takes multiple words)
 python -m cppgraph mcp     [--db DB] [--project P]
