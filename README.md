@@ -62,7 +62,7 @@ CLI 的 `show` 对应 `cppgraph_node`，`tree` 对应 `cppgraph_call_tree`。多
 > 找字段、全局/局部变量、函数或类型的全部引用：`cppgraph references A::member`（MCP 工具 `cppgraph_references`），返回 file:line 和源码上下文。
 > 这是语义引用位置查询，不是变量数据流分析；同名符号可用限定名、签名或 id 消歧。
 > 查 Clang AST：`cppgraph ast bump`、`cppgraph ast --file path/to/file.cpp --line 20`，或 MCP `cppgraph_ast`；按需用 libclang 重解析一个编译单元，只读。
-> 查声明/原型用 `cppgraph declarations SYMBOL`；查声明类型的定义用 `cppgraph type-definition SYMBOL`；查基类/派生类型层次用 `cppgraph type-hierarchy CLASS`。
+> 查声明/原型用 `cppgraph declarations SYMBOL`；查声明类型的定义用 `cppgraph type-definition SYMBOL`；查基类/派生类型层次用 `cppgraph type-hierarchy CLASS`。局部变量的声明/类型定义也可通过已索引引用回查。
 > `cppgraph_path` 也会遍历 `[registered]` 边（与 callers/call_tree/impact 一致），
 > 因此“任务入口 → 业务函数”的链路可以直接查；输出会标 `[registered]`。
 

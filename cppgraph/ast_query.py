@@ -203,23 +203,87 @@ def _symbol_cursor(query, symbol: str):
     return candidates[0], node, None
 
 
+def _reference_target_cursor(query, target: dict):
+    """Resolve a reference target (including locals) to its declaration cursor."""
+    from .extract import _nid
+
+    tid = str(target.get("id") or "")
+    rows = query.store.symbol_refs_for([tid], limit=1) if tid else []
+    if not rows:
+        return None, f"No indexed reference site for reference target {tid!r}."
+    row = rows[0]
+    try:
+        entries = _load_entries(query)
+    except Exception as exc:
+        return None, f"cannot load the compile database for local declaration query: {exc}"
+    entry = next((e for e in entries if _norm(e.file) == _norm(row.get("tu"))), None)
+    if entry is None:
+        return None, f"translation unit {row.get('tu')!r} is not in the compile database."
+    try:
+        tu = _parse(query, entry, entry.file, str(row.get("file") or ""))
+    except Exception as exc:
+        return None, f"AST parse failed: {type(exc).__name__}: {exc}"
+    file = str(row.get("file") or "")
+    line = int(row.get("line") or 0)
+    column = int(row.get("col") or 0)
+    candidates = _find_nodes(tu, file, line, column)
+    if not candidates:
+        candidates = _find_nodes(tu, file, line, None)
+    found = None
+    for cur in candidates:
+        try:
+            ref = cur.referenced
+            if ref is None:
+                continue
+            if (ref.get_usr() or "") == tid or _nid(ref) == tid:
+                found = ref
+                break
+        except Exception:
+            continue
+    if found is None:
+        return None, f"No AST declaration found for reference target {tid!r} at {file}:{line}:{column}."
+    return found, None
+
+
 def type_definition_query(query, symbol: str, *, max_chars: int = 0) -> str:
     """Go to Type Definition for a symbol's declared (possibly pointer/array) type."""
     from .reports import bounded
 
     cur, node, err = _symbol_cursor(query, symbol)
+    target = None
     if err:
-        return bounded(err, max_chars)
+        if err.startswith("No "):
+            rts = query.store.find_ref_targets(symbol, 20)
+            if len(rts) > 1:
+                lines = [f"{symbol!r} matches {len(rts)} reference targets:"]
+                for t in rts:
+                    qn = t.get("qualified") or t.get("name") or t.get("id")
+                    lines.append(
+                        f"- {qn} [{t.get('kind') or 'variable'}]  "
+                        f"{t.get('refs', 0)} reference(s)  id:{t['id']}"
+                    )
+                lines.append("Use a qualified name or id:<...> to select one.")
+                return bounded("\n".join(lines), max_chars)
+            if rts:
+                target = rts[0]
+                cur, err = _reference_target_cursor(query, target)
+        if err:
+            return bounded(err, max_chars)
     try:
         typ = cur.type
         spelling = typ.spelling or ""
     except Exception as exc:
         return bounded(f"cannot inspect type: {type(exc).__name__}: {exc}", max_chars)
-    lines = [f"Type definition for {query._label(node)}", f"  declared type: {spelling}"]
+    label = query._label(node) if node else (
+        f"{target.get('qualified') or target.get('name') or symbol} "
+        f"[{target.get('kind') or 'variable'}]"
+    )
+    lines = [f"Type definition for {label}", f"  declared type: {spelling}"]
     try:
         kind = typ.kind.name
         # Go to the pointee/element type for pointer, reference and array types.
-        while kind in {"POINTER", "LVALUE_REFERENCE", "RVALUE_REFERENCE"}:
+        while kind in {"POINTER", "LVALUE_REFERENCE", "RVALUE_REFERENCE",
+                      "LVALUEREFERENCE", "RVALUEREFERENCE"}:
             typ = typ.get_pointee()
             kind = typ.kind.name
         while "ARRAY" in kind or kind == "VECTOR":
@@ -251,6 +315,27 @@ def type_definition_query(query, symbol: str, *, max_chars: int = 0) -> str:
     )
     if decl.is_definition() is False:
         lines.append("  (this is a declaration; no complete type definition was found)")
+    return bounded("\n".join(lines), max_chars)
+
+
+def local_declaration_query(query, target: dict, *, max_chars: int = 0) -> str:
+    """List the declaration site of a local-variable reference target."""
+    from .reports import bounded
+
+    found, err = _reference_target_cursor(query, target)
+    if err:
+        return bounded(err, max_chars)
+    loc = found.location
+    lf = loc.file.name if loc.file else ""
+    tid = str(target.get("id") or "")
+    label = target.get("qualified") or target.get("name") or tid
+    kind = target.get("kind") or "variable"
+    lines = [f"Declarations of {label} [{kind}]: 1 declaration(s)"]
+    lines.append(
+        f"  declaration: {query._rel(os.path.abspath(lf)) if lf else '?'}:"
+        f"{loc.line}:{loc.column}  {getattr(found.kind, 'name', str(found.kind)).lower()}"
+    )
+    lines.append(f"  id:{tid}")
     return bounded("\n".join(lines), max_chars)
 
 

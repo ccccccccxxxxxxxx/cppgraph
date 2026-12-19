@@ -945,8 +945,8 @@ cppgraph type-definition Holder::ptr
 cppgraph type-hierarchy Leaf --depth 4
 ```
 
-- `declarations SYMBOL`：列出声明/原型和定义位置，包括头文件中的声明；同一 TU 内也分别保留声明与定义记录；
-- `type-definition SYMBOL`：用 libclang 解析声明的类型，指针/引用/数组取元素类型，再返回类型定义位置；内建类型会说明无可查类型定义；
+- `declarations SYMBOL`：列出声明/原型和定义位置，包括头文件中的声明；同一 TU 内也分别保留声明与定义记录；局部变量会通过已索引引用位置回查声明；
+- `type-definition SYMBOL`：用 libclang 解析声明的类型，指针/引用/数组取元素类型，再返回类型定义位置；也支持局部变量，内建类型会说明无可查类型定义；
 - `type-hierarchy CLASS [--depth N] [--limit N]`：沿 `inherits` 边向上列基类、向下列派生类型（默认 depth 4、limit 100）；方法重写用 `implementations`；
 - MCP 工具：`cppgraph_declarations`、`cppgraph_type_definition`、`cppgraph_type_hierarchy`；均支持 `max_chars`。
 

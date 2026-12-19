@@ -198,6 +198,21 @@ class Query(Reports):
         """List every indexed declaration/prototype site for a symbol."""
         nodes, err = self._resolve(symbol)
         if err:
+            if err.startswith("No "):
+                rts = self.store.find_ref_targets(symbol, 20)
+                if rts:
+                    if len(rts) > 1:
+                        lines = [f"{symbol!r} matches {len(rts)} reference targets:"]
+                        for t in rts:
+                            qn = t.get("qualified") or t.get("name") or t.get("id")
+                            lines.append(
+                                f"- {qn} [{t.get('kind') or 'variable'}]  "
+                                f"{t.get('refs', 0)} reference(s)  id:{t['id']}"
+                            )
+                        lines.append("Use a qualified name or id:<...> to select one.")
+                        return bounded("\n".join(lines), max_chars)
+                    from .ast_query import local_declaration_query
+                    return local_declaration_query(self, rts[0], max_chars=max_chars)
             return bounded(err, max_chars)
         if not nodes:
             return bounded(f"No symbol found for '{symbol}'.", max_chars)
@@ -550,6 +565,8 @@ class Query(Reports):
         if err:
             return bounded(err, max_chars)
         kinds = {"class", "struct", "union", "class_template"}
+        depth = max(1, min(int(depth), 50))
+        limit = max(1, min(int(limit), 1000))
         lines: list[str] = []
         for n in nodes[:5]:
             if n.get("kind") not in kinds:
@@ -558,31 +575,22 @@ class Query(Reports):
                     "type hierarchy applies to types (use implementations for methods)."
                 )
                 continue
-            lines.append(f"Type hierarchy for {self._label(n)} (depth {max(1, int(depth))}):")
-            up = self.store.bfs([n["id"]], depth=max(1, int(depth)), direction="forward",
-                                kinds=("inherits",), max_nodes=int(limit) + 1)
-            lines.append("  base types:")
-            count = sum(len(level) for level in up)
-            if not count:
-                lines.append("    (none)")
-            for level, rows in enumerate(up, 1):
-                for item in rows:
-                    lines.append(
-                        f"    [depth {level}] {self._label(item['node'])}  "
-                        f"{self._where(item['node'])}"
-                    )
-            down = self.store.bfs([n["id"]], depth=max(1, int(depth)), direction="reverse",
-                                  kinds=("inherits",), max_nodes=int(limit) + 1)
-            lines.append("  derived types:")
-            count = sum(len(level) for level in down)
-            if not count:
-                lines.append("    (none)")
-            for level, rows in enumerate(down, 1):
-                for item in rows:
-                    lines.append(
-                        f"    [depth {level}] {self._label(item['node'])}  "
-                        f"{self._where(item['node'])}"
-                    )
+            lines.append(f"Type hierarchy for {self._label(n)} (depth {depth}):")
+            for title, direction in (("base types:", "forward"), ("derived types:", "reverse")):
+                levels = self.store.bfs([n["id"]], depth=depth, direction=direction,
+                                        kinds=("inherits",), max_nodes=limit + 1)
+                lines.append("  " + title)
+                count = sum(len(level) for level in levels)
+                if not count:
+                    lines.append("    (none)")
+                for level, rows in enumerate(levels, 1):
+                    for item in rows:
+                        lines.append(
+                            f"    [depth {level}] {self._label(item['node'])}  "
+                            f"{self._where(item['node'])}"
+                        )
+                if count >= limit:
+                    lines.append(f"    ... node limit {limit} reached; raise --limit for more")
         return bounded("\n".join(lines), max_chars)
 
     def affected(self, files: list[str] | None = None, tests_only: bool = False) -> str:
