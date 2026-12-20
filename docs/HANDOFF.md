@@ -42,7 +42,7 @@ python -m cppgraph help index --cn
 - 2026-12-20 MCP 项目解析：安装配置默认项目无关（不写 --db）；新增 initialize rootUri/workspaceFolders + MCP roots/list 自动选项目、每个工具可选 projectPath 及按项目 Query 缓存；Claude 本地写 .mcp.json，Codex 本地写 .codex/config.toml，DSH 只写用户级共享项目无关配置。测试 174 passed in 41.93 s（无提取版本变更，仍为22）。
 - 2026-12-20 MCP 命令合并：删除 agent / install / uninstall；新增 `cppgraph mcp reload`（重新注册）和 `cppgraph mcp uninstall`（移除，含旧 local/project 清理）；只写用户级配置，不再有 --local/--global。`cppgraph init` 在交互终端成功后会询问注册哪些客户端（可跳过，非交互自动跳过，--no-mcp 禁用）。全量 180 passed in 41.77 s。
 - 2026-12-20 CodeDiff + `cppgraph change-impact` MVP：新建独立 CodeDiff wheel（unified diff、schema v1 JSON、changed_ranges、二进制/忽略/统计）；cppgraph 新命令读取 CodeDiff JSON，把变更新侧行映射到符号，并输出反向 calls/registers/overrides 候选、include dependents/tests/TUs、warnings 和 coverage_note。新增 4 个集成测试；全量 cppgraph 184 passed in 43.31 s，CodeDiff 11 passed；无提取版本变化。
-- 2026-12-20 `cppgraph_change_impact` MCP 工具：必填 diff（CodeDiff JSON 路径），支持 projectPath/depth/limit/max_symbols；默认 max_chars=12000，超出预算返回合法精简 JSON（truncated）。新增 code-change-impact-review Skill（CodeDiff CLI → MCP），已安装到用户 skills 并在项目 `.agents/skills` 保存；真实 MCP stdio 端到端测试通过；全量 187 passed in 49.11 s（CodeDiff 11 passed）。
+- 2026-12-20 `cppgraph_change_impact` MCP 工具：必填 diff（CodeDiff JSON 路径），支持 projectPath/depth/limit/max_symbols；默认 max_chars=12000，超出预算返回合法精简 JSON（truncated）。新增 code-change-impact-review Skill（CodeDiff CLI → MCP），已安装到用户 skills 并在项目 `.agents/skills` 保存；真实 MCP stdio 端到端测试通过；全量 192 passed in 47.16 s（CodeDiff 11 passed）。另扩了 5 类 C/C++ 变更场景（header 声明、虚函数重写、新增函数、删除-only hunk、注释修改），并修复 header 声明走 `node_variants` 映射。
 
 ## 按任务选入口
 

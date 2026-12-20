@@ -140,17 +140,56 @@ def _merge_lines(lines: Iterable[int]) -> list[list[int]]:
 
 
 def _match_symbols(store: Any, abs_file: str, ranges: Sequence[tuple[int, int]]) -> list[dict[str, Any]]:
-    """Return indexed declarations/definitions overlapping changed new-side ranges."""
+    """Return indexed declarations/definitions overlapping changed new-side ranges.
+
+    `nodes` keeps the primary definition location.  Header declarations live
+    in `node_variants` under the same node id, so both sources are needed for
+    a changed C/C++ prototype to resolve to its symbol and callers.
+    """
     if not ranges:
         return []
     kinds = ",".join("?" for _ in SYMBOL_KINDS)
-    rows = store._rows(
+    candidates: list[dict[str, Any]] = []
+    for row in store._rows(
         f"SELECT * FROM nodes WHERE file=? AND kind IN ({kinds})",
         (abs_file, *SYMBOL_KINDS),
-    )
+    ):
+        candidates.append((dict(row), "nodes"))
+
+    # JSON1 is compiled into the SQLite builds shipped with supported Python.
+    # Variant payloads carry their own file/line/end_line/is_def/signature.
+    try:
+        variants = store._rows(
+            "SELECT node_id, payload FROM node_variants "
+            "WHERE json_extract(payload, '$.file')=?",
+            (abs_file,),
+        )
+    except Exception:
+        variants = []
+    for row in variants:
+        try:
+            record = json.loads(row["payload"])
+        except Exception:
+            continue
+        if not isinstance(record, dict) or record.get("kind") not in SYMBOL_KINDS:
+            continue
+        base = store.get_node(str(row["node_id"]))
+        if base is None:
+            continue
+        node = dict(base)
+        for key in ("kind", "name", "qualified", "file", "line", "end_line", "sig", "is_def"):
+            if key in record:
+                node[key] = record[key]
+        candidates.append((node, "variant"))
+
     matched: list[dict[str, Any]] = []
-    for row in rows:
-        node = dict(row)
+    seen: set[tuple[Any, ...]] = set()
+    for node, origin in candidates:
+        key = (node.get("id"), node.get("file"), int(node.get("line") or 0),
+               int(node.get("end_line") or 0), int(node.get("is_def") or 0))
+        if key in seen:
+            continue
+        seen.add(key)
         lines: set[int] = set()
         for start, end in ranges:
             lo, hi = max(start, int(node["line"])), min(end, int(node["end_line"]))
@@ -159,6 +198,7 @@ def _match_symbols(store: Any, abs_file: str, ranges: Sequence[tuple[int, int]])
         if not lines:
             continue
         node["_changed_lines"] = sorted(lines)
+        node["_origin"] = origin
         matched.append(node)
     for node in matched:
         node["_innermost"] = not any(
@@ -169,7 +209,6 @@ def _match_symbols(store: Any, abs_file: str, ranges: Sequence[tuple[int, int]])
             for other in matched
         )
     return matched
-
 
 def _unmapped_ranges(ranges: Sequence[tuple[int, int]], matched: Sequence[dict[str, Any]]) -> list[list[int]]:
     covered: set[int] = set()
