@@ -40,11 +40,23 @@ def snapshot(path):
     with Store(path) as store:
         assert Path(store.con.execute("PRAGMA database_list").fetchone()[2]).samefile(path)
         assert not store.con.execute("PRAGMA foreign_key_check").fetchall()
-        return {
+        out = {
             table: sorted(tuple(r) for r in store.con.execute(f"SELECT * FROM {table}"))
             for table in ("nodes", "nodes_fts", "edges", "includes", "unresolved_calls",
-                          "symbol_refs", "ref_targets")
+                          "ref_targets")
         }
+        # symbol_refs.owners stores translation_units.id numbers. Compare the
+        # actual owner paths because incremental rebuilds may renumber TU ids.
+        units = {int(r[0]): r[1] for r in store.con.execute(
+            "SELECT id,path FROM translation_units")}
+        refs = []
+        for target, file, line, col, owners in store.con.execute(
+                "SELECT target,file,line,col,owners FROM symbol_refs"):
+            for uid in owners.split(","):
+                if uid:
+                    refs.append((target, file, line, col, units[int(uid)]))
+        out["symbol_refs"] = sorted(refs)
+        return out
 
 
 def evidence_snapshot(path):

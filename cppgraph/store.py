@@ -104,8 +104,10 @@ CREATE TABLE IF NOT EXISTS callable_owners(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS ix_callable_flow ON callable_owners(flow);
 
--- Find All References: one row per reference site; names are normalized per target
--- so repeated references do not repeat long USRs and qualified names.
+-- Find All References: one deduplicated row per reference site. Multiple
+-- translation units that see the same header site share one row; owners is a
+-- comma-separated list of translation_units.id values (one per TU). The primary
+-- key is also the lookup/order index used by references queries.
 CREATE TABLE IF NOT EXISTS ref_targets(
   id        TEXT PRIMARY KEY,
   name      TEXT NOT NULL,
@@ -117,11 +119,9 @@ CREATE TABLE IF NOT EXISTS symbol_refs(
   file   TEXT NOT NULL,
   line   INTEGER NOT NULL,
   col    INTEGER NOT NULL,
-  tu     TEXT NOT NULL,
-  UNIQUE(target, file, line, col, tu)
-);
-CREATE INDEX IF NOT EXISTS ix_ref_target ON symbol_refs(target, file, line);
-CREATE INDEX IF NOT EXISTS ix_ref_tu ON symbol_refs(tu);
+  owners TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY(target, file, line, col)
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS diagnostics(
   tu TEXT NOT NULL REFERENCES translation_units(path) ON DELETE CASCADE,
@@ -247,6 +247,11 @@ class Store:
         self._path_spellings = None
         self._callables = {}
         self._variants: dict[str, tuple[dict[str, Any], int]] = {}
+        # References are aggregated across TUs before one INSERT per site.
+        self._pending_refs: dict[tuple[str, str, int, int], int] = {}
+        self._pending_ref_targets: dict[str, tuple[str, str, str, str]] = {}
+        self._pending_removed_ref_units: set[int] = set()
+        self._ref_unit_ids: dict[str, int] = {}
         if create:
             os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
             self.con = sqlite3.connect(self.db_path, timeout=60, check_same_thread=False)
@@ -258,6 +263,17 @@ class Store:
             for _legacy_table in ("variable_events", "variable_flows"):
                 if self._has_table(_legacy_table):
                     self.con.execute("DROP TABLE " + _legacy_table)
+            # Extraction version 18 replaced per-TU reference rows with one
+            # site row whose owners column names its TUs. Old reference rows
+            # are disposable: the version bump forces a rebuild.
+            ref_cols = {row[1] for row in self.con.execute("PRAGMA table_info(symbol_refs)")}
+            if ref_cols and "owners" not in ref_cols:
+                self.con.execute("DROP TABLE symbol_refs")
+                self.con.execute(
+                    "CREATE TABLE symbol_refs(target TEXT NOT NULL, file TEXT NOT NULL, "
+                    "line INTEGER NOT NULL, col INTEGER NOT NULL, owners TEXT NOT NULL DEFAULT '', "
+                    "PRIMARY KEY(target, file, line, col)) WITHOUT ROWID"
+                )
             # Forward-compatible migration for indexes created before the
             # virtual-dispatch column existed.
             cols = {r[1] for r in self.con.execute("PRAGMA table_info(nodes)")}
@@ -392,6 +408,7 @@ class Store:
         self.con.execute("BEGIN")
 
     def commit(self) -> None:
+        self.flush_references()
         if self.meta_get("call_reports"):
             self.refresh_call_reports()
         self.con.commit()
@@ -400,6 +417,10 @@ class Store:
         self._path_spellings = None
         self._callables.clear()
         self._variants.clear()
+        self._pending_refs.clear()
+        self._pending_ref_targets.clear()
+        self._pending_removed_ref_units.clear()
+        self._ref_unit_ids.clear()
         self.con.rollback()
 
     def meta_set(self, key: str, value: str) -> None:
@@ -585,13 +606,21 @@ class Store:
     def delete_tu(self, tu: str, *, keep_calls=False) -> None:
         self._require_write()
         with self._lock:
+            unit = self.con.execute(
+                "SELECT id FROM translation_units WHERE path=?", (tu,)
+            ).fetchone()
+            if unit is not None:
+                # Reference ownership is applied by flush_references (indexing
+                # calls it before gc/stats/commit). Keeping the old id here is
+                # enough: it is removed from each owned site's owners list.
+                self._pending_removed_ref_units.add(int(unit[0]))
+            self._ref_unit_ids.pop(tu, None)
             self.con.execute("DELETE FROM edges WHERE tu=?", (tu,))
             self.con.execute("DELETE FROM includes WHERE tu=?", (tu,))
             if not keep_calls:
                 if self.meta_get("call_reports"):
                     self.con.execute("INSERT OR IGNORE INTO changed_calls SELECT file FROM unresolved_calls WHERE tu=?", (tu,))
                 self.con.execute("DELETE FROM unresolved_calls WHERE tu=?", (tu,))
-            self.con.execute("DELETE FROM symbol_refs WHERE tu=?", (tu,))
             self.con.execute(
                 "INSERT OR IGNORE INTO changed_nodes "
                 "SELECT v.node_id FROM translation_units t JOIN node_owners o ON o.unit=t.id "
@@ -711,25 +740,99 @@ class Store:
         return row is not None
 
     def insert_references(self, ref_targets, refs) -> None:
+        """Aggregate reference sites; one physical row per site, not per TU."""
+        self._require_write()
+        for t, v in (ref_targets or {}).items():
+            key = str(t)
+            if key not in self._pending_ref_targets:
+                self._pending_ref_targets[key] = (
+                    key, v.get("name", ""), v.get("qualified", ""), v.get("kind", ""))
         if not refs:
             return
+        pending = self._pending_refs
+        for r in refs:
+            target = r.get("target")
+            if not target:
+                continue
+            tu = r.get("tu") or ""
+            uid = self._ref_unit_ids.get(tu)
+            if uid is None:
+                row = self.con.execute(
+                    "SELECT id FROM translation_units WHERE path=?", (tu,)).fetchone()
+                if row is None:
+                    continue
+                uid = int(row[0])
+                self._ref_unit_ids[tu] = uid
+            site = (str(target), str(r.get("file") or ""),
+                    _clamp_int(r.get("line")), _clamp_int(r.get("col")))
+            pending[site] = pending.get(site, 0) | (1 << uid)
+
+    @staticmethod
+    def _owners_from_mask(mask: int) -> str:
+        out = []
+        while mask:
+            bit = mask & -mask
+            out.append(str(bit.bit_length() - 1))
+            mask ^= bit
+        return ",".join(out)
+
+    def flush_references(self) -> None:
+        """Write aggregated sites and remove old TU owners in one batch.
+
+        Called after the per-TU write loop and before gc/stats/commit. Pending
+        data stays in memory only for this index transaction.
+        """
         self._require_write()
-        targets = [
-            (str(t), v.get("name", ""), v.get("qualified", ""), v.get("kind", ""))
-            for t, v in (ref_targets or {}).items()
-        ]
-        rows = [
-            (r.get("target", ""), r.get("file", ""), _clamp_int(r.get("line")),
-             _clamp_int(r.get("col")), r.get("tu", ""))
-            for r in refs if r.get("target")
-        ]
+        if not (self._pending_refs or self._pending_ref_targets
+                or self._pending_removed_ref_units):
+            return
         with self._lock:
-            self.con.executemany(
-                "INSERT OR IGNORE INTO ref_targets(id,name,qualified,kind) "
-                "VALUES(?,?,?,?)", targets)
-            self.con.executemany(
-                "INSERT OR IGNORE INTO symbol_refs(target,file,line,col,tu) VALUES(?,?,?,?,?)",
-                rows)
+            removed = self._pending_removed_ref_units
+            if removed:
+                updates = []
+                deletes = []
+                for row in self.con.execute(
+                        "SELECT target,file,line,col,owners FROM symbol_refs").fetchall():
+                    owners = row[4]
+                    if not owners:
+                        continue
+                    ids = [int(x) for x in owners.split(",") if x]
+                    kept = [str(x) for x in ids if x not in removed]
+                    if len(kept) == len(ids):
+                        continue
+                    key = (row[0], row[1], row[2], row[3])
+                    if kept:
+                        updates.append((",".join(kept), *key))
+                    else:
+                        deletes.append(key)
+                if updates:
+                    self.con.executemany(
+                        "UPDATE symbol_refs SET owners=? WHERE target=? AND file=? AND line=? AND col=?",
+                        updates)
+                if deletes:
+                    self.con.executemany(
+                        "DELETE FROM symbol_refs WHERE target=? AND file=? AND line=? AND col=?",
+                        deletes)
+            if self._pending_ref_targets:
+                self.con.executemany(
+                    "INSERT OR IGNORE INTO ref_targets(id,name,qualified,kind) VALUES(?,?,?,?)",
+                    list(self._pending_ref_targets.values()))
+            if self._pending_refs:
+                records = []
+                for (target, file, line, col), mask in self._pending_refs.items():
+                    records.append((target, file, line, col, self._owners_from_mask(mask)))
+                # Pending TUs had their old owner ids removed above. Appending
+                # their new owner list keeps references from other TUs intact.
+                self.con.executemany(
+                    "INSERT INTO symbol_refs(target,file,line,col,owners) VALUES(?,?,?,?,?) "
+                    "ON CONFLICT(target,file,line,col) DO UPDATE SET owners = "
+                    "CASE WHEN symbol_refs.owners = '' THEN excluded.owners "
+                    "ELSE symbol_refs.owners || ',' || excluded.owners END",
+                    records)
+            self._pending_refs.clear()
+            self._pending_ref_targets.clear()
+            self._pending_removed_ref_units.clear()
+            self._ref_unit_ids.clear()
 
     def find_ref_targets(self, text: str, limit: int = 20) -> list[dict[str, Any]]:
         """Find indexed reference targets (including locals) by name or qualified name."""
@@ -754,19 +857,17 @@ class Store:
             return 0
         ph = ",".join("?" for _ in ids)
         row = self.con.execute(
-            f"SELECT count(*) FROM (SELECT 1 FROM symbol_refs WHERE target IN ({ph}) "
-            "GROUP BY file,line,col)", ids).fetchone()
+            f"SELECT count(*) FROM symbol_refs WHERE target IN ({ph})", ids).fetchone()
         return int(row[0] if row else 0)
 
     def symbol_refs_for(self, targets, limit: int = 50, cursor: int = 0) -> list[dict[str, Any]]:
-        """Reference sites for any target id, de-duplicated across translation units."""
+        """Return deduplicated reference sites (owners lists are TU id numbers)."""
         ids = list(dict.fromkeys(str(t) for t in targets if t))
         if not ids:
             return []
         ph = ",".join("?" for _ in ids)
-        sql = (f"SELECT file,line,col,min(tu) tu,count(distinct tu) units "
-               f"FROM symbol_refs WHERE target IN ({ph}) "
-               "GROUP BY file,line,col ORDER BY file,line,col LIMIT ? OFFSET ?")
+        sql = (f"SELECT target,file,line,col,owners FROM symbol_refs "
+               f"WHERE target IN ({ph}) ORDER BY target,file,line,col LIMIT ? OFFSET ?")
         return [dict(r) for r in self._rows(sql, [*ids, int(limit), int(cursor)])]
 
     def delete_file(self, path: str) -> None:
@@ -785,6 +886,7 @@ class Store:
 
     def gc(self) -> None:
         self._require_write()
+        self.flush_references()
         self._callables.clear()
         self._variants.clear()
         with self._lock:

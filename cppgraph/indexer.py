@@ -441,6 +441,9 @@ def _index_project(
                     )
             if tasks:
                 progress.update("Write", len(tasks), len(tasks), "")
+            # References were aggregated in memory per site across all TUs.
+            # Flush once before index building, gc, stats and commit.
+            store.flush_references()
             if indexes:
                 progress.stage("Building SQLite indexes")
                 for sql in indexes:

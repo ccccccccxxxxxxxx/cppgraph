@@ -216,14 +216,14 @@ def _reference_target_cursor(query, target: dict):
         entries = _load_entries(query)
     except Exception as exc:
         return None, f"cannot load the compile database for local declaration query: {exc}"
-    entry = next((e for e in entries if _norm(e.file) == _norm(row.get("tu"))), None)
+    file = str(row.get("file") or "")
+    entry, tu_path = _entry_for(query, entries, file)
     if entry is None:
-        return None, f"translation unit {row.get('tu')!r} is not in the compile database."
+        return None, f"no compile-database translation unit contains {file!r}."
     try:
-        tu = _parse(query, entry, entry.file, str(row.get("file") or ""))
+        tu = _parse(query, entry, tu_path, file)
     except Exception as exc:
         return None, f"AST parse failed: {type(exc).__name__}: {exc}"
-    file = str(row.get("file") or "")
     line = int(row.get("line") or 0)
     column = int(row.get("col") or 0)
     candidates = _find_nodes(tu, file, line, column)
