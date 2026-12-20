@@ -1,5 +1,7 @@
 import json
+import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -103,3 +105,105 @@ def test_change_impact_warns_for_unindexed_and_deleted_files(tmp_path):
     assert "src/not-indexed.c" in warnings
     assert "deleted file is not resolved" in warnings
     assert result["summary"]["unindexed_changed_files"] == 1
+
+
+def test_change_impact_mcp_tool_maps_relative_diff_path(tmp_path):
+    from cppgraph.mcp_server import TOOLS, call_tool
+    from cppgraph.query import Query
+
+    proj, db, report = _changed_report(tmp_path)
+    (proj / "change.json").write_text(json.dumps(report), encoding="utf-8")
+    tool = next(t for t in TOOLS if t["name"] == "cppgraph_change_impact")
+    props = tool["inputSchema"]["properties"]
+    assert tool["inputSchema"]["required"] == ["diff"]
+    assert "projectPath" in props and "max_chars" in props
+
+    q = Query(str(db), project=str(proj))
+    try:
+        out = call_tool(q, "cppgraph_change_impact", {"diff": "change.json", "depth": 1, "limit": 10})
+    finally:
+        q.close()
+    result = json.loads(out)
+    assert result["summary"]["changed_symbols"] == 1
+    assert result["symbols"][0]["qualified"] == "Base::f"
+
+
+def test_change_impact_mcp_budget_keeps_valid_json(tmp_path):
+    from cppgraph.mcp_server import call_tool
+    from cppgraph.query import Query
+
+    proj, db, report = _changed_report(tmp_path)
+    (proj / "change.json").write_text(json.dumps(report), encoding="utf-8")
+    q = Query(str(db), project=str(proj))
+    try:
+        out = call_tool(q, "cppgraph_change_impact", {"diff": "change.json", "max_chars": 256})
+    finally:
+        q.close()
+    result = json.loads(out)
+    assert result.get("truncated") is True
+    assert len(out) <= 256
+
+
+def _mcp_send(proc, message):
+    proc.stdin.write((json.dumps(message) + "\n").encode("utf-8"))
+    proc.stdin.flush()
+
+
+def _mcp_recv(proc):
+    line = proc.stdout.readline()
+    assert line, "MCP server closed stdout"
+    return json.loads(line.decode("utf-8"))
+
+
+def test_change_impact_mcp_stdio_end_to_end(tmp_path):
+    proj, db, report = _changed_report(tmp_path)
+    report_file = tmp_path / "change.json"
+    report_file.write_text(json.dumps(report), encoding="utf-8")
+    # Make the dynamically resolved project point at the test database (test
+    # fixture built the DB outside the project directory).
+    (proj / ".cppgraph").mkdir(exist_ok=True)
+    (proj / ".cppgraph" / "config.json").write_text(
+        json.dumps({"db_path": str(db)}), encoding="utf-8"
+    )
+    neutral = tmp_path / "neutral"
+    neutral.mkdir()
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1]) + os.pathsep + env.get("PYTHONPATH", "")
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "cppgraph.mcp_server"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        cwd=str(neutral), env=env,
+    )
+    try:
+        _mcp_send(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                         "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                                    "clientInfo": {"name": "pytest", "version": "0"}}})
+        init = _mcp_recv(proc)
+        assert init["result"]["serverInfo"]["name"] == "cppgraph"
+        assert "cppgraph_change_impact" in init["result"]["instructions"]
+        _mcp_send(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+        _mcp_send(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        tools = {t["name"]: t for t in _mcp_recv(proc)["result"]["tools"]}
+        assert "diff" in tools["cppgraph_change_impact"]["inputSchema"]["properties"]
+        assert "projectPath" in tools["cppgraph_change_impact"]["inputSchema"]["properties"]
+
+        _mcp_send(proc, {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+            "name": "cppgraph_change_impact",
+            "arguments": {"diff": str(report_file), "projectPath": str(proj),
+                          "depth": 1, "limit": 10},
+        }})
+        response = _mcp_recv(proc)
+
+        assert response["result"]["isError"] is False, response
+        data = json.loads(response["result"]["content"][0]["text"])
+        assert data["summary"]["changed_symbols"] == 1
+        assert data["symbols"][0]["qualified"] == "Base::f"
+        assert any(item["symbol"]["qualified"] == "main"
+                   for level in data["symbols"][0]["impact"]["levels"]
+                   for item in level["items"])
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        proc.wait(timeout=10)

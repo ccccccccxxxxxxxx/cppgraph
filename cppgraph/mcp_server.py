@@ -355,6 +355,29 @@ TOOLS.append({
     }, "required": ["symbol"]},
 })
 
+TOOLS.append({
+    "name": "cppgraph_change_impact",
+    "description": (
+        "Map a CodeDiff JSON report (schema_version 1) to changed cppgraph symbols and "
+        "reverse-call impact candidates. Generate the report first with "
+        "codediff compare OLD NEW --format json --output change.json. Returns JSON with "
+        "changed direct/enclosing symbols, impact.levels, include-level affected "
+        "dependents/tests/TUs, warnings and a coverage note. Static evidence only, not a "
+        "risk decision."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "diff": {"type": "string", "description": "Path to the CodeDiff schema v1 JSON report; absolute or relative to the selected project root."},
+            "depth": {"type": "integer", "default": 2, "minimum": 0, "maximum": 8, "description": "Reverse call-graph hops per changed symbol."},
+            "limit": {"type": "integer", "default": 30, "minimum": 1, "maximum": 200, "description": "Maximum impact candidates per depth level."},
+            "max_symbols": {"type": "integer", "default": 100, "minimum": 1, "maximum": 1000, "description": "Maximum changed direct symbols to inspect."},
+        },
+        "required": ["diff"],
+    },
+})
+
+
 _add_report_options()
 
 
@@ -366,11 +389,58 @@ def _as_int(value: Any, default: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, n))
 
 
+def _bound_change_impact_json(text: str, budget: int) -> str:
+    if not budget or len(text) <= budget:
+        return text
+    data = json.loads(text)
+    hint = "Response exceeded max_chars. Reduce depth/limit/max_symbols, or run cppgraph change-impact --format json --output impact.json for the full report."
+    brief = {
+        "schema_version": data.get("schema_version"),
+        "tool": data.get("tool"), "project": data.get("project"), "db": data.get("db"),
+        "diff": data.get("diff"), "summary": data.get("summary", {}),
+        "coverage_note": data.get("coverage_note", ""), "truncated": True, "hint": hint,
+        "symbols": [
+            {k: symbol.get(k) for k in ("id", "qualified", "kind", "file", "line", "end_line",
+                                       "role", "basis", "changed_line_ranges")}
+            for symbol in data.get("symbols", [])
+        ],
+        "warnings": data.get("warnings", []),
+    }
+    candidates = [brief]
+    if brief.get("warnings"):
+        brief["warnings"] = brief["warnings"][:10]
+        brief["omitted"] = "impact details and some warnings omitted because of max_chars"
+        candidates.append(brief)
+    candidates.append({
+        "schema_version": data.get("schema_version"), "project": data.get("project"),
+        "summary": data.get("summary", {}), "truncated": True, "hint": hint,
+        "warnings": data.get("warnings", [])[:5],
+    })
+    candidates.append({"schema_version": data.get("schema_version"),
+                       "truncated": True, "hint": hint,
+                       "summary": data.get("summary", {})})
+    candidates.append({"schema_version": data.get("schema_version"), "truncated": True,
+                       "hint": "max_chars too small; raise it or use CLI --format json --output."})
+    for candidate in candidates:
+        compact = json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))
+        if len(compact) <= budget:
+            return compact
+    # minimum is under the schema's 256 minimum; this is only a defensive fallback.
+    return json.dumps({"schema_version": data.get("schema_version"), "truncated": True},
+                      separators=(",", ":"))
+
+
 def call_tool(q: Query, name: str, args: dict[str, Any]) -> str:
     command = name.removeprefix("cppgraph_")
     opts = options(command, args, mcp=True)
     text = _dispatch(q, name, args, opts)
-    return bounded(text, args.get("max_chars", 12000))
+    budget = args.get("max_chars", 12000)
+    if name == "cppgraph_change_impact":
+        try:
+            return _bound_change_impact_json(text, int(budget))
+        except (ValueError, TypeError):
+            return bounded(text, int(budget))
+    return bounded(text, budget)
 
 
 def _dispatch(q, name, args, opts):
@@ -456,6 +526,24 @@ def _dispatch(q, name, args, opts):
         )
     if name == "cppgraph_implementations":
         return q.implementations(symbol)
+    if name == "cppgraph_change_impact":
+        from .change_impact import ChangeImpactError, analyze_change_report, load_diff_report
+
+        diff = str(args.get("diff", "")).strip()
+        if not diff:
+            return "cppgraph_change_impact needs a non-empty 'diff' JSON report path."
+        report_path = diff if os.path.isabs(diff) else os.path.join(q.project or os.getcwd(), diff)
+        try:
+            report = load_diff_report(report_path)
+            result = analyze_change_report(
+                report, project=q.project or None, db_path=q.db_path,
+                depth=_as_int(args.get("depth"), 2, 0, 8),
+                limit=_as_int(args.get("limit"), 30, 1, 200),
+                max_symbols=_as_int(args.get("max_symbols"), 100, 1, 1000),
+            )
+        except ChangeImpactError as exc:
+            raise ValueError(str(exc))
+        return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
     if name == "cppgraph_affected":
         files = args.get("files") or []
         if isinstance(files, str):
@@ -569,6 +657,7 @@ def _handle(q: Query, msg: dict[str, Any]) -> dict[str, Any] | None:
                         "for declaration/prototype sites, cppgraph_type_definition for a "
                         "symbol's type definition, and cppgraph_type_hierarchy for "
                         "base/derived types. Use cppgraph_diagnostics to inspect related TUs. "
+                        "Use cppgraph_change_impact with a CodeDiff JSON report (value of the diff argument) to map changed lines to symbols and get impact candidates. "
                         "Each project tool accepts an optional projectPath; omit it to use the MCP workspace root/default project. "
                         "If no default project is found, pass projectPath as the project directory or file path."
                     ),

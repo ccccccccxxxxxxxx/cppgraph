@@ -448,12 +448,13 @@ cppgraph mcp uninstall --client all --yes
 
 然后**重启客户端**。在 Claude Code 里 `/mcp` 应能看到 `cppgraph`。
 
-MCP 工具（20 个）：
+MCP 工具（21 个）：
 
 ```text
 cppgraph_search  cppgraph_node     cppgraph_callers   cppgraph_callees
 cppgraph_call_tree cppgraph_path   cppgraph_impact    cppgraph_context
 cppgraph_implementations cppgraph_affected cppgraph_cycles cppgraph_unresolved
+cppgraph_change_impact
 cppgraph_references cppgraph_ast cppgraph_declarations cppgraph_type_definition cppgraph_type_hierarchy cppgraph_status cppgraph_diagnostics cppgraph_help
 ```
 

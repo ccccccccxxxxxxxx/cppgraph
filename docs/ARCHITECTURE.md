@@ -37,7 +37,7 @@ MCP 的 CLI 管理入口统一为 `cppgraph mcp reload` / `cppgraph mcp uninstal
 
 ## 从 CodeDiff 到影响候选
 
-独立工具 CodeDiff 负责比较旧/新文件或目录，输出 unified diff 或 schema v1 JSON（文件状态、hunk、旧/新行号、`changed_ranges`）。新命令 `cppgraph change-impact --diff change.json` 是确定性的适配层：把新侧变更行映射到 `nodes` 中的最内层声明/定义，再用 `Store.family/bfs` 获取 `calls`/`registers`/`overrides` 反向候选及 `site` 证据，同时输出 include 层的 dependents/tests/TUs。它只提供静态候选，不做风险判断；危险规则属于 Skill。删除项和未索引文件以 warning 暴露，第一版不解析旧版本索引。实现见 [change_impact.py](../cppgraph/change_impact.py) 与 [change-impact 测试](../tests/test_change_impact.py)。
+独立工具 CodeDiff 负责比较旧/新文件或目录，输出 unified diff 或 schema v1 JSON（文件状态、hunk、旧/新行号、`changed_ranges`）。新 CLI `cppgraph change-impact --diff change.json` 及 MCP 工具 `cppgraph_change_impact` 是确定性的适配层：把新侧变更行映射到 `nodes` 中的最内层声明/定义，再用 `Store.family/bfs` 获取 `calls`/`registers`/`overrides` 反向候选及 `site` 证据，同时输出 include 层的 dependents/tests/TUs。它只提供静态候选，不做风险判断；危险规则属于 Skill。删除项和未索引文件以 warning 暴露，第一版不解析旧版本索引。实现见 [change_impact.py](../cppgraph/change_impact.py) 与 [change-impact 测试](../tests/test_change_impact.py)。
 
 ## 索引模式
 

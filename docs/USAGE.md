@@ -854,6 +854,8 @@ python -m cppgraph change-impact --diff change.json --format json --output impac
 
 常用参数：`--diff FILE`（必填，`-` 读 stdin）、`--project DIR`（默认 report 的 `root_new`）、`--db DB`、`--depth N`、`--limit N`、`--max-symbols N`、`--format text|json`、`--output FILE`。它只给静态证据，不判断业务风险；`coverage_note` 和 warnings 应交给 Agent 一并考虑。
 
+MCP 中提供同名工具 `cppgraph_change_impact`：必填 `diff`（CodeDiff JSON 路径，绝对或相对 `projectPath`），可选 `projectPath`、`depth`、`limit`、`max_symbols`、`max_chars`。默认 `max_chars=12000`；超出预算时返回仍是合法 JSON 的精简结果（带 `truncated: true`），不会从中间截断。CLI 仍可用于完整落盘报告。
+
 ### 5.12 `cycles`：循环 include
 
 ```cmd
@@ -1129,6 +1131,7 @@ cppgraph help troubleshooting --cn
 | `cppgraph_context` | `query`, `max_files`, `max_tokens` |
 | `cppgraph_implementations` | `symbol` |
 | `cppgraph_affected` | `files`（可选数组）, `tests_only` |
+| `cppgraph_change_impact` | `diff`（CodeDiff JSON 路径，相对项目根或绝对）, `depth`, `limit`, `max_symbols`, `max_chars` |
 | `cppgraph_cycles` | `limit` |
 | `cppgraph_unresolved` | `limit`, `tu`, `file`, `category`, `reason`, `function`, `group_by`, `cursor` |
 | `cppgraph_references` | `symbol`, `limit`, `cursor`, `detail`, `max_chars` |

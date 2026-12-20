@@ -36,6 +36,7 @@
 | `cppgraph_context` | 给 AI 的 token 预算上下文包（源码片段 + 调用关系） |
 | `cppgraph_implementations` | 派生/实现某类的类型，或虚函数改写者 |
 | `cppgraph_affected` | 改文件影响的测试/依赖/TU（include 图 + 测试路径启发式） |
+| `cppgraph_change_impact` | 读取 CodeDiff JSON，把变更行映射到符号并给出调用图/include 影响候选 |
 | `cppgraph_cycles` | 头文件循环包含 |
 | `cppgraph_unresolved` | 列出无法解析目标的调用点（file:line + TU），审计用 |
 | `cppgraph_references` | 查找符号（函数、字段、变量、类型）在哪些地方被引用，类似 IDE 的 Find All References |
