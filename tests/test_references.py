@@ -116,8 +116,9 @@ inline int read_shared() { return shared_value; }
     with indexed(tmp_path, files) as (q, proj, result):
         target_id = q.store.resolve("shared_value")[0]["id"]
         row = q.store.con.execute(
-            "SELECT file,line,col,owners FROM symbol_refs "
-            "WHERE target=? AND file LIKE '%shared.h'", (target_id,)).fetchone()
+            "SELECT f.value AS file,r.line,r.col,r.owners FROM symbol_refs r "
+            "JOIN text_ids f ON f.id=r.file_id JOIN text_ids k ON k.id=r.target_id "
+            "WHERE k.value=? AND f.value LIKE '%shared.h'", (target_id,)).fetchone()
         assert row is not None and row["line"] == 2
         assert len(row["owners"].split(",")) == 2
         owner_text = row["owners"]
@@ -128,14 +129,15 @@ inline int read_shared() { return shared_value; }
     from cppgraph.store import Store
     with Store(db, create=True) as store:
         paths = {int(r[0]): r[1] for r in store.con.execute(
-            "SELECT id,path FROM translation_units")}
+            "SELECT id,value FROM text_ids")}
         owner_paths = [paths[int(x)] for x in owner_text.split(",")]
         assert any(p.endswith("a.cpp") for p in owner_paths)
         assert any(p.endswith("b.cpp") for p in owner_paths)
         store.delete_tu(next(p for p in owner_paths if p.endswith("a.cpp")))
         store.flush_references()
         left = store.con.execute(
-            "SELECT owners FROM symbol_refs WHERE target=? AND file LIKE '%shared.h'",
+            "SELECT r.owners FROM symbol_refs r JOIN text_ids f ON f.id=r.file_id "
+            "JOIN text_ids k ON k.id=r.target_id WHERE k.value=? AND f.value LIKE '%shared.h'",
             (target_id,)).fetchone()
         assert left is not None
         assert [paths[int(x)] for x in left["owners"].split(",")][0].endswith("b.cpp")

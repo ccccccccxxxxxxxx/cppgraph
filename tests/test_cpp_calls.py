@@ -113,7 +113,10 @@ def test_group_locations_preserves_tu_records(tmp_path):
         assert "Next cursor: 1" in report and "start" in report
         assert "stop" in q.unresolved(group_by="location", cursor=1)
         assert "2 matching" in q.unresolved(tu="a.cpp", file="lib/api.h")
-        for table in ("unresolved_calls", "nodes", "edges", "symbol_refs"):
+        for (path,) in q.store.con.execute(
+                "SELECT DISTINCT f.value FROM symbol_refs r JOIN text_ids f ON f.id=r.file_id"):
+            assert not path or os.path.normpath(path) == path
+        for table in ("unresolved_calls", "nodes", "edges"):
             for (path,) in q.store.con.execute(f"select distinct file from {table}"):
                 assert not path or os.path.normpath(path) == path
 

@@ -32,21 +32,38 @@ CREATE TABLE IF NOT EXISTS nodes(
 CREATE INDEX IF NOT EXISTS ix_nodes_qualified ON nodes(qualified);
 CREATE INDEX IF NOT EXISTS ix_nodes_name ON nodes(name);
 
-CREATE TABLE IF NOT EXISTS edges(
-  src        TEXT NOT NULL,
-  dst        TEXT NOT NULL,
-  kind       TEXT NOT NULL,
-  file       TEXT NOT NULL DEFAULT '',
+CREATE TABLE IF NOT EXISTS text_ids(
+  id    INTEGER PRIMARY KEY,
+  value TEXT NOT NULL UNIQUE
+);
+
+-- Edges are dictionary-normalized: src/dst/kind/file/tu are ids into text_ids.
+-- The edges view presents the original text columns to existing query code.
+CREATE TABLE IF NOT EXISTS edges_by_id(
+  src_id     INTEGER NOT NULL,
+  dst_id     INTEGER NOT NULL,
+  kind_id    INTEGER NOT NULL,
+  file_id    INTEGER NOT NULL,
   line       INTEGER NOT NULL DEFAULT 0,
   col        INTEGER NOT NULL DEFAULT 0,
   confidence REAL NOT NULL DEFAULT 1.0,
-  tu         TEXT NOT NULL DEFAULT '',
-  UNIQUE(src, dst, kind, file, line, tu)
+  tu_id      INTEGER NOT NULL,
+  UNIQUE(src_id, dst_id, kind_id, file_id, line, tu_id)
 );
-CREATE INDEX IF NOT EXISTS ix_edges_dst ON edges(dst, kind);
-CREATE INDEX IF NOT EXISTS ix_edges_src ON edges(src, kind);
-CREATE INDEX IF NOT EXISTS ix_edges_kind ON edges(kind);
-CREATE INDEX IF NOT EXISTS ix_edges_tu ON edges(tu);
+CREATE INDEX IF NOT EXISTS ix_edges_dst ON edges_by_id(dst_id, kind_id);
+CREATE INDEX IF NOT EXISTS ix_edges_src ON edges_by_id(src_id, kind_id);
+CREATE INDEX IF NOT EXISTS ix_edges_kind ON edges_by_id(kind_id);
+CREATE INDEX IF NOT EXISTS ix_edges_tu ON edges_by_id(tu_id);
+
+CREATE VIEW IF NOT EXISTS edges AS
+SELECT s.value AS src, d.value AS dst, k.value AS kind, f.value AS file,
+       e.line AS line, e.col AS col, e.confidence AS confidence, u.value AS tu
+FROM edges_by_id e
+JOIN text_ids s ON s.id=e.src_id
+JOIN text_ids d ON d.id=e.dst_id
+JOIN text_ids k ON k.id=e.kind_id
+JOIN text_ids f ON f.id=e.file_id
+JOIN text_ids u ON u.id=e.tu_id;
 
 CREATE TABLE IF NOT EXISTS includes(
   src_file TEXT NOT NULL,
@@ -59,15 +76,35 @@ CREATE INDEX IF NOT EXISTS ix_includes_src ON includes(src_file);
 CREATE INDEX IF NOT EXISTS ix_includes_dst ON includes(dst_file);
 CREATE INDEX IF NOT EXISTS ix_includes_tu ON includes(tu);
 
-CREATE TABLE IF NOT EXISTS unresolved_calls(
-  src      TEXT NOT NULL,
-  ref_name TEXT NOT NULL,
-  file     TEXT NOT NULL DEFAULT '',
-  line     INTEGER NOT NULL DEFAULT 0,
-  tu       TEXT NOT NULL
+CREATE TABLE IF NOT EXISTS unresolved_calls_by_id(
+  src_id         INTEGER NOT NULL,
+  ref_name_id    INTEGER NOT NULL,
+  file_id        INTEGER NOT NULL DEFAULT 0,
+  line           INTEGER NOT NULL DEFAULT 0,
+  tu_id          INTEGER NOT NULL,
+  category_id    INTEGER NOT NULL DEFAULT 0,
+  declaration_id INTEGER NOT NULL DEFAULT 0,
+  col            INTEGER NOT NULL DEFAULT 0,
+  roots          TEXT NOT NULL DEFAULT '[]',
+  reason         TEXT NOT NULL DEFAULT '',
+  details        TEXT NOT NULL DEFAULT '{}'
 );
+CREATE INDEX IF NOT EXISTS ix_unresolved_tu ON unresolved_calls_by_id(tu_id);
+CREATE INDEX IF NOT EXISTS ix_uc_page ON unresolved_calls_by_id(category_id,file_id,line,col,tu_id);
+CREATE INDEX IF NOT EXISTS ix_uc_src ON unresolved_calls_by_id(src_id,category_id);
 
-CREATE INDEX IF NOT EXISTS ix_unresolved_tu ON unresolved_calls(tu);
+CREATE VIEW IF NOT EXISTS unresolved_calls AS
+SELECT s.value AS src, r.value AS ref_name, f.value AS file,
+       u.line AS line, t.value AS tu, c.value AS category,
+       d.value AS declaration, u.col AS col, u.roots AS roots,
+       u.reason AS reason, u.details AS details, u.rowid AS rowid
+FROM unresolved_calls_by_id u
+JOIN text_ids s ON s.id=u.src_id
+JOIN text_ids r ON r.id=u.ref_name_id
+JOIN text_ids f ON f.id=u.file_id
+JOIN text_ids t ON t.id=u.tu_id
+JOIN text_ids c ON c.id=u.category_id
+JOIN text_ids d ON d.id=u.declaration_id;
 
 CREATE TABLE IF NOT EXISTS files(
   path        TEXT PRIMARY KEY,
@@ -115,12 +152,12 @@ CREATE TABLE IF NOT EXISTS ref_targets(
   kind      TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS symbol_refs(
-  target TEXT NOT NULL,
-  file   TEXT NOT NULL,
-  line   INTEGER NOT NULL,
-  col    INTEGER NOT NULL,
-  owners TEXT NOT NULL DEFAULT '',
-  PRIMARY KEY(target, file, line, col)
+  target_id INTEGER NOT NULL,
+  file_id   INTEGER NOT NULL,
+  line      INTEGER NOT NULL,
+  col       INTEGER NOT NULL,
+  owners    TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY(target_id, file_id, line, col)
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS diagnostics(
@@ -252,10 +289,25 @@ class Store:
         self._pending_ref_targets: dict[str, tuple[str, str, str, str]] = {}
         self._pending_removed_ref_units: set[int] = set()
         self._ref_unit_ids: dict[str, int] = {}
+        self._text_id_cache: dict[str, int] | None = None
         if create:
             os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
             self.con = sqlite3.connect(self.db_path, timeout=60, check_same_thread=False)
             self.con.row_factory = sqlite3.Row
+            # Extraction version 19 replaces the text columns of edges,
+            # unresolved_calls and symbol_refs with text_ids integers. Views
+            # keep the old text-facing SQL names for read queries. Old rows are
+            # disposable because the extraction version bump forces rebuild.
+            old_edge = self.con.execute(
+                "SELECT type FROM sqlite_master WHERE name='edges'").fetchone()
+            if old_edge and old_edge[0] == "table":
+                self.con.executescript(
+                    "DROP TABLE IF EXISTS edges;"
+                    "DROP TABLE IF EXISTS unresolved_calls;"
+                    "DROP TABLE IF EXISTS symbol_refs;"
+                    "DROP TABLE IF EXISTS ref_targets;"
+                    "DROP TABLE IF EXISTS text_ids;"
+                )
             self.con.executescript(SCHEMA)
             self.con.execute("PRAGMA foreign_keys=ON")
             # The variable dataflow feature was removed in favour of references.
@@ -263,17 +315,6 @@ class Store:
             for _legacy_table in ("variable_events", "variable_flows"):
                 if self._has_table(_legacy_table):
                     self.con.execute("DROP TABLE " + _legacy_table)
-            # Extraction version 18 replaced per-TU reference rows with one
-            # site row whose owners column names its TUs. Old reference rows
-            # are disposable: the version bump forces a rebuild.
-            ref_cols = {row[1] for row in self.con.execute("PRAGMA table_info(symbol_refs)")}
-            if ref_cols and "owners" not in ref_cols:
-                self.con.execute("DROP TABLE symbol_refs")
-                self.con.execute(
-                    "CREATE TABLE symbol_refs(target TEXT NOT NULL, file TEXT NOT NULL, "
-                    "line INTEGER NOT NULL, col INTEGER NOT NULL, owners TEXT NOT NULL DEFAULT '', "
-                    "PRIMARY KEY(target, file, line, col)) WITHOUT ROWID"
-                )
             # Forward-compatible migration for indexes created before the
             # virtual-dispatch column existed.
             cols = {r[1] for r in self.con.execute("PRAGMA table_info(nodes)")}
@@ -290,18 +331,6 @@ class Store:
                 self.con.execute(
                     "ALTER TABLE files ADD COLUMN source_set TEXT NOT NULL DEFAULT ''"
                 )
-            for column, definition in (
-                ("category", "TEXT NOT NULL DEFAULT 'unknown'"),
-                ("declaration", "TEXT NOT NULL DEFAULT ''"),
-                ("col", "INTEGER NOT NULL DEFAULT 0"),
-                ("roots", "TEXT NOT NULL DEFAULT '[]'"),
-                ("reason", "TEXT NOT NULL DEFAULT ''"),
-                ("details", "TEXT NOT NULL DEFAULT '{}'"),
-            ):
-                if not self._has_column("unresolved_calls", column):
-                    self.con.execute(f"ALTER TABLE unresolved_calls ADD COLUMN {column} {definition}")
-            self.con.execute("CREATE INDEX IF NOT EXISTS ix_uc_page ON unresolved_calls(category,file,line,col,tu)")
-            self.con.execute("CREATE INDEX IF NOT EXISTS ix_uc_src ON unresolved_calls(src,category)")
             if not self._has_column("diagnostics", "extras"):
                 self.con.execute(
                     "ALTER TABLE diagnostics ADD COLUMN extras TEXT NOT NULL DEFAULT ''"
@@ -339,7 +368,7 @@ class Store:
         """Only for an empty graph inside a transaction. Rollback restores DDL."""
         self._require_write()
         indexes = []
-        for table in ("edges", "includes", "unresolved_calls", "symbol_refs"):
+        for table in ("edges_by_id", "includes", "unresolved_calls_by_id", "symbol_refs"):
             for name, sql in self.con.execute(
                 "SELECT name,sql FROM sqlite_master WHERE type='index' AND tbl_name=? "
                 "AND sql IS NOT NULL", (table,)
@@ -421,6 +450,7 @@ class Store:
         self._pending_ref_targets.clear()
         self._pending_removed_ref_units.clear()
         self._ref_unit_ids.clear()
+        self._text_id_cache = None
         self.con.rollback()
 
     def meta_set(self, key: str, value: str) -> None:
@@ -439,6 +469,22 @@ class Store:
     def _require_write(self) -> None:
         if self.readonly:
             raise RuntimeError("store is read-only")
+
+    def _text_id(self, value: Any) -> int:
+        """Intern a text value into text_ids (write-side only)."""
+        cache = self._text_id_cache
+        if cache is None:
+            cache = {str(row["value"]): int(row["id"])
+                     for row in self.con.execute("SELECT id,value FROM text_ids")}
+            self._text_id_cache = cache
+        key = "" if value is None else str(value)
+        found = cache.get(key)
+        if found is not None:
+            return found
+        cur = self.con.execute("INSERT INTO text_ids(value) VALUES(?)", (key,))
+        found = int(cur.lastrowid)
+        cache[key] = found
+        return found
 
     def upsert_node(self, rec: dict[str, Any]) -> None:
         self._require_write()
@@ -480,19 +526,24 @@ class Store:
     def insert_edges(self, records: Iterable[dict[str, Any]]) -> None:
         self._require_write()
         with self._lock:
-            self.con.executemany(
-                "INSERT OR IGNORE INTO edges(src,dst,kind,file,line,col,confidence,tu) "
-                "VALUES(?,?,?,?,?,?,?,?)",
-                ((
-                    rec["src"],
-                    rec["dst"],
-                    rec["kind"],
-                    rec.get("file", ""),
+            rows = [
+                (
+                    self._text_id(rec["src"]),
+                    self._text_id(rec["dst"]),
+                    self._text_id(rec["kind"]),
+                    self._text_id(rec.get("file", "")),
                     _clamp_int(rec.get("line")),
                     _clamp_int(rec.get("col")),
                     float(rec.get("confidence", 1.0)),
-                    rec.get("tu", ""),
-                ) for rec in records),
+                    self._text_id(rec.get("tu", "")),
+                )
+                for rec in records
+            ]
+            self.con.executemany(
+                "INSERT OR IGNORE INTO edges_by_id"
+                "(src_id,dst_id,kind_id,file_id,line,col,confidence,tu_id) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                rows,
             )
 
     def insert_include(self, rec: dict[str, Any]) -> None:
@@ -521,6 +572,13 @@ class Store:
                 rec.get("declaration", ""), rec.get("col", 0), json.dumps(rec.get("roots") or []),
                 rec.get("reason", ""), json.dumps(rec.get("details") or {}, separators=(",", ":")))
 
+    def _call_id_row(self, row):
+        return (
+            self._text_id(row[0]), self._text_id(row[1]), self._text_id(row[2]),
+            _clamp_int(row[3]), self._text_id(row[4]), self._text_id(row[5]),
+            self._text_id(row[6]), _clamp_int(row[7]), row[8], row[9], row[10],
+        )
+
     def insert_unresolved_calls(self, records: Iterable[dict[str, Any]], *, replace_tu=None) -> None:
         self._require_write()
         columns = "src,ref_name,file,line,tu,category,declaration,col,roots,reason,details"
@@ -543,14 +601,21 @@ class Store:
                 self.con.execute("CREATE TEMP TABLE IF NOT EXISTS replace_files(file TEXT PRIMARY KEY)")
                 self.con.execute("DELETE FROM replace_files")
                 self.con.executemany("INSERT INTO replace_files VALUES(?)", ((f,) for f in changed))
-                self.con.execute("DELETE FROM unresolved_calls WHERE tu=? AND file IN (SELECT file FROM replace_files)",
-                                 (replace_tu,))
+                self.con.execute(
+                    "DELETE FROM unresolved_calls_by_id WHERE tu_id=? AND file_id IN "
+                    "(SELECT id FROM text_ids WHERE value IN (SELECT file FROM replace_files))",
+                    (self._text_id(replace_tu),))
                 rows = (row for file, group in new.items() if file in changed for row in group)
             if self.meta_get("call_reports"):
                 rows = list(rows)
                 self.con.executemany("INSERT OR IGNORE INTO new_categories VALUES(?)", {(r[5],) for r in rows})
                 self.con.executemany("INSERT OR IGNORE INTO changed_calls VALUES(?)", {(r[2],) for r in rows})
-            self.con.executemany(f"INSERT INTO unresolved_calls({columns}) VALUES(?,?,?,?,?,?,?,?,?,?,?)", rows)
+            self.con.executemany(
+                "INSERT INTO unresolved_calls_by_id"
+                "(src_id,ref_name_id,file_id,line,tu_id,category_id,declaration_id,col,roots,reason,details) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (self._call_id_row(r) for r in rows),
+            )
 
     def record_unit(self, tu: str, state: str, errors: list[str], diagnostics=()) -> None:
         # A failed parse updates diagnostics only, retaining the previous graph.
@@ -606,21 +671,16 @@ class Store:
     def delete_tu(self, tu: str, *, keep_calls=False) -> None:
         self._require_write()
         with self._lock:
-            unit = self.con.execute(
-                "SELECT id FROM translation_units WHERE path=?", (tu,)
-            ).fetchone()
-            if unit is not None:
-                # Reference ownership is applied by flush_references (indexing
-                # calls it before gc/stats/commit). Keeping the old id here is
-                # enough: it is removed from each owned site's owners list.
-                self._pending_removed_ref_units.add(int(unit[0]))
-            self._ref_unit_ids.pop(tu, None)
-            self.con.execute("DELETE FROM edges WHERE tu=?", (tu,))
+            tu_key = self._text_id(tu)
+            # Reference ownership is applied by flush_references (indexing
+            # calls it before gc/stats/commit).
+            self._pending_removed_ref_units.add(tu_key)
+            self.con.execute("DELETE FROM edges_by_id WHERE tu_id=?", (tu_key,))
             self.con.execute("DELETE FROM includes WHERE tu=?", (tu,))
             if not keep_calls:
                 if self.meta_get("call_reports"):
                     self.con.execute("INSERT OR IGNORE INTO changed_calls SELECT file FROM unresolved_calls WHERE tu=?", (tu,))
-                self.con.execute("DELETE FROM unresolved_calls WHERE tu=?", (tu,))
+                self.con.execute("DELETE FROM unresolved_calls_by_id WHERE tu_id=?", (tu_key,))
             self.con.execute(
                 "INSERT OR IGNORE INTO changed_nodes "
                 "SELECT v.node_id FROM translation_units t JOIN node_owners o ON o.unit=t.id "
@@ -755,14 +815,7 @@ class Store:
             if not target:
                 continue
             tu = r.get("tu") or ""
-            uid = self._ref_unit_ids.get(tu)
-            if uid is None:
-                row = self.con.execute(
-                    "SELECT id FROM translation_units WHERE path=?", (tu,)).fetchone()
-                if row is None:
-                    continue
-                uid = int(row[0])
-                self._ref_unit_ids[tu] = uid
+            uid = self._text_id(tu)
             site = (str(target), str(r.get("file") or ""),
                     _clamp_int(r.get("line")), _clamp_int(r.get("col")))
             pending[site] = pending.get(site, 0) | (1 << uid)
@@ -792,7 +845,7 @@ class Store:
                 updates = []
                 deletes = []
                 for row in self.con.execute(
-                        "SELECT target,file,line,col,owners FROM symbol_refs").fetchall():
+                        "SELECT target_id,file_id,line,col,owners FROM symbol_refs").fetchall():
                     owners = row[4]
                     if not owners:
                         continue
@@ -807,11 +860,11 @@ class Store:
                         deletes.append(key)
                 if updates:
                     self.con.executemany(
-                        "UPDATE symbol_refs SET owners=? WHERE target=? AND file=? AND line=? AND col=?",
+                        "UPDATE symbol_refs SET owners=? WHERE target_id=? AND file_id=? AND line=? AND col=?",
                         updates)
                 if deletes:
                     self.con.executemany(
-                        "DELETE FROM symbol_refs WHERE target=? AND file=? AND line=? AND col=?",
+                        "DELETE FROM symbol_refs WHERE target_id=? AND file_id=? AND line=? AND col=?",
                         deletes)
             if self._pending_ref_targets:
                 self.con.executemany(
@@ -820,12 +873,13 @@ class Store:
             if self._pending_refs:
                 records = []
                 for (target, file, line, col), mask in self._pending_refs.items():
-                    records.append((target, file, line, col, self._owners_from_mask(mask)))
+                    records.append((self._text_id(target), self._text_id(file),
+                                    line, col, self._owners_from_mask(mask)))
                 # Pending TUs had their old owner ids removed above. Appending
                 # their new owner list keeps references from other TUs intact.
                 self.con.executemany(
-                    "INSERT INTO symbol_refs(target,file,line,col,owners) VALUES(?,?,?,?,?) "
-                    "ON CONFLICT(target,file,line,col) DO UPDATE SET owners = "
+                    "INSERT INTO symbol_refs(target_id,file_id,line,col,owners) VALUES(?,?,?,?,?) "
+                    "ON CONFLICT(target_id,file_id,line,col) DO UPDATE SET owners = "
                     "CASE WHEN symbol_refs.owners = '' THEN excluded.owners "
                     "ELSE symbol_refs.owners || ',' || excluded.owners END",
                     records)
@@ -842,11 +896,13 @@ class Store:
         if raw.startswith("id:"):
             raw = raw[3:]
             return [dict(r) for r in self._rows(
-                "SELECT t.*, (SELECT count(*) FROM symbol_refs r WHERE r.target=t.id) AS refs "
+                "SELECT t.*, (SELECT count(*) FROM symbol_refs r JOIN text_ids k "
+                "ON k.id=r.target_id WHERE k.value=t.id) AS refs "
                 "FROM ref_targets t WHERE t.id=?", (raw,))]
         name = raw.split("::")[-1]
         return [dict(r) for r in self._rows(
-            "SELECT t.*, (SELECT count(*) FROM symbol_refs r WHERE r.target=t.id) AS refs "
+            "SELECT t.*, (SELECT count(*) FROM symbol_refs r JOIN text_ids k "
+            "ON k.id=r.target_id WHERE k.value=t.id) AS refs "
             "FROM ref_targets t WHERE t.name=? OR t.qualified=? OR t.qualified LIKE ? "
             "ORDER BY (t.qualified=?) DESC, refs DESC, t.qualified, t.id LIMIT ?",
             (name, raw, "%::" + raw, raw, int(limit)))]
@@ -857,7 +913,8 @@ class Store:
             return 0
         ph = ",".join("?" for _ in ids)
         row = self.con.execute(
-            f"SELECT count(*) FROM symbol_refs WHERE target IN ({ph})", ids).fetchone()
+            f"SELECT count(*) FROM symbol_refs r JOIN text_ids k ON k.id=r.target_id "
+            f"WHERE k.value IN ({ph})", ids).fetchone()
         return int(row[0] if row else 0)
 
     def symbol_refs_for(self, targets, limit: int = 50, cursor: int = 0) -> list[dict[str, Any]]:
@@ -866,8 +923,11 @@ class Store:
         if not ids:
             return []
         ph = ",".join("?" for _ in ids)
-        sql = (f"SELECT target,file,line,col,owners FROM symbol_refs "
-               f"WHERE target IN ({ph}) ORDER BY target,file,line,col LIMIT ? OFFSET ?")
+        sql = (f"SELECT k.value AS target,f.value AS file,r.line,r.col,r.owners "
+               "FROM symbol_refs r JOIN text_ids k ON k.id=r.target_id "
+               "JOIN text_ids f ON f.id=r.file_id "
+               f"WHERE k.value IN ({ph}) ORDER BY k.value,f.value,r.line,r.col "
+               "LIMIT ? OFFSET ?")
         return [dict(r) for r in self._rows(sql, [*ids, int(limit), int(cursor)])]
 
     def delete_file(self, path: str) -> None:
@@ -879,9 +939,10 @@ class Store:
     def reset_legacy_graph(self) -> None:
         self._path_spellings = None
         # Legacy node_tu omitted shared declarations and cannot be backfilled.
-        for table in ("edges", "includes", "unresolved_calls", "symbol_refs", "ref_targets",
-                      "translation_units", "node_variants", "nodes", "files"):
+        for table in ("edges_by_id", "includes", "unresolved_calls_by_id", "symbol_refs", "ref_targets",
+                      "translation_units", "node_variants", "nodes", "files", "text_ids"):
             self.con.execute(f"DELETE FROM {table}")
+        self._text_id_cache = None
         self.con.execute("DROP TABLE IF EXISTS node_tu")
 
     def gc(self) -> None:
@@ -896,7 +957,8 @@ class Store:
             )
             self.con.execute(
                 "DELETE FROM ref_targets WHERE NOT EXISTS "
-                "(SELECT 1 FROM symbol_refs r WHERE r.target=ref_targets.id)"
+                "(SELECT 1 FROM symbol_refs r JOIN text_ids k ON k.id=r.target_id "
+                " WHERE k.value=ref_targets.id)"
             )
             # Recompute affected USRs from their surviving declarations and
             # definitions in the same order as a fresh, path-sorted index.
@@ -920,9 +982,10 @@ class Store:
             """):
                 self.upsert_node(json.loads(row[0]))
             self.con.execute("DELETE FROM changed_nodes")
+            stale_ids = "SELECT text_ids.id FROM nodes JOIN text_ids ON text_ids.value=nodes.id"
             self.con.execute(
-                "DELETE FROM edges WHERE src NOT IN (SELECT id FROM nodes) "
-                "OR dst NOT IN (SELECT id FROM nodes)"
+                "DELETE FROM edges_by_id WHERE src_id NOT IN (" + stale_ids + ") "
+                "OR dst_id NOT IN (" + stale_ids + ")"
             )
             self.con.execute("""
                 DELETE FROM files WHERE path NOT IN (
@@ -1071,31 +1134,53 @@ class Store:
             return []
         ph = ",".join("?" for _ in ids)
         kh = ",".join("?" for _ in kinds)
-        other, via = ("src", "dst") if direction == "reverse" else ("dst", "src")
-        # Collapse repeated header sites before looking up wide node records.
-        sites = (
-            f"SELECT DISTINCT e.{other} AS neighbor,e.{via} AS via,e.file AS site_file,"
-            "e.line AS site_line,e.col AS site_col,e.confidence AS confidence,e.kind AS edge_kind "
-            f"FROM edges e WHERE e.{via} IN ({ph}) AND e.kind IN ({kh})"
-        )
-        params = [*ids, *kinds]
+        id_rows = self._rows(
+            f"SELECT value,id FROM text_ids WHERE value IN ({ph})", ids)
+        id_by_value = {r[0]: int(r[1]) for r in id_rows}
+        numeric_ids = [id_by_value[i] for i in ids if i in id_by_value]
+        kind_rows = self._rows(
+            f"SELECT value,id FROM text_ids WHERE value IN ({kh})", kinds)
+        kind_by_value = {r[0]: int(r[1]) for r in kind_rows}
+        numeric_kinds = [kind_by_value[k] for k in kinds if k in kind_by_value]
+        if not numeric_ids or not numeric_kinds:
+            return []
+        iph = ",".join("?" for _ in numeric_ids)
+        kph = ",".join("?" for _ in numeric_kinds)
+        other, via = (("src_id", "dst_id") if direction == "reverse"
+                      else ("dst_id", "src_id"))
+        where = f"e.{via} IN ({iph}) AND e.kind_id IN ({kph})"
+        params: list[Any] = [*numeric_ids, *numeric_kinds]
         if relation in ("virtual", "direct"):
-            sites += " AND EXISTS (SELECT 1 FROM nodes t WHERE t.id=e.dst AND t.is_virtual=?)"
+            where += (" AND EXISTS (SELECT 1 FROM nodes t JOIN text_ids td ON td.value=t.id "
+                      "WHERE td.id=e.dst_id AND t.is_virtual=?)")
             params.append(int(relation == "virtual"))
-        sites = ("SELECT neighbor,via,site_file,site_line,site_col,MAX(confidence) AS confidence,edge_kind "
-                 f"FROM ({sites}) GROUP BY site_file,site_line,site_col,neighbor,edge_kind,via")
-        order = " ORDER BY site_file,site_line,site_col,neighbor,edge_kind,via"
+        sql = (
+            "WITH sites AS ("
+            f" SELECT {other} AS neighbor_id,{via} AS via_id,e.file_id,e.line,e.col,"
+            " e.kind_id,MAX(e.confidence) AS confidence"
+            " FROM edges_by_id e"
+            f" WHERE {where}"
+            f" GROUP BY e.file_id,e.line,e.col,{other},e.kind_id,{via}"
+            ") SELECT n.value AS neighbor,v.value AS via,f.value AS site_file,"
+            " s.line AS site_line,s.col AS site_col,s.confidence AS confidence,"
+            " k.value AS edge_kind"
+            " FROM sites s JOIN text_ids n ON n.id=s.neighbor_id"
+            " JOIN text_ids v ON v.id=s.via_id JOIN text_ids f ON f.id=s.file_id"
+            " JOIN text_ids k ON k.id=s.kind_id"
+            " ORDER BY site_file,site_line,site_col,neighbor,edge_kind,via"
+        )
         if limit > 0:
-            sites += order + " LIMIT ?"
+            sql += " LIMIT ?"
             params.append(limit)
-        sql = ("SELECT n.*,s.via,s.site_file,s.site_line,s.site_col,s.confidence,s.edge_kind "
-               f"FROM ({sites}) s JOIN nodes n ON n.id=s.neighbor" + order)
+        rows = self._rows(sql, params)
+        nodes = {n["id"]: n for n in self.get_nodes(
+            list(dict.fromkeys(r["neighbor"] for r in rows)))}
         out: list[dict[str, Any]] = []
         targets = {n["id"]: n for n in self.get_nodes(ids)} if direction == "reverse" else {}
-        for r in self._rows(sql, params):
-            node = dict(r)
-            for field in ("via", "site_file", "site_line", "site_col", "confidence", "edge_kind"):
-                del node[field]
+        for r in rows:
+            node = nodes.get(r["neighbor"])
+            if node is None:
+                continue
             out.append(
                 {
                     "node": node,
@@ -1255,13 +1340,28 @@ class Store:
         for start in range(0, len(missing), 500):
             batch = missing[start:start + 500]
             marks = ",".join("?" for _ in batch)
-            kinds_sql = ",".join("?" for _ in kinds)
+            kinds_marks = ",".join("?" for _ in kinds)
+            id_rows = self._rows(
+                f"SELECT value,id FROM text_ids WHERE value IN ({marks})", batch)
+            numeric = [int(r[1]) for r in id_rows]
             for key in batch:
                 cache[key] = []
-            rows = self._rows(
-                "SELECT DISTINCT src,dst,file,line,confidence,kind,col FROM edges "
-                f"WHERE src IN ({marks}) AND kind IN ({kinds_sql}) "
-                "ORDER BY file,line,col,dst,kind,confidence DESC", [*batch, *kinds])
+            if not numeric:
+                continue
+            nmarks = ",".join("?" for _ in numeric)
+            sql = (
+                "SELECT DISTINCT s.value AS src,d.value AS dst,f.value AS file,"
+                "e.line,e.confidence,k.value AS kind,e.col "
+                "FROM edges_by_id e "
+                "JOIN text_ids s ON s.id=e.src_id "
+                "JOIN text_ids d ON d.id=e.dst_id "
+                "JOIN text_ids f ON f.id=e.file_id "
+                "JOIN text_ids k ON k.id=e.kind_id "
+                f"WHERE e.src_id IN ({nmarks}) AND e.kind_id IN "
+                f"(SELECT id FROM text_ids WHERE value IN ({kinds_marks})) "
+                "ORDER BY file,e.line,e.col,dst,kind,e.confidence DESC"
+            )
+            rows = self._rows(sql, [*numeric, *kinds])
             for src, dst, file, line, confidence, kind, _ in rows:
                 cache[src].append((dst, (file, line, confidence, kind)))
         for src in frontier:

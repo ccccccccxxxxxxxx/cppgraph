@@ -45,13 +45,15 @@ def snapshot(path):
             for table in ("nodes", "nodes_fts", "edges", "includes", "unresolved_calls",
                           "ref_targets")
         }
-        # symbol_refs.owners stores translation_units.id numbers. Compare the
-        # actual owner paths because incremental rebuilds may renumber TU ids.
+        # symbol_refs stores integer target/file ids and owner ids. Expand them
+        # back to text for the snapshot and compare owner path sets.
         units = {int(r[0]): r[1] for r in store.con.execute(
-            "SELECT id,path FROM translation_units")}
+            "SELECT id,value FROM text_ids")}
         refs = []
         for target, file, line, col, owners in store.con.execute(
-                "SELECT target,file,line,col,owners FROM symbol_refs"):
+                "SELECT k.value,f.value,r.line,r.col,r.owners FROM symbol_refs r "
+                "JOIN text_ids k ON k.id=r.target_id "
+                "JOIN text_ids f ON f.id=r.file_id"):
             for uid in owners.split(","):
                 if uid:
                     refs.append((target, file, line, col, units[int(uid)]))

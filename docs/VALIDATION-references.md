@@ -1,5 +1,26 @@
 # feat/references 全量验证（2026-12-20）
 
+## 最新：第三轮字典化（提取版本 19）
+
+在 v18 的 6.10 GB / 734.83 s 基础上，把 edges、unresolved_calls、symbol_refs 的大文本列改为 text_ids 整数 ID：新增 text_ids(id,value)，用 edges_by_id / unresolved_calls_by_id 存 ID 列，并用同名视图 edges / unresolved_calls 给现有查询提供原来的文本列；symbol_refs 的 target/file 也改成 text_ids ID。owner 列表改用 text_ids 的 TU path id。EXTRACTION_VERSION=19。
+
+| 指标 | 0.5.3 源码基线 | v18 去重后 | v19 字典化后 |
+|---|---:|---:|---:|
+| 全流程 | 572.71 s | 734.83 s | **690.18 s** |
+| 数据库 | 5.59 GB | 6.10 GB | **1.67 GB** |
+| 相对 v18 | — | — | 时间 −6.1%，数据库 −72.6% |
+| 相对 0.5.3 | — | +28.3% 时间 / +9.1% 存储 | **+20.5% 时间 / −70.1% 存储** |
+
+- 大小：1,671,487,488 B（1.56 GiB）；pages 408,078；quick_check ok、foreign_key_check 0、freelist 0。
+- 数据完整：edges_by_id 1,897,328；unresolved_calls_by_id 2,539,335；symbol_refs 1,110,932；text_ids 272,910。742 个 TU 逐 TU 计数与 v18/基线一致；25/25 查询正常。
+- Query 性能：视图首次实现后 25 条 OpenCV 查询 mean 0.163 s / max 1.562 s（退步，因为 neighbors/path 对视图做了五表 JOIN）。把 Store.neighbors 和 Store._outgoing 改为先按整数 src_id/dst_id/kind_id 过滤、只对结果解码后，25 条 mean **0.026 s** / max **0.135 s**（v18 为 0.034/0.264）。
+- 初始化时 v18 旧表被丢弃并由版本 19 全量重建；旧文本表被替换为 ID 表 + 兼容视图。
+- 余留：仍比 0.5.3 慢约 117.5 s（+20.5%），主要在 streaming 的 worker 提取（worker 累计 4,412 s）；存储已低于 0.5.3 基线约 70%。
+- 全量回归：179 passed in 44.16 s。
+- 附带观察：本次 measure 的 peak_bytes 为 7.82 GB（v18 2.69 GB）。单独在新连接上测 stats/gc/refresh_call_reports 只有约 170 MB，原因未定位；需要进一步确认是否视图查询/连接缓存造成，合并前建议复查。
+
+下面是 v18 的去重记录，作为历史保留。
+
 ## 优化后结论
 
 初版引用存储按 TU 重复，造成严重体积和耗时回退。改为**每个引用位置一行**（owners 记录 TU）后复测：
