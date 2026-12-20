@@ -168,6 +168,7 @@ cppgraph mcp uninstall --client all --yes    :: 非交互卸载
 | 查看文件 | `cppgraph show --file src/main.c --start 1 --end 80` |
 | 生成上下文 | `cppgraph context motor control` |
 | 查看上游调用 | `cppgraph callers send_data -d 2` |
+| 按 CodeDiff JSON 查影响候选 | `cppgraph change-impact --diff change.json --format json` |
 | 管理补充源码 | `cppgraph sources list` |
 
 旧命令 `sync`、`query`、`explore`、`node`、`extra` 已移除，分别使用 `index`、`search`、`context`、`show`、`sources`。MCP 工具名称不变。

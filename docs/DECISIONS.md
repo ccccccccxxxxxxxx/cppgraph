@@ -51,3 +51,7 @@ Clang USR 优先标识符号，缺失时退回包含源码位置的标识。限�
 ## 08　MCP 配置与项目绑定分离
 
 安装配置只描述如何启动 stdio server，不写项目 DB 路径。会话通过 initialize 的 workspace root、MCP roots/list、cwd 或每次调用的可选 projectPath 选择项目；多个项目按根缓存独立 Query。这样 Claude/Codex/DSH 的全局配置可以共享而不互相覆盖。显式 --db 只用于手动固定。参考 @colbymchenry/codegraph 1.6.7 的 roots/list + projectPath 设计。见 [MCP/agent 测试](../tests/test_mcp.py) 和 [USAGE](USAGE.md)。
+
+## 09　变更差异与影响候选之间加确定性适配层
+
+CodeDiff 是独立 wheel，只负责比较和输出 schema v1 JSON。`cppgraph change-impact` 把 `changed_ranges.new` 映射到命中的最内层符号，再复用 Store/Query 的 family+bfs 得到 calls/registers/overrides 反向候选和 include 依赖。Skill 只负责流程、业务规则与最终解释；不能让 Agent 自己从 diff 文本猜行号到符号的映射。无法映射、未索引和删除项必须出现在 warnings/coverage_note 中。删除项旧索引支持先不在 v0.1 范围内。见 [change-impact 测试](../tests/test_change_impact.py)。

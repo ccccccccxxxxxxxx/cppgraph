@@ -586,6 +586,40 @@ def cmd_init(args: argparse.Namespace) -> int:
             print("MCP registration skipped.")
     return 0
 
+def cmd_change_impact(args: argparse.Namespace) -> int:
+    from .change_impact import (
+        ChangeImpactError,
+        analyze_change_report,
+        load_diff_report,
+        render_text,
+    )
+
+    try:
+        report = load_diff_report(args.diff)
+        result = analyze_change_report(
+            report,
+            project=args.project,
+            db_path=args.db,
+            depth=args.depth,
+            limit=args.limit,
+            max_symbols=args.max_symbols,
+        )
+    except ChangeImpactError as exc:
+        print(f"cppgraph change-impact: error: {exc}", file=sys.stderr)
+        return 2
+    text = (json.dumps(result, ensure_ascii=False, indent=2) + chr(10)) if args.format == "json" else render_text(result)
+    if args.output:
+        try:
+            Path(args.output).write_text(text, encoding="utf-8", newline=chr(10))
+        except OSError as exc:
+            print(f"cppgraph change-impact: error: cannot write {args.output}: {exc}", file=sys.stderr)
+            return 2
+    else:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    return 0
+
+
 def cmd_check(args: argparse.Namespace) -> int:
     from .doctor import run_doctor
 
@@ -978,6 +1012,17 @@ Command format:
     paf.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
     paf.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
     paf.set_defaults(func=lambda a: _with_query(a, lambda q: q.affected(a.files or None, a.tests_only)))
+
+    pci = command("change-impact", help="Map a CodeDiff JSON report to cppgraph impact candidates")
+    pci.add_argument("--diff", required=True, metavar="FILE", help="CodeDiff JSON report path, or - for stdin")
+    pci.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory (default: report root_new)")
+    pci.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
+    pci.add_argument("-d", "--depth", metavar="N", type=int, default=2, help="Reverse call-graph hops (default: %(default)s)")
+    pci.add_argument("-n", "--limit", metavar="N", type=int, default=30, help="Maximum candidates per level (default: %(default)s)")
+    pci.add_argument("--max-symbols", metavar="N", type=int, default=100, help="Maximum changed symbols to inspect (default: %(default)s)")
+    pci.add_argument("--format", choices=["text", "json"], default="text", help="Output format (default: %(default)s)")
+    pci.add_argument("--output", metavar="FILE", default=None, help="Write the report to FILE instead of stdout")
+    pci.set_defaults(func=cmd_change_impact)
 
     pcy = command("cycles", help="List circular #include chains (exit 1 if any)")
     pcy.add_argument("-n", "--limit", metavar="N", type=int, default=50, help="Maximum results (default: %(default)s)")

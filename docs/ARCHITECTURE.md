@@ -35,6 +35,10 @@ TU 是按某套编译参数解析的翻译单元。一个头文件可能同时�
 MCP 的 CLI 管理入口统一为 `cppgraph mcp reload` / `cppgraph mcp uninstall`（`cppgraph init` 成功后可在交互终端询问客户端，非交互跳过；旧 agent/install/uninstall 已移除）。配置只写用户级并默认与项目无关（`args: ["-m", "cppgraph.mcp_server"]`，不写 `--db`）。`mcp_server.ProjectHub` 在 initialize 时读取客户端 `rootUri` / `workspaceFolders`；客户端声明 MCP roots 时发一次 `roots/list` 采用返回的 workspace root，否则回退到进程 cwd 向上查找 `.cppgraph`。每个 Query 工具接受可选的 `projectPath`（目录或文件），按解析后的项目根缓存独立 Query。没有默认项目时返回 `projectPath` 指引，不误用其他项目。显式 `--db` 仍可作为手动固定。Claude 本地写 `.mcp.json`、Codex 本地写 `.codex/config.toml`、DSH 用用户级 `cordis.patch.yml`（DSH 没有项目级层）。
 
 
+## 从 CodeDiff 到影响候选
+
+独立工具 CodeDiff 负责比较旧/新文件或目录，输出 unified diff 或 schema v1 JSON（文件状态、hunk、旧/新行号、`changed_ranges`）。新命令 `cppgraph change-impact --diff change.json` 是确定性的适配层：把新侧变更行映射到 `nodes` 中的最内层声明/定义，再用 `Store.family/bfs` 获取 `calls`/`registers`/`overrides` 反向候选及 `site` 证据，同时输出 include 层的 dependents/tests/TUs。它只提供静态候选，不做风险判断；危险规则属于 Skill。删除项和未索引文件以 warning 暴露，第一版不解析旧版本索引。实现见 [change_impact.py](../cppgraph/change_impact.py) 与 [change-impact 测试](../tests/test_change_impact.py)。
+
 ## 索引模式
 
 | 模式 | 保留的数据 | 常见用途 |

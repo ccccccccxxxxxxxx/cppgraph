@@ -6,7 +6,7 @@ GROUPS = {
     "Supplemental sources": "sources",
     "Code navigation": "search show references ast declarations type-definition type-hierarchy context implementations",
     "Calls and references": "callers callees tree path",
-    "Change analysis": "impact affected cycles unresolved",
+    "Change analysis": "impact affected change-impact cycles unresolved",
     "MCP and tools": "mcp doctor version",
 }
 

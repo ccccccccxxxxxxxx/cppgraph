@@ -837,6 +837,23 @@ python -m cppgraph affected Src/foo.h --tests-only --project D:\proj
 - 测试文件识别是启发式（`tests/`、`test_*`、`*_test`、`*.test.*` 等），
   输出会同时给 dependents 和受影响的 TU（编译面）。
 
+#### `change-impact`：从 CodeDiff JSON 做结构化影响分析
+
+```cmd
+codediff compare ..\old ..\new --format json --output change.json
+python -m cppgraph change-impact --diff change.json --format json --output impact.json
+```
+
+`change-impact` 读取 CodeDiff 的 `schema_version: 1` JSON 报告，把新侧变更行映射到 cppgraph 中的函数/方法/类型等符号，再输出结构化影响候选：
+
+- direct 符号：与 `changed_ranges.new` 重叠的最内层定义/声明（`changed_lines` 为 1-based 新文件行号）；
+- enclosing 符号：包含变更行的外层类型，仅作上下文；
+- 对 direct 符号做反向 `calls` / `registers` / `overrides` 查询，每项带 `via`、`edge_kind`、`site`、`confidence`、`virtual` 证据；
+- include 层面的 dependents、tests、TUs 和 include 路径；
+- 未索引文件、删除的文件、没有符号覆盖的变更行以 warning 返回（第一版不用旧版本索引解析删除项）。
+
+常用参数：`--diff FILE`（必填，`-` 读 stdin）、`--project DIR`（默认 report 的 `root_new`）、`--db DB`、`--depth N`、`--limit N`、`--max-symbols N`、`--format text|json`、`--output FILE`。它只给静态证据，不判断业务风险；`coverage_note` 和 warnings 应交给 Agent 一并考虑。
+
 ### 5.12 `cycles`：循环 include
 
 ```cmd
@@ -1362,6 +1379,8 @@ python -m cppgraph path    FROM TO [--max-paths N] [--max-depth N] [--project P]
 python -m cppgraph impact  SYMBOL [--depth N] [--limit N] [--project P] [--db DB]
 python -m cppgraph implementations SYMBOL [--project P] [--db DB]
 python -m cppgraph affected [FILES...] [--tests-only] [--project P] [--db DB]
+python -m cppgraph change-impact --diff FILE [--project P] [--db DB] [--depth N]
+                              [--limit N] [--max-symbols N] [--format text|json] [--output FILE]
 python -m cppgraph cycles   [--limit N] [--project P] [--db DB]
 python -m cppgraph unresolved [--limit N] [--tu TU] [--file FILE] [--project P] [--db DB]
 python -m cppgraph references SYMBOL [--limit N] [--cursor N] [--project P] [--db DB]

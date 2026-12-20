@@ -41,6 +41,7 @@ python -m cppgraph help index --cn
 - 2026-12-20 v22：移除 callable_flow 候选分析（callable_flow.py、callable_flows 表/视图、flow_bits、_pointer_targets、candidate relation / include_candidates）。保留 unresolved 间接调用点与 AST 证据，不再推断候选目标。OpenCV：650.23→463.43 s（−28.7%，相对 0.5.3 基线 −19.1%）；1.11→0.95 GB（−14.8%，对基线 −83.1%）；25 查询 mean 0.013 s / max 0.070 s；171 passed in 41.05 s；提取器版本 22。
 - 2026-12-20 MCP 项目解析：安装配置默认项目无关（不写 --db）；新增 initialize rootUri/workspaceFolders + MCP roots/list 自动选项目、每个工具可选 projectPath 及按项目 Query 缓存；Claude 本地写 .mcp.json，Codex 本地写 .codex/config.toml，DSH 只写用户级共享项目无关配置。测试 174 passed in 41.93 s（无提取版本变更，仍为22）。
 - 2026-12-20 MCP 命令合并：删除 agent / install / uninstall；新增 `cppgraph mcp reload`（重新注册）和 `cppgraph mcp uninstall`（移除，含旧 local/project 清理）；只写用户级配置，不再有 --local/--global。`cppgraph init` 在交互终端成功后会询问注册哪些客户端（可跳过，非交互自动跳过，--no-mcp 禁用）。全量 180 passed in 41.77 s。
+- 2026-12-20 CodeDiff + `cppgraph change-impact` MVP：新建独立 CodeDiff wheel（unified diff、schema v1 JSON、changed_ranges、二进制/忽略/统计）；cppgraph 新命令读取 CodeDiff JSON，把变更新侧行映射到符号，并输出反向 calls/registers/overrides 候选、include dependents/tests/TUs、warnings 和 coverage_note。新增 4 个集成测试；全量 cppgraph 184 passed in 43.31 s，CodeDiff 11 passed；无提取版本变化。
 
 ## 按任务选入口
 
