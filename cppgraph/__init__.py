@@ -5,4 +5,4 @@ environments where only python.exe has transparent decryption rights, the
 indexer still sees plaintext source.
 """
 
-__version__ = "0.5.3"
+__version__ = "0.6.0"

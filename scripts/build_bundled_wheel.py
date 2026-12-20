@@ -18,12 +18,17 @@ library and bindings from.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.metadata
 import os
 import platform
 import shutil
 import subprocess
 import sys
+import tempfile
+import tomllib
+import zipfile
+from email.parser import BytesParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -49,9 +54,31 @@ def _copy_tree(src: Path, dst: Path) -> None:
     )
 
 
+def check_version(root: Path, version: str, output: Path) -> None:
+    with (root / "pyproject.toml").open("rb") as stream:
+        declared = tomllib.load(stream)["project"]["version"]
+    if declared != version:
+        raise ValueError(f"version mismatch: pyproject={declared}, cppgraph={version}")
+    existing = next(output.glob(f"cppgraph-{version}-*.whl"), None)
+    if existing:
+        raise ValueError(f"wheel already exists: {existing}. Use a new output directory.")
+
+
+def verify_wheel(path: Path, version: str) -> str:
+    with zipfile.ZipFile(path) as archive:
+        metadata, = (n for n in archive.namelist() if n.endswith(".dist-info/METADATA"))
+        headers = BytesParser().parsebytes(archive.read(metadata))
+        if headers["Name"] != "cppgraph" or headers["Version"] != version:
+            raise ValueError(f"unexpected wheel metadata in {path}")
+        if bad := archive.testzip():
+            raise ValueError(f"corrupt wheel member: {bad}")
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage", default=str(ROOT / "build" / "bundled-wheel"))
+    parser.add_argument("--stage", help="New staging directory (default: unique under build)")
     parser.add_argument("--dist", default=str(ROOT / "dist"))
     parser.add_argument("--no-build-isolation", action="store_true")
     args = parser.parse_args()
@@ -89,11 +116,19 @@ def main() -> int:
     sys.path.insert(0, str(ROOT))
     from cppgraph import __version__ as version
 
-    stage = Path(args.stage).resolve()
     dist_dir = Path(args.dist).resolve()
-    if stage.exists():
-        shutil.rmtree(stage)
-    stage.mkdir(parents=True)
+    try:
+        check_version(ROOT, version, dist_dir)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.stage:
+        stage = Path(args.stage).resolve()
+        if stage.exists():
+            parser.error(f"stage already exists: {stage}. Choose a new directory.")
+        stage.mkdir(parents=True)
+    else:
+        (ROOT / "build").mkdir(exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix="bundled-", dir=ROOT / "build"))
     dist_dir.mkdir(parents=True, exist_ok=True)
 
     _copy_tree(ROOT / "cppgraph", stage / "cppgraph")
@@ -183,12 +218,6 @@ setup(cmdclass={"bdist_wheel": BinaryWheel})
     env = os.environ.copy()
     env["CPPGRAPH_WHEEL_PLAT"] = platform_tag
 
-    for old_wheel in dist_dir.glob("cppgraph-*.whl"):
-        try:
-            old_wheel.unlink()
-        except OSError:
-            pass
-
     cmd = [
         sys.executable,
         "-m",
@@ -210,6 +239,7 @@ setup(cmdclass={"bdist_wheel": BinaryWheel})
         print(f"error: no wheel matching {pattern} under {dist_dir}", file=sys.stderr)
         return 1
     wheel = wheels[-1]
+    print("SHA256:", verify_wheel(wheel, version))
     size_mb = wheel.stat().st_size / (1024 * 1024)
     print()
     print(f"wheel: {wheel}")

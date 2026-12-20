@@ -47,9 +47,11 @@ pytest 会清理传入的 basetemp，始终指定新的专用目录。真实构�
 
 ## 仅在需要交付 wheel 时执行
 
+发布前用 `git describe --tags --abbrev=0` 确认最近发布标签，审查标签以来的所有提交和工作区改动。按 [版本规则](../AGENTS.md) 选择最高变更级别，同步 [变更记录](../CHANGELOG.md)、安装示例和交接文档。检查 `dist` 下所有子目录和已有标签，同一正式版本不得对应不同内容。独立构建目录仅供验证，不替代正式升版。
+
 确认 `pyproject.toml` 与 `cppgraph/__init__.py` 版本一致。Windows x64 的单文件包使用 [打包脚本](../scripts/build_bundled_wheel.py) 内置 clang 绑定和原生库。普通 `pip wheel .` 生成的包依赖外部 libclang。
 
-**脚本会删除已有 stage，并清理指定 dist 中的 cppgraph wheel。** 使用独立的全新目录。下例采用已安装 setuptools 和 libclang 的构建环境。构建后在干净环境测试，避免导入当前目录的源码。
+脚本校验源码版本，拒绝复用已有 stage 或覆盖同版本 wheel，构建后校验包元数据、归档完整性并输出 SHA256。 使用独立的全新目录。下例采用已安装 setuptools 和 libclang 的构建环境。构建后在干净环境测试，避免导入当前目录的源码。
 
 ```powershell
 $run = Join-Path $PWD "build/wheel-$([guid]::NewGuid())"

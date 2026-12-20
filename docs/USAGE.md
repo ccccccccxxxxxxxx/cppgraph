@@ -205,18 +205,18 @@ cppgraph --version
 
 开发机（先装 libclang，用于复制原生库和绑定）：
 
-脚本会清理指定的 stage 和输出目录中的旧 cppgraph wheel。以下示例使用全新的专用目录，重复构建时请改用 [开发指南](DEVELOPMENT.md) 中的独立目录命令。
+脚本要求指定的 stage 尚未创建，输出目录内不能已有同版本的 cppgraph wheel。以下示例使用全新的专用目录，重复构建时请改用 [开发指南](DEVELOPMENT.md) 中的独立目录命令。
 
 ```cmd
 python -m pip install libclang
-python scripts/build_bundled_wheel.py --stage build/package-0.5.3 --dist build/out-0.5.3
-:: build\out-0.5.3\cppgraph-0.5.3-py3-none-win_amd64.whl（约 26 MB）
+python scripts/build_bundled_wheel.py --stage build/package-0.6.0 --dist build/out-0.6.0
+:: build\out-0.6.0\cppgraph-0.6.0-py3-none-win_amd64.whl（约 26 MB）
 ```
 
 新电脑：
 
 ```cmd
-python -m pip install cppgraph-0.5.3-py3-none-win_amd64.whl
+python -m pip install cppgraph-0.6.0-py3-none-win_amd64.whl
 cppgraph -h
 ```
 
@@ -1298,7 +1298,7 @@ python -m pytest -q --basetemp .pytest-tmp
 1. **已启动的 MCP 服务进程不会加载新代码**。升级 wheel/源码后，必须重启 Claude Code、
    Codex、dsh，或结束旧的 `cppgraph.mcp_server` 进程。
 2. **旧索引没有新的 `registers` 边**。`cppgraph status` 的 `edges` 里没有 `registers`，
-   说明索引还是旧的；运行 `cppgraph index`（0.5.3 会检测 extraction 版本变化，如 13→14，并自动全量重建）
+   说明索引还是旧的；运行 `cppgraph index`（0.6.0 会检测 extraction 版本变化，如 15→23，并自动全量重建）
    或 `cppgraph index --force`。
 3. 确认实际使用的是哪个包：
 
@@ -1307,7 +1307,7 @@ python -c "import cppgraph; print(cppgraph.__version__, cppgraph.__file__)"
 cppgraph status
 ```
 
-核对导入路径和 `cppgraph: 0.5.3`。边类型取决于项目，未发现注册关系时可能没有 registers。
+核对导入路径和 `cppgraph: 0.6.0`。边类型取决于项目，未发现注册关系时可能没有 registers。
 
 查找旧 MCP 进程（Windows）：
 

@@ -4,6 +4,8 @@
 **Claude Code、Codex、DeepSeek Harness**。为“只有 Python 等进程被 DLP 透明解密”的
 环境设计。默认解析不执行编译数据库里的命令，不生成明文源码副本。显式指定 `--gcc-driver` 时会启动可信 GCC 探测编译环境。
 
+[0.6.0 更新内容与升级步骤](CHANGELOG.md)
+
 ## 为什么不用 CodeGraph / graphify
 
 - CodeGraph 是 Node 程序，在只放行 `python.exe` 的加密环境里读到的是密文。
@@ -79,18 +81,18 @@ python -m pip install -e .
 
 如果不想在新电脑上单独装 libclang，可以构建一个**内置 clang 绑定 + libclang.dll** 的 wheel：
 
-脚本会清理指定的 stage 和输出目录中的旧 cppgraph wheel。以下示例使用全新的专用目录，重复构建时请改用 [开发指南](docs/DEVELOPMENT.md) 中的独立目录命令。
+脚本要求指定的 stage 尚未创建，输出目录内不能已有同版本的 cppgraph wheel。以下示例使用全新的专用目录，重复构建时请改用 [开发指南](docs/DEVELOPMENT.md) 中的独立目录命令。
 
 ```cmd
 python -m pip install libclang
-python scripts/build_bundled_wheel.py --stage build/package-0.5.3 --dist build/out-0.5.3
-:: 产物: build\out-0.5.3\cppgraph-0.5.3-py3-none-win_amd64.whl（约 26 MB）
+python scripts/build_bundled_wheel.py --stage build/package-0.6.0 --dist build/out-0.6.0
+:: 产物: build\out-0.6.0\cppgraph-0.6.0-py3-none-win_amd64.whl（约 26 MB）
 ```
 
 新电脑只需要：
 
 ```cmd
-python -m pip install cppgraph-0.5.3-py3-none-win_amd64.whl
+python -m pip install cppgraph-0.6.0-py3-none-win_amd64.whl
 cppgraph -h
 ```
 

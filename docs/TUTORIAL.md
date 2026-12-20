@@ -2,7 +2,7 @@
 
 > 适用环境：**Windows x64 + Python 3.11+**，分析 C/C++ 工程；也适用于只有 `python.exe` 能透明解密的加密电脑。
 >
-> 当前版本：`0.5.3`
+> 当前版本：`0.6.0`
 >
 > [多目标、GCC 与升级说明](BUILD-TARGETS.md) · [开发交接](HANDOFF.md)
 
@@ -68,14 +68,14 @@ python -c "import sys; print(sys.executable)"
 交付目录中的安装包：
 
 ```text
-dist\cppgraph-0.5.3-py3-none-win_amd64.whl
+dist\cppgraph-0.6.0-py3-none-win_amd64.whl
 ```
 
 复制到新电脑后：
 
 ```cmd
 cd /d C:\path\to\wheel
-python -m pip install cppgraph-0.5.3-py3-none-win_amd64.whl
+python -m pip install cppgraph-0.6.0-py3-none-win_amd64.whl
 ```
 
 验证：
@@ -90,7 +90,7 @@ python -c "import cppgraph, clang.cindex as ci; ci.Config.set_compatibility_chec
 期望输出：
 
 ```text
-cppgraph 0.5.3
+cppgraph 0.6.0
 libclang (bundled)
 ```
 
@@ -107,13 +107,13 @@ libclang (bundled)
 ```cmd
 cd /d "D:\Development\dev App\CodeReview"
 python -m pip install libclang
-python scripts\build_bundled_wheel.py --stage build/package-0.5.3 --dist build/out-0.5.3
+python scripts\build_bundled_wheel.py --stage build/package-0.6.0 --dist build/out-0.6.0
 ```
 
 离线构建：
 
 ```cmd
-python scripts\build_bundled_wheel.py --stage build/package-0.5.3 --dist build/out-0.5.3 --no-build-isolation
+python scripts\build_bundled_wheel.py --stage build/package-0.6.0 --dist build/out-0.6.0 --no-build-isolation
 ```
 
 ---
@@ -207,7 +207,7 @@ python -m pip install --no-index --find-links wheels --find-links dist cppgraph
 1. 使用被放行的 `python.exe` 安装：
 
    ```cmd
-   "C:\Users\<user>\AppData\Local\Programs\Python\Python313\python.exe" -m pip install cppgraph-0.5.3-py3-none-win_amd64.whl
+   "C:\Users\<user>\AppData\Local\Programs\Python\Python313\python.exe" -m pip install cppgraph-0.6.0-py3-none-win_amd64.whl
    ```
 
 2. 工具可以放在普通路径（如 `C:\Tools\CodeReview`）；**项目索引**放在项目内：
@@ -633,7 +633,7 @@ dir "E:\...\CtrlSW\.cppgraph"
 | `cycles` 返回 1 | 有循环 include，属正常；CI 可据此拦截 |
 | `affected` 没找到测试 | 测试路径是启发式（`tests/`、`test_*`、`*_test`）；可先用 dependents/TU 结果 |
 | 客户端看不到工具 | 重新 `cppgraph mcp reload --client ...`；重启客户端；确认 Python 路径；没有默认项目时给工具传 `projectPath` |
-| 升级后 AI 仍看到旧行为 | 已运行的 MCP 进程不会热更新。升级包后重启 Claude/Codex/dsh；`cppgraph status` 应显示 `cppgraph: 0.5.3`，边类型取决于项目；`cppgraph index` 会自动全量重建（extraction 版本变化，如 13→14） |
+| 升级后 AI 仍看到旧行为 | 已运行的 MCP 进程不会热更新。升级包后重启 Claude/Codex/dsh；`cppgraph status` 应显示 `cppgraph: 0.6.0`，边类型取决于项目；`cppgraph index` 会自动全量重建（extraction 版本变化，如 15→23） |
 | 多台 Python/虚拟环境 | 用 `python -c "import sys; print(sys.executable)"` 找到实际环境，在那边装/卸 |
 | wheel 安装被拒（平台） | 单文件 wheel 是 `win_amd64`；Linux/macOS 需在对应平台构建 |
 | 需要双击向导但只有 wheel | wheel 不含 `scripts/`；复制整个 `CodeReview` 目录并用方式 B |
@@ -664,7 +664,7 @@ context mcp watch keil doctor sources references ast declarations type-definitio
   "jobs": 0,
   "source_encoding": "",
   "sample": "D:\\proj\\src\\a.cpp",
-  "version": "0.5.3"
+  "version": "0.6.0"
 }
 ```
 
@@ -672,18 +672,18 @@ context mcp watch keil doctor sources references ast declarations type-definitio
 
 ### 7.3 构建单文件 wheel
 
-以下示例使用专用的空目录。打包脚本会清理指定输出目录内已有的 cppgraph wheel。保留旧版本时，请按 [开发指南](DEVELOPMENT.md) 为每次构建创建新目录。
+以下示例使用专用的空目录。打包脚本会拒绝复用已有 stage 或覆盖同版本 wheel。保留旧版本时，请按 [开发指南](DEVELOPMENT.md) 为每次构建创建新目录。
 
 ```cmd
 cd /d "D:\Development\dev App\CodeReview"
 python -m pip install libclang
-python scripts\build_bundled_wheel.py --stage build/package-0.5.3 --dist build/out-0.5.3
+python scripts\build_bundled_wheel.py --stage build/package-0.6.0 --dist build/out-0.6.0
 ```
 
 产物：
 
 ```text
-build\out-0.5.3\cppgraph-0.5.3-py3-none-win_amd64.whl
+build\out-0.6.0\cppgraph-0.6.0-py3-none-win_amd64.whl
 ```
 
 安装后 `libclang_version()` 显示 `libclang (bundled)`。
@@ -701,7 +701,7 @@ build\out-0.5.3\cppgraph-0.5.3-py3-none-win_amd64.whl
 
 ```cmd
 :: 安装（单文件 wheel）
-python -m pip install cppgraph-0.5.3-py3-none-win_amd64.whl
+python -m pip install cppgraph-0.6.0-py3-none-win_amd64.whl
 
 :: 初始化 + 索引
 cd /d D:\proj
