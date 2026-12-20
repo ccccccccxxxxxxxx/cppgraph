@@ -1,6 +1,21 @@
 # feat/references 全量验证（2026-12-20）
 
-## 最新：第三轮字典化 + 内存峰值修复（提取版本 19）
+## 最新：第四轮 callable_flows 字典化与 owner 集合内联（提取版本 20）
+
+- callable_flows 改成 callable_flows_by_id：dst/src/kind/file/src_name/dst_name 全部改走 text_ids；同名视图 callable_flows 保留原文本列和查询接口。
+- 删除 callable_owners 和 node_owners 两张 owner 映射表；callable_flows_by_id 和 node_variants 各加 owners TEXT 列（逗号分隔、稠密 translation_units.id）。add 时以 instr 去重追加；gc 清理 owners='' 的孤儿；reports 的 owner 查询改为读 node_variants.owners。
+- 写入不再插入 426 万 + 542 万行 owner 映射，改为必要的 owner 文本更新；导出语义不变。
+- 增量读写的补丁：若 delete_tu 按 owners 文本扫描整表，实测单次删除会从 0.639 s 退到 0.892 s。为 translation_units 增加 node_bits / flow_bits 反向 bitset（BLOB，约 5.0 MB + 22.2 MB），只按 TU 拥有的 variant/flow id 更新 owners；同 TU delete_tu 0.892→0.639 s（其中 0.377 s 是原有的 edges_by_id 删除）。这 28 MB 反向索引计入了最终体积。
+- 数据一致：callable_flows 397,351；node_variants 82,254；owners 展开分别 4,256,293 和 5,422,918，与 v19 两张 owner 表计数一致；742 TU 逐 TU 计数与基线一致。
+- 文件：1,661,804,544 B → **1,246,765,056 B**（−415,039,488 B，**−25.0%**；对比 0.5.3 基线 −77.7%；pages 304,386）。
+- 全流程：656.97 s → **654.83 s**（−0.3%；相对 0.5.3 仍 +14.3%）。peak_bytes 2.68 GB（v19 2.71 GB）。
+- Store 时间总和 162.8 → 167.4 s（反向 bitset 的写成本；其中 add_unit_nodes 48.1→52.6、add_callables 28.9→30.2），但总时长仍略降，处于运行波动范围。不加反向 bitset 的中间版是 647.72 s / 1.22 GB，但 delete 会退回整表扫描，故保留 bitset 版本。
+- 25/25 查询正常，mean 0.030 s / max 0.166 s（v19 0.027/0.148）。quick_check ok、foreign_key_check 0、freelist 0。
+- 全量回归 **179 passed in 43.43 s**；incremental snapshot 新增 node_variants / callable_flows 的 owner path set 对比，确认修改后仍等于 fresh 重建。
+- 旧 v19 DB 用副本打开验证了迁移：自动 drop 旧 callable_flows/callable_owners/node_owners/node_variants，并按 v20 schema 重建（提取器版本 19→20，需重建）。
+- 页级分配变化（不含 translation_units 的反向 bitset）：callable_flows + owners 466.7→61.5 MiB；node variants + owners 211.4→124.2 MiB；text_ids 66.7→119.1 MiB（新增 callable 文本值）。
+
+## 第三轮字典化 + 内存峰值修复（提取版本 19）
 
 在 v18 的 6.10 GB / 734.83 s 基础上，把 edges、unresolved_calls、symbol_refs 的大文本列改为 text_ids 整数 ID：新增 text_ids(id,value)，用 edges_by_id / unresolved_calls_by_id 存 ID 列，并用同名视图 edges / unresolved_calls 给现有查询提供原来的文本列；symbol_refs 的 target/file 也改成 text_ids ID。owner 列表使用稠密的 translation_units.id（1..742），不跟 text_ids 的大编号混用（原因见下）。
 

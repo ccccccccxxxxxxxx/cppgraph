@@ -58,6 +58,23 @@ def snapshot(path):
                 if uid:
                     refs.append((target, file, line, col, units[int(uid)]))
         out["symbol_refs"] = sorted(refs)
+        # The owner columns store dense TU ids. Compare the actual owner path
+        # sets so a renumbering TU id does not create a false diff.
+        nv = []
+        for node_id, payload, owners in store.con.execute(
+                "SELECT node_id,payload,owners FROM node_variants"):
+            paths_ = tuple(sorted(units[int(x)] for x in str(owners).split(",") if x))
+            nv.append((node_id, payload, paths_))
+        out["node_variants"] = sorted(nv)
+        flow_owner = {int(r[0]): r[1] for r in store.con.execute(
+            "SELECT id,owners FROM callable_flows_by_id")}
+        flows = []
+        for row in store.con.execute(
+                "SELECT id,dst,src,kind,file,line,col,src_name,dst_name,confidence "
+                "FROM callable_flows"):
+            paths_ = tuple(sorted(units[int(x)] for x in str(flow_owner[int(row[0])]).split(",") if x))
+            flows.append(tuple(row[1:]) + (paths_,))
+        out["callable_flows_with_owners"] = sorted(flows)
         return out
 
 

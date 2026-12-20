@@ -70,9 +70,20 @@ class Reports:
 
     def _owners(self, nodes):
         ids = [n["id"] for n in nodes]
+        if not ids:
+            return "SELECT path FROM translation_units WHERE 0", []
         marks = ",".join("?" for _ in ids)
-        return (f"SELECT DISTINCT t.path FROM translation_units t JOIN node_owners o ON o.unit=t.id "
-                f"JOIN node_variants v ON o.variant=v.id WHERE v.node_id IN ({marks})", ids)
+        units = set()
+        for row in self.store.con.execute(
+                f"SELECT owners FROM node_variants WHERE node_id IN ({marks})", ids):
+            for unit in str(row[0] or "").split(","):
+                if unit:
+                    units.add(int(unit))
+        if not units:
+            return "SELECT path FROM translation_units WHERE 0", []
+        unit_list = sorted(units)
+        uh = ",".join("?" for _ in unit_list)
+        return (f"SELECT path FROM translation_units WHERE id IN ({uh})", unit_list)
 
     def diagnostic_note(self, nodes):
         if not nodes or not self.store._has_table("diagnostics"):

@@ -177,7 +177,6 @@ def test_old_extraction_version_rebuilds_declaration_records(tmp_path):
         con.execute("UPDATE meta SET value='16' WHERE key='extraction_version'")
         variants = [row[0] for row in con.execute("SELECT id,payload FROM node_variants")
                     if not __import__("json").loads(row[1]).get("is_def")]
-        con.executemany("DELETE FROM node_owners WHERE variant=?", [(v,) for v in variants])
         con.executemany("DELETE FROM node_variants WHERE id=?", [(v,) for v in variants])
         con.commit()
     finally:
