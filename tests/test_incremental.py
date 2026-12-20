@@ -68,15 +68,6 @@ def snapshot(path):
             paths_ = tuple(sorted(units[int(x)] for x in str(owners).split(",") if x))
             nv.append((node_id, payload, paths_))
         out["node_variants"] = sorted(nv)
-        flow_owner = {int(r[0]): r[1] for r in store.con.execute(
-            "SELECT id,owners FROM callable_flows_by_id")}
-        flows = []
-        for row in store.con.execute(
-                "SELECT id,dst,src,kind,file,line,col,src_name,dst_name,confidence "
-                "FROM callable_flows"):
-            paths_ = tuple(sorted(units[int(x)] for x in str(flow_owner[int(row[0])]).split(",") if x))
-            flows.append(tuple(row[1:]) + (paths_,))
-        out["callable_flows_with_owners"] = sorted(flows)
         return out
 
 
@@ -90,8 +81,6 @@ def evidence_snapshot(path):
             "SELECT path,state,diagnostics FROM translation_units"))
         out["files"] = sorted(tuple(r) for r in store.con.execute(
             "SELECT path,size,sha,args_digest,synthetic,source_set FROM files"))
-        out["callable_flows"] = sorted(tuple(r) for r in store.con.execute(
-            "SELECT dst,src,kind,file,line,col,src_name,dst_name,confidence FROM callable_flows"))
         for table in ("uc_facts", "uc_locations", "uc_seek"):
             if store._has_table(table):
                 out[table] = sorted(tuple(r) for r in store.con.execute(

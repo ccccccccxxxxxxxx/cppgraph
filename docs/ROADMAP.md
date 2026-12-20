@@ -30,7 +30,7 @@
 ## P1　消除已测退化并扩大数据流验证
 
 1. **首次汇总与真实删除成本。** 上次单轮汇总从 26.30 秒增至 39.39 秒，删除一个 TU 从 1.65 秒增至 1.88 秒。先在相同副本上重复测量，区分排序、磁盘和缓存影响。复测高扇出共享头真实变化、组合筛选深分页及极大单位置。验收时核对原始计数、变体、TU 数、游标边界、回滚和空间代价。
-2. **控制流与到达定义（已停止）。** `feat/references` 已移除 `full` 数据流模式；保留 standard 下回调候选所需的 pointer-only flow。相关回归改为 [引用查询测试](../tests/test_references.py) 和 [间接调用测试](../tests/test_indirect.py)。
+2. **控制流与到达定义（已停止）。** `feat/references` 已移除 `full` 数据流模式；提取版本 22 又移除了 callable_flow 候选分析。相关回归改为 [引用查询测试](../tests/test_references.py) 和 [间接调用测试](../tests/test_indirect.py)。
 
 ## 维护方式
 

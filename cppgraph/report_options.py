@@ -8,9 +8,8 @@ PAGED = {**DISPLAY, "cursor": (int, "Next record offset from a previous page")}
 RELATED = {"include_diagnostics": (bool, "Include related translation unit diagnostics")}
 RELATIONS = {
     **DISPLAY, **RELATED,
-    "relation": (["default", "direct", "virtual", "registered", "indirect", "candidate", "all"],
+    "relation": (["default", "direct", "virtual", "registered", "indirect", "all"],
                  "Filter by indexed relation. Virtual selects calls to virtual methods"),
-    "include_candidates": (bool, "Add possible indirect targets separately at the root"),
 }
 OPTIONS = {
     "callers": RELATIONS,

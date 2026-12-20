@@ -404,8 +404,6 @@ def _index_project(
                 store.insert_includes(res.get("includes", ()))
                 store.insert_unresolved_calls(res.get("unresolved", ()), replace_tu=tu if replacing else None)
                 store.insert_references(res.get("ref_targets", {}), res.get("symbol_refs", ()))
-                if mode == "standard":
-                    store.add_callables(tu, res.get("callable_flows", []))
 
                 seen = set(res.get("files", []))
                 del res

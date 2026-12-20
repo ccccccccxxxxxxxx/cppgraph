@@ -514,7 +514,7 @@ cppgraph status         :: 读配置，查看状态
 | 模式 | 适用范围 |
 |---|---|
 | `basic` | 符号、包含、直接调用、注册、继承、基础未解析记录和诊断 |
-| `standard` | 增加重载、依赖成员、可调用对象和函数指针候选，保留推断所需的值传递证据 |
+| `standard` | 增加未解析调用的证据细节（调用对象类型、参数、重载候选等） |
 
 `init --index`、`index` 和 `watch` 都支持上述模式与预算。`index_project` 省略模式时使用 `standard`，传 `mode=None` 使用已有索引的模式或 CLI 默认规则。
 原 `full` 变量数据流模式已移除；旧 full 索引下一次 `cppgraph index` 会按 `standard` 重建。
@@ -875,9 +875,9 @@ Unresolved calls (1 matching, 1 in index):
 
 用 `--category` 区分索引范围外声明（external）、编译器内建函数（builtin）、
 间接调用（indirect）、有歧义的引用（ambiguous）和证据不足的调用（unknown）。
-`status` 汇总这些调用点，合计数包含外部库调用。间接调用会沿赋值、字段、
-回调表、直接调用的参数和返回值追踪来源。候选附带置信度和证据位置，
-不会生成直接调用边。找不到具体函数时，可沿 `traced to` 检查已知来源。
+`status` 汇总这些调用点，合计数包含外部库调用。间接调用会保留调用点、
+`reason`、调用对象类型和参数等 AST 证据，但不再推断具体候选目标，
+也不会生成直接调用边。
 
 `--file` / `--tu` 支持三种写法，不必是绝对路径：
 
@@ -917,7 +917,7 @@ cppgraph references Holder::ptr --detail full
 
 `--limit N` 控制每页条数，`--cursor` 翻页。局部变量同名时用限定名（例如 `attach::local`）或 id 精确选择。
 结果只包含已索引的项目文件中的引用；它不是数据流分析，不表示值从哪里来、到哪里去。
-原 `--mode full` 与 `cppgraph dataflow` 变量数据流功能已移除。`standard` 模式保留的 pointer-only flow 仅用于间接调用候选（`unresolved --category indirect`）。
+原 `--mode full` 与 `cppgraph dataflow` 变量数据流功能已移除；间接调用候选分析（callable_flow）也已移除。`unresolved --category indirect` 仍列出间接调用点及 AST 证据，但不会给出候选目标。
 
 ### 5.15 `ast`：按需查询 Clang AST
 
@@ -1155,8 +1155,8 @@ cppgraph help troubleshooting --cn
 |---|---|
 | `cppgraph_search` | `query`, `limit` |
 | `cppgraph_node` | `symbol`，或 `file` + `start` / `end` |
-| `cppgraph_callers` | `symbol`, `depth`, `limit`, `relation`, `include_candidates` |
-| `cppgraph_callees` | `symbol`, `depth`, `limit`, `relation`, `include_candidates` |
+| `cppgraph_callers` | `symbol`, `depth`, `limit`, `relation` |
+| `cppgraph_callees` | `symbol`, `depth`, `limit`, `relation` |
 | `cppgraph_call_tree` | `symbol`, `direction`(`callees`/`callers`), `depth`, `max_nodes`, `max_children` |
 | `cppgraph_path` | `from`, `to`, `max_paths`, `max_depth` |
 | `cppgraph_impact` | `symbol`, `depth`, `limit` |
@@ -1195,7 +1195,7 @@ cppgraph unresolved --reason dependent_member --detail full
 cppgraph unresolved --reason overloaded_reference --detail full
 cppgraph unresolved --reason callable_parameter
 cppgraph unresolved --category indirect --detail full --max-chars 4000
-cppgraph callees main --relation all --include-candidates
+cppgraph callees main --relation all
 cppgraph references A::member
 cppgraph references Holder::ptr --limit 20
 ```
@@ -1204,11 +1204,11 @@ cppgraph references Holder::ptr --limit 20
 - 诊断的 `--group-by none --detail full` 额外显示 libclang 的 category、option、ranges、notes 和 fix-its；这些修复建议不会自动应用。默认分组输出保持原样。
  - 诊断按来源分为 `project` 和 `toolchain`。来自系统头或因 GCC/MSVC 等目标工具链与 libclang 内建不兼容产生的诊断归为 `toolchain`；它们只作警告，不计入项目错误数，也不会让只有该告警的 TU 变成 partial。`diagnostics` 默认只看 `project`，并在有隐藏项时显示数量和 `--origin toolchain` 提示；`--origin all` 显示全部，`--group-by origin` 汇总。`status` 会显示 `Toolchain diagnostics: N in M TU(s)`。libclang 解析使用 `-ferror-limit=0`，工具链诊断再多也不会提前停止。
 - `diagnostics`、`unresolved` 支持分页；`references` 使用 `--limit` / `--cursor` 翻页。看到 `Next cursor: 20` 时，在相同查询上加 `--cursor 20`。游标表示记录偏移量，重建索引或变更过滤条件后从第一页重新查询。预算容不下单条记录时提高 `--max-chars`，最低 256。普通树和追踪输出按行截断，需调整预算或深度。
-- 所有 MCP 工具的 `max_chars` 默认值为 12000 字符，显式设置可提高预算。`context` 还受 `max_tokens` 限制。支持 `detail` 的工具可选 `summary`、`normal` 或 `full`。未解析调用的普通模式最多列出每个调用点的前三个候选，完整模式显示证据链。分组和摘要查询跳过候选遍历。
+- 所有 MCP 工具的 `max_chars` 默认值为 12000 字符，显式设置可提高预算。`context` 还受 `max_tokens` 限制。支持 `detail` 的工具可选 `summary`、`normal` 或 `full`。未解析调用在 `detail=normal/full` 下显示调用对象、参数和可见重载等 AST 证据；不再进行候选目标遍历。
 - `--group-by location` 按文件、行、列合并不同翻译单元中的记录，显示原始记录数和翻译单元数。同一位置可能有多个宏展开或嵌套表达式。取消分组可查看每条记录。
 - `--group-by reason` 按调用分类和 AST 证据汇总。`dependent_member` 给出能提取的成员名称、接收对象和类型。`overloaded_reference` 显示可见声明数量，最多保存 32 条签名及位置。即使只看到一个声明，模板实例化时的最终选择仍可能变化。零候选的引用仍保留在 `unknown`。
-- 间接调用可按 `lambda`、`functor`、`callable_parameter`、`dependent_callable` 和 `function_pointer` 筛选。模板参数的候选可能来自不同实例，仅用于追查来源。工具不会把推断候选写成直接调用边。`unclassified` 表示没有更细的原因标记，可配合 `--category unknown` 查看。
-- `relation` 可选 `direct`、`virtual`、`registered`、`indirect`、`candidate` 和 `all`。`virtual` 筛选声明为虚方法的调用，无法证明运行期发生了动态派发。间接调用和候选仅查询根符号的一跳，不参与确定调用图的递归展开。反向查询需要检查索引中的间接调用点。
+- 间接调用可按 `lambda`、`functor`、`callable_parameter`、`dependent_callable` 和 `function_pointer` 筛选。它们仍记录调用点及 AST 证据，但不再保存候选目标。`unclassified` 表示没有更细的原因标记，可配合 `--category unknown` 查看。
+- `relation` 可选 `direct`、`virtual`、`registered`、`indirect` 和 `all`。`virtual` 筛选声明为虚方法的调用，无法证明运行期发生了动态派发。`indirect` 仅作为 callees 方向列出根符号发出的未解析间接调用点；callable_flow 候选关系已移除，不能按目标反向归因。
 - `references` 返回符号的语义引用位置（字段读写、取地址、传参、类型使用等），带文件和行列；同名局部变量可用限定名或 id 选择。它不是完整数据流，也不追踪指针的指向对象。
 
 给 AI 的提示词示例：
@@ -1278,7 +1278,7 @@ AST 里有符号，通常不影响调用图；这些诊断会出现在 `doctor` 
 
 ### 9.5 调用链断了
 
-- 间接调用请用 `unresolved --category indirect` 检查候选和证据链。
+- 间接调用请用 `unresolved --category indirect` 检查调用点、原因和 AST 证据；不提供候选目标。
 - **叶子函数没有下游是正常的**：`callees` 为空 / `call_tree` 只有根节点，不代表漏边。
   `unresolved_calls` 记录的是“有调用但解析不到目标”，和“根本没有调用”是两回事。
 - 模板实例：USR 去重可能让个别实例合并。

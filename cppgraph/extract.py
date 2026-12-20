@@ -867,15 +867,6 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
         result["files"] = sorted(seen_files)
         result["errors"] = errors
         result["error_count"] = error_count
-        try:
-            if mode == "standard":
-                from .callable_flow import extract_callable_flows
-
-                result["callable_flows"] = extract_callable_flows(
-                    tu, tu_path, _PROJECT, _EXCLUDES, unresolved
-                )
-        except Exception as exc:  # candidate evidence must not break call-graph extraction
-            result["errors"].append(f"callable flow extraction failed: {type(exc).__name__}: {exc}")
     except Exception as exc:  # never let one TU kill the batch
         result["errors"].append(f"{type(exc).__name__}: {exc}")
         result["error_count"] = 1

@@ -150,7 +150,8 @@ void setup() { later(work); }
         assert "trigger" not in q.callers("Child::send", relation="direct")
         assert "runtime target uncertain" in q.callees("trigger")
         assert "work" not in q.callees("later", relation="direct")
-        assert "candidate work" in q.callees("later", relation="candidate")
+        assert "candidate relation was removed" in q.callees("later", relation="candidate")
+        assert "candidate work" not in q.unresolved(category="indirect")
         assert "[registered]" in q.path("setup", "work")
         assert "No call path" in q.path("later", "work")
 

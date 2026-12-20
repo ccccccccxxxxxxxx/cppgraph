@@ -1,6 +1,16 @@
 # feat/references 全量验证（2026-12-20）
 
-## 最新：第五轮 ref_targets / edges / includes 结构压缩（提取版本 21）
+## 最新：第六轮移除 callable_flow 候选分析（提取版本 22）
+
+- 删除 cppgraph/callable_flow.py、extract 调用和 indexer 的 add_callables；删掉 callable_flows_by_id 表/视图、translation_units.flow_bits、Store.add_callables/callable_sources、Query._pointer_targets、reports.indirect_relations 及 CLI/MCP 的 candidate relation / include_candidates 选项。
+- 保留间接调用 unresolved 记录和其中的 AST 证据；`unresolved --category indirect` 仍可用，但不再给候选目标。`callers/callees --relation candidate` 返回明确移除提示；反向 indirect 不再按目标归因；直接、virtual、registered 调用遍历不受影响。
+- v21 DB 副本打开迁移验证：callable 表/视图与 flow_bits 列被删除，nodes/translation_units 等数据完好；EXTRACTION_VERSION 21→22 触发重建。
+- OpenCV 全量：650.23 s → **463.43 s**（−186.80 s，**−28.7%**；相对 0.5.3 基线 572.71 s 为 **−19.1%**）。数据库 1,111,175,168 B → **947,171,328 B**（−164,003,840 B，**−14.8%**；相对 0.5.3 基线 −83.1%）。peak_bytes 2.65 GB（v21 2.74 GB）。
+- worker 累计 4,393.3→2,967.6 s（−32.5%），最慢 TU 29.97→11.85 s；streaming 620.3→435.1 s。Store 合计 164.6→135.1 s（已无 add_callables）。text_ids 538,936→273,054（候选专用字符串消失）。
+- 数据一致：nodes 68,478、edges 1,897,328、symbol_refs 1,110,932、unresolved_calls 2,539,335 等计数与 v21/基线一致；742 TU 逐 TU 计数无差异；quick_check ok、foreign_key_check 0、freelist 0。25/25 查询正常，mean 0.013 s / max 0.070 s。
+- 全量回归 **171 passed in 41.05 s**：删掉只验证候选的用例，保留并改写了移除后的关系提示、unresolved 调用点、虚方法、registered 等回归。此前的 candidate 说明和数量是历史版本的记录。
+
+## 第五轮 ref_targets / edges / includes 结构压缩（提取版本 21）
 
 - ref_targets.id 从 USR 文本改为 text_ids 整数主键（与 symbol_refs.target_id 同一个 id）；find_ref_targets 对外仍返回 id=USR 文本，CLI 的 id:<USR> 参数保持可用。ref_targets 从 80.9 MiB → 19.7 MiB。
 - edges_by_id 改为 PRIMARY KEY(...) WITHOUT ROWID，并删除无查询依赖的 ix_edges_kind（kind 只有 11 种值）；现在只有 ix_edges_src/dst/tu 三个索引。注意：SQLite 会把 PK 列复制到二级索引，三个索引从 24.4/24.2/21.8 MiB 增到各 41.7 MiB；因此 edges 总占用只从 197.4 → 179.7 MiB（−17.7），空间收益主要来自删除 ix_edges_kind。insert_edges 10.9→9.8 s，查询未退化。

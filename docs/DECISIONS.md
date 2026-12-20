@@ -18,7 +18,7 @@ Python 工作进程内加载 libclang，满足部分环境只有 Python 能读�
 
 ## 03　索引分层，失败与未启用要可见
 
-`basic` 和 `standard` 分别服务轻量查询与调用证据。默认模式保留回调候选所需的关系；旧的 `full` 变量数据流模式已移除，变量位置查询改用基于 AST 引用的 `references`（Find All References）。模式不足时返回启用方式。检查点用于恢复，读者看到的是已提交的主图。
+`basic` 和 `standard` 分别服务轻量查询与调用证据；`standard` 增加未解析调用的证据细节。旧的 `full` 变量数据流模式和 callable_flow 候选分析已移除，变量位置查询改用基于 AST 引用的 `references`（Find All References）。模式不足时返回启用方式。检查点用于恢复，读者看到的是已提交的主图。
 
 覆盖率用已选 TU 为分母，分子为 success 加 partial。完整解析率只计 success。不存在的源文件、失败 TU 和有错误的部分解析分别报告。失败 TU 可能仍有旧图，不要把它作为最新证据。见 [资源和恢复测试](../tests/test_scaling.py)、[增量测试](../tests/test_incremental.py)。
 
@@ -26,7 +26,7 @@ Python 工作进程内加载 libclang，满足部分环境只有 Python 能读�
 
 Clang USR 优先标识符号，缺失时退回包含源码位置的标识。限定名可能仍有重载。明确签名匹配失败时不静默选择其他重载。签名不足以区分时，使用候选返回的完整 `id:…`。文件移动或工具链变化后重新确认 ID。
 
-提取版本 12 通过 libclang 获取真实重写关系。旧图可能按类继承和方法名推断。即使知道重写关系，运行时分派仍不确定。注册函数指针、传递可调用参数和实际调用需要独立证据，候选不写为直接调用。包含路径需在同一 TU 内成立。见 [调用标注集](../tests/test_call_accuracy.py)、[可靠性测试](../tests/test_reliability.py)。
+提取版本 12 通过 libclang 获取真实重写关系。旧图可能按类继承和方法名推断。即使知道重写关系，运行时分派仍不确定。注册函数指针、传递可调用参数和实际调用需要独立证据，不把 registered 写成直接调用。callable_flow 候选分析在提取版本 22 移除。包含路径需在同一 TU 内成立。见 [调用标注集](../tests/test_call_accuracy.py)、[可靠性测试](../tests/test_reliability.py)。
 
 ## 05　快速查询保留原始证据
 

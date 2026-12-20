@@ -125,32 +125,8 @@ CREATE TABLE IF NOT EXISTS translation_units(
   path TEXT NOT NULL UNIQUE,
   state TEXT NOT NULL,
   diagnostics TEXT NOT NULL DEFAULT '[]',
-  node_bits BLOB NOT NULL DEFAULT X'',
-  flow_bits BLOB NOT NULL DEFAULT X''
+  node_bits BLOB NOT NULL DEFAULT X''
 );
-
--- Standard mode only needs reverse value evidence. Intern header facts
--- without conflating different source names, locations or confidence.
-CREATE TABLE IF NOT EXISTS callable_flows_by_id(
-  id INTEGER PRIMARY KEY,
-  dst_id INTEGER NOT NULL, src_id INTEGER NOT NULL, kind_id INTEGER NOT NULL,
-  file_id INTEGER NOT NULL, line INTEGER NOT NULL, col INTEGER NOT NULL,
-  src_name_id INTEGER NOT NULL, dst_name_id INTEGER NOT NULL, confidence REAL NOT NULL,
-  owners TEXT NOT NULL DEFAULT '',
-  UNIQUE(dst_id,src_id,kind_id,file_id,line,col,src_name_id,dst_name_id,confidence)
-);
-CREATE INDEX IF NOT EXISTS ix_callable_dst ON callable_flows_by_id(dst_id);
-CREATE VIEW IF NOT EXISTS callable_flows AS
-SELECT c.id AS id, d.value AS dst, s.value AS src, k.value AS kind, f.value AS file,
-       c.line AS line, c.col AS col, sn.value AS src_name, dn.value AS dst_name,
-       c.confidence AS confidence
-FROM callable_flows_by_id c
-JOIN text_ids d ON d.id=c.dst_id
-JOIN text_ids s ON s.id=c.src_id
-JOIN text_ids k ON k.id=c.kind_id
-JOIN text_ids f ON f.id=c.file_id
-JOIN text_ids sn ON sn.id=c.src_name_id
-JOIN text_ids dn ON dn.id=c.dst_name_id;
 
 -- Find All References: one deduplicated row per reference site. Multiple
 -- translation units that see the same header site share one row; owners is a
@@ -288,7 +264,6 @@ class Store:
         self.readonly = not create
         self._lock = threading.RLock()
         self._path_spellings = None
-        self._callables = {}
         self._variants: dict[str, tuple[dict[str, Any], int]] = {}
         # References are aggregated across TUs before one INSERT per site.
         self._pending_refs: dict[tuple[str, str, int, int], int] = {}
@@ -314,9 +289,9 @@ class Store:
                     "DROP TABLE IF EXISTS ref_targets;"
                     "DROP TABLE IF EXISTS text_ids;"
                 )
-            # v20 compresses callable_flows into ids and embeds owner sets into
-            # node_variants/callable_flows. The v19 tables/views are dropped;
-            # the version bump forces a rebuild.
+            # v22 removes the callable_flow candidate feature and its storage.
+            # Also upgrade pre-v20 databases (old owner mapping tables and
+            # node_variants without the owners column) before recreating schema.
             old_cf = self.con.execute(
                 "SELECT type FROM sqlite_master WHERE name='callable_flows'").fetchone()
             if old_cf and old_cf[0] == "table":
@@ -326,6 +301,9 @@ class Store:
                     "DROP TABLE IF EXISTS node_owners;"
                     "DROP TABLE IF EXISTS node_variants;"
                 )
+            elif old_cf and old_cf[0] == "view":
+                self.con.execute("DROP VIEW callable_flows")
+                self.con.execute("DROP TABLE IF EXISTS callable_flows_by_id")
             # v21: edges_by_id becomes WITHOUT ROWID; includes becomes id-based
             # with a text view; ref_targets' USR key becomes a text_ids integer.
             edge_sql = self.con.execute(
@@ -350,7 +328,8 @@ class Store:
             tu_cols = {r[1] for r in self.con.execute("PRAGMA table_info(translation_units)")}
             if "node_bits" not in tu_cols:
                 self.con.execute("ALTER TABLE translation_units ADD COLUMN node_bits BLOB NOT NULL DEFAULT X''")
-                self.con.execute("ALTER TABLE translation_units ADD COLUMN flow_bits BLOB NOT NULL DEFAULT X''")
+            elif "flow_bits" in tu_cols:
+                self.con.execute("ALTER TABLE translation_units DROP COLUMN flow_bits")
             # Forward-compatible migration for indexes created before the
             # virtual-dispatch column existed.
             cols = {r[1] for r in self.con.execute("PRAGMA table_info(nodes)")}
@@ -480,7 +459,6 @@ class Store:
 
     def rollback(self) -> None:
         self._path_spellings = None
-        self._callables.clear()
         self._variants.clear()
         self._pending_refs.clear()
         self._pending_ref_targets.clear()
@@ -741,14 +719,14 @@ class Store:
         with self._lock:
             tu_key = self._text_id(tu)
             unit = self.con.execute(
-                "SELECT id,node_bits,flow_bits FROM translation_units WHERE path=?", (tu,)).fetchone()
+                "SELECT id,node_bits FROM translation_units WHERE path=?", (tu,)).fetchone()
             if unit is not None:
                 # Reference ownership uses the dense translation_units.id.
                 unit_id = int(unit[0])
                 us = str(unit_id)
                 self._pending_removed_ref_units.add(unit_id)
-                # node_bits/flow_bits are reverse maps packed per TU. Only touch
-                # the rows owned by this unit instead of scanning both owner tables.
+                # node_bits is a reverse map packed per TU. Only touch the
+                # variants owned by this unit instead of scanning node_owners.
                 vids = list(self._unpack_bits(unit["node_bits"]))
                 changed_nodes: set[str] = set()
                 for start in range(0, len(vids), 400):
@@ -769,20 +747,6 @@ class Store:
                     self.con.executemany(
                         "INSERT OR IGNORE INTO changed_nodes VALUES(?)",
                         ((node_id,) for node_id in changed_nodes))
-                fids = list(self._unpack_bits(unit["flow_bits"]))
-                for start in range(0, len(fids), 400):
-                    part = fids[start:start + 400]
-                    marks = ",".join("?" for _ in part)
-                    rows = self.con.execute(
-                        f"SELECT id,owners FROM callable_flows_by_id WHERE id IN ({marks})",
-                        part).fetchall()
-                    updates = []
-                    for row in rows:
-                        kept = [x for x in str(row["owners"] or "").split(",") if x and x != us]
-                        updates.append((",".join(kept), int(row["id"])))
-                    if updates:
-                        self.con.executemany(
-                            "UPDATE callable_flows_by_id SET owners=? WHERE id=?", updates)
             self._ref_unit_ids.pop(tu, None)
             self.con.execute("DELETE FROM edges_by_id WHERE tu_id=?", (tu_key,))
             self.con.execute("DELETE FROM includes_by_id WHERE tu_id=?", (tu_key,))
@@ -866,58 +830,6 @@ class Store:
                     "UPDATE files SET synthetic=? WHERE path=?",
                     (1 if synthetic else 0, os.path.normpath(path)),
                 )
-
-    def add_callables(self, tu, flows):
-        if not flows:
-            return
-        unit = self.con.execute(
-            "SELECT id FROM translation_units WHERE path=?", (tu,)).fetchone()[0]
-        us = str(unit)
-        fids: list[int] = []
-        seen_fids: set[int] = set()
-        for flow in flows:
-            key = (
-                self._text_id(flow["dst"]), self._text_id(flow["src"]),
-                self._text_id(flow["kind"]), self._text_id(flow["file"]),
-                int(flow["line"]), int(flow["col"]),
-                self._text_id(flow["src_name"]), self._text_id(flow["dst_name"]),
-                float(flow["confidence"]),
-            )
-            fid = self._callables.get(key)
-            if fid is None:
-                cur = self.con.execute(
-                    "INSERT OR IGNORE INTO callable_flows_by_id"
-                    "(dst_id,src_id,kind_id,file_id,line,col,src_name_id,dst_name_id,confidence) "
-                    "VALUES(?,?,?,?,?,?,?,?,?)", key)
-                fid = cur.lastrowid if cur.rowcount else self.con.execute(
-                    "SELECT id FROM callable_flows_by_id WHERE "
-                    "(dst_id,src_id,kind_id,file_id,line,col,src_name_id,dst_name_id,confidence)"
-                    "=(?,?,?,?,?,?,?,?,?)", key
-                ).fetchone()[0]
-                if len(self._callables) >= 65536:
-                    self._callables.clear()
-                self._callables[key] = fid
-            if fid not in seen_fids:
-                seen_fids.add(fid)
-                fids.append(fid)
-        if fids:
-            self.con.executemany(
-                "UPDATE callable_flows_by_id SET owners = "
-                "CASE WHEN owners='' THEN ? ELSE owners || ',' || ? END "
-                "WHERE id=? AND instr(','||owners||',', ','||?||',')=0",
-                ((us, us, fid, us) for fid in fids),
-            )
-        self.con.execute(
-            "UPDATE translation_units SET flow_bits=? WHERE id=?",
-            (self._pack_bits(fids), int(unit)),
-        )
-
-    def callable_sources(self, var, limit):
-        if not self._has_table("callable_flows_by_id"):
-            return []
-        return [dict(r) for r in self._rows(
-            "SELECT * FROM callable_flows WHERE dst=? GROUP BY src,kind,file,line,col "
-            "ORDER BY file,line,col,kind,src LIMIT ?", (var, limit))]
 
     def _has_table(self, table: str) -> bool:
         row = self.con.execute(
@@ -1081,7 +993,7 @@ class Store:
     def reset_legacy_graph(self) -> None:
         self._path_spellings = None
         # Legacy node_tu omitted shared declarations and cannot be backfilled.
-        for table in ("edges_by_id", "includes_by_id", "callable_flows_by_id", "unresolved_calls_by_id",
+        for table in ("edges_by_id", "includes_by_id", "unresolved_calls_by_id",
                       "symbol_refs", "ref_targets", "translation_units", "node_variants",
                       "nodes", "files", "text_ids"):
             self.con.execute(f"DELETE FROM {table}")
@@ -1091,10 +1003,8 @@ class Store:
     def gc(self) -> None:
         self._require_write()
         self.flush_references()
-        self._callables.clear()
         self._variants.clear()
         with self._lock:
-            self.con.execute("DELETE FROM callable_flows_by_id WHERE owners=''")
             self.con.execute(
                 "DELETE FROM ref_targets WHERE NOT EXISTS "
                 "(SELECT 1 FROM symbol_refs r WHERE r.target_id=ref_targets.id)"

@@ -196,13 +196,11 @@ class Reports:
                     (render(r) for r in rows), total, cursor, max_chars)
 
     def unresolved(self, limit=100, tu=None, file=None, category=None, *, group_by="evidence", reason=None,
-                   cursor=0, max_chars=0, detail="full", function=None, include_candidates=True,
+                   cursor=0, max_chars=0, detail="full", function=None,
                    include_diagnostics=True):
         clauses, params = [], []
-        if self.store.meta_get("mode") == "basic" and (reason or include_candidates):
-            if reason:
-                return "Call evidence was not indexed. Run `cppgraph index --mode standard`."
-            include_candidates = False
+        if self.store.meta_get("mode") == "basic" and reason:
+            return "Call evidence was not indexed. Run `cppgraph index --mode standard`."
         modern = self.store._has_column("unresolved_calls", "category")
         kind = "u.category" if modern else "'unknown'"
         evidence = self.store._has_column("unresolved_calls", "reason")
@@ -389,47 +387,5 @@ class Reports:
             if detail == "full":
                 if category == "external" and row.get("declaration"):
                     text += f"\n  declaration: {row['declaration']}"
-            if category == "indirect" and include_candidates and detail != "summary":
-                targets, more, stops = self._pointer_targets(row)
-                if not targets:
-                    text += "\n  No concrete target found"
-                    if detail == "full":
-                        text += "".join(f"\n  traced to {stop}" for stop in stops)
-                for index, (name, evidence) in enumerate(targets.values()):
-                    if detail == "normal" and index == 3:
-                        text += f"\n  ... {len(targets)-index} more candidates (detail=full)"
-                        break
-                    confidence = "low" if len(targets) > 1 or more or len(evidence) > 1 else "medium"
-                    text += f"\n  candidate {name} [inferred, {confidence}]"
-                    if detail == "full":
-                        text += " via " + " <- ".join(evidence or [loc])
-                    elif evidence:
-                        text += " via " + evidence[0]
-                if more:
-                    text += "\n  Candidate traversal truncated"
             return text
         return page(header, map(render, rows), total, cursor, max_chars)
-
-    def indirect_relations(self, nodes, reverse, candidates, limit, detail):
-        if self.store.meta_get("mode") == "basic":
-            return "Callable evidence was not indexed. Run `cppgraph index --mode standard`."
-        if not self.store._has_column("unresolved_calls", "category"):
-            return "Run cppgraph index to trace indirect calls."
-        ids = {n["id"] for n in nodes}
-        if not reverse:
-            return self.unresolved(limit, category="indirect", function="id:" + nodes[0]["id"],
-                                   detail=detail, include_candidates=candidates, include_diagnostics=False)
-        lines = ["Possible indirect callers [inferred]:"]
-        for row in self.store.con.execute(
-            "SELECT * FROM unresolved_calls WHERE category='indirect' ORDER BY file,line,col,tu,rowid"
-        ):
-            targets, more, _ = self._pointer_targets(dict(row))
-            if not any("fn:" + nid in targets for nid in ids):
-                continue
-            if limit and len(lines) > limit:
-                lines.append("  ... more")
-                break
-            caller = self._func_label(row["src"])
-            lines.append(f"  candidate caller {caller} via {row['ref_name']} at "
-                         f"{self._rel(row['file'])}:{row['line']} [inferred]")
-        return "\n".join(lines) if len(lines) > 1 else "No indirect callers identified."

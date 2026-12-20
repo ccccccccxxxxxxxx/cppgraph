@@ -224,8 +224,8 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Audit calls by category (external, builtin, indirect, ambiguous, unknown), "
             "with file:line and TU. Use reason to inspect dependent calls and group_by=location "
-            "to collapse repeated sites. Indirect calls include candidate targets and "
-            "evidence when available. Candidates are estimates."
+            "to collapse repeated sites. Indirect calls are listed as unresolved call sites; "
+            "candidate targets are not inferred."
         ),
         "inputSchema": {
             "type": "object",
@@ -540,7 +540,7 @@ def _handle(q: Query, msg: dict[str, Any]) -> dict[str, Any] | None:
                     "instructions": (
                         "Read-only C/C++ navigation. Check cppgraph_status for index mode, "
                         "coverage and stale files. Mode basic provides graph queries, standard adds "
-                        "indirect candidates and C++ evidence. Use cppgraph_references for Find All References. "
+                        "unresolved-call evidence and C++ details. Use cppgraph_references for Find All References. "
                         "Missing analysis or partial parses can leave gaps. Use cppgraph_help "
                         "for CLI commands, modes, performance (--jobs, --memory-limit, --timeout, --log), recovery and troubleshooting "
                         "(language=cn for Chinese). Indexing requires the CLI. Prefer cppgraph_* tools "

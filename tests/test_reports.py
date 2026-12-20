@@ -52,13 +52,10 @@ def test_related_diagnostics_and_incremental_cleanup(tmp_path, capsys):
         assert "Clean parse rate: 3/3" in q.status()
 
 
-def test_page_budget_and_groups(tmp_path, monkeypatch):
+def test_page_budget_and_groups(tmp_path):
 
     code = "typedef void (*F)(void);\nvoid run(F cb){\n" + "cb();\n"*15 + "}"
     with build(tmp_path, {"a.c": code}) as q:
-        def no_trace(*args):
-            raise AssertionError("a summary must not traverse candidates")
-        monkeypatch.setattr(q, "_pointer_targets", no_trace)
         args = dict(detail="summary", limit=8, max_chars=256, category="indirect")
         seen = []
         for _ in range(16):
@@ -116,11 +113,16 @@ void take(void (*f)(void)) { f(); }
 void start(void) { take(target); }
 """
     with build(tmp_path, {"a.c": code}) as q:
-        assert "candidate target" in q.callees("take", relation="candidate")
-        assert "candidate caller take" in q.callers("target", relation="candidate")
+        text = q.callees("take", relation="candidate")
+        assert "candidate relation was removed" in text
+        assert "candidate target" not in text
+        assert "candidate target" not in q.unresolved(category="indirect")
         assert "candidate" not in q.callees("take", relation="direct")
         assert "[registered]" in q.callees("start", relation="registered")
         assert "[registered]" not in q.callees("start", relation="direct")
+        from cppgraph.report_options import OPTIONS
+        assert "candidate" not in OPTIONS["callees"]["relation"][0]
+        assert "include_candidates" not in OPTIONS["callees"]
 
 
 def test_virtual_filter_and_schema(tmp_path):

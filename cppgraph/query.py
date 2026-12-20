@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import json
-from collections import deque
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -283,7 +282,7 @@ class Query(Reports):
         return self._relations(symbol, depth, limit, False, **options)
 
     def _relations(self, symbol, depth, limit, reverse, *, relation="default",
-                   include_candidates=False, include_diagnostics=True, detail="normal", max_chars=0):
+                   include_diagnostics=True, detail="normal", max_chars=0):
         nodes, err = self._resolve(symbol)
         if err:
             return bounded(err, max_chars)
@@ -291,7 +290,19 @@ class Query(Reports):
         parts = []
         if include_diagnostics:
             parts.append(self.diagnostic_note(nodes))
-        if relation not in ("indirect", "candidate"):
+        if relation == "candidate":
+            parts.append("The candidate relation was removed: callable-flow evidence is no longer indexed. "
+                         "Use cppgraph unresolved --category indirect to inspect indirect call sites.")
+        elif relation == "indirect":
+            if reverse:
+                parts.append("Indirect callers cannot be attributed without candidate flow evidence. "
+                             "Use cppgraph unresolved --category indirect --function <name> "
+                             "to inspect indirect call sites.")
+            else:
+                parts.append(self.unresolved(limit, category="indirect",
+                                             function="id:" + ids[0], detail=detail,
+                                             include_diagnostics=False))
+        else:
             kinds = ("calls",)
             if relation == "registered":
                 kinds = ("registers",)
@@ -301,9 +312,6 @@ class Query(Reports):
                                     kinds=kinds, relation=relation)
             title = ("Callers" if reverse else "Callees") + f" of {self._label(nodes[0])} (depth {depth}):"
             parts.append(self._render_levels(title, nodes, levels, limit, detail))
-        if relation in ("candidate", "indirect", "all") or include_candidates:
-            parts.append(self.indirect_relations(nodes, reverse, include_candidates or relation == "candidate",
-                                                 limit, detail))
         parts.append(self._declaration_note(nodes))
         parts.append(self._coverage_note())
         return bounded("\n".join(filter(None, parts)), max_chars)
@@ -943,38 +951,6 @@ class Query(Reports):
         if len(shown) < len(rels):
             lines.append(f"... {len(rels) - len(shown)} more (use --limit 0 for all)")
         return "\n".join(lines)
-
-    def _pointer_targets(self, row):
-        """Follow indexed value flows at query time so other TUs can change independently."""
-        queue = deque()
-        for var, file, line, col in json.loads(row.get("roots", "[]")):
-            evidence = [f"{self._rel(file)}:{line}:{col}"] if file else []
-            queue.append((var, evidence))
-        seen, targets, stops = set(), {}, []
-        truncated = False
-        while queue and len(seen) < 128:
-            var, evidence = queue.popleft()
-            if var in seen:
-                continue
-            seen.add(var)
-            if var.startswith("fn:"):
-                node = self.store.get_node(var[3:])
-                if node:
-                    targets[var] = (self._label(node), evidence)
-                continue
-            if var.startswith("expr:"):
-                continue
-            flows = self.store.callable_sources(var, 129)
-            if not flows and evidence and len(stops) < 3:
-                stops.append(" <- ".join(evidence))
-            remaining = max(0, 128 - len(seen) - len(queue))
-            if len(flows) > remaining:
-                truncated = True
-            for flow in flows[:remaining]:
-                location = f"{self._rel(flow['file'])}:{flow['line']}:{flow['col']}"
-                step = f"{flow['src_name']} -> {flow['dst_name']} at {location}"
-                queue.append((flow["src"], evidence + [step]))
-        return targets, bool(queue) or truncated, stops
 
     def references(
         self, symbol: str, *, limit: int = 50, cursor: int = 0,

@@ -24,7 +24,7 @@ TU 是按某套编译参数解析的翻译单元。一个头文件可能同时�
 | 增量调度 | [indexer.py](../cppgraph/indexer.py) 的 `_load_entries`、`index_project`、`_index_project` | 文件状态、参数变化、缺失头恢复、失败重试、模式和提取版本变化 |
 | 执行和恢复 | [stream.py](../cppgraph/stream.py) 的 `scheduled`、`stream`、`restore` 和 [progress.py](../cppgraph/progress.py) | 进程资源、超时、检查点有效性、进度与日志 |
 | 语义提取 | [extract.py](../cppgraph/extract.py) 的 `parse_and_extract`、`_overridden_methods` | 符号 USR、引用、声明来源、原生 override、诊断、包含边 |
-| 间接调用与引用 | [call_details.py](../cppgraph/call_details.py)、[callable_flow.py](../cppgraph/callable_flow.py) | 调用对象、候选、参数与返回值；standard 的 pointer-only flow 只用于间接调用候选；引用索引记录语义引用位置 |
+| 间接调用与引用 | [call_details.py](../cppgraph/call_details.py)、[extract.py](../cppgraph/extract.py) | 调用对象、重载候选、参数与返回值；间接调用只作为 unresolved 记录，不做候选目标推断；引用索引记录语义引用位置 |
 | 存储与读取 | [store.py](../cppgraph/store.py) 的 `Store` | 建表、迁移、归属、删除、合并、聚合、遍历和只读访问 |
 | 查询与呈现 | [query.py](../cppgraph/query.py) 的 `Query`、[reports.py](../cppgraph/reports.py) 的 `Reports` | 歧义、证据路径、分页、预算、完整性提示 |
 | AST 按需查询 | [ast_query.py](../cppgraph/ast_query.py) 的 `ast_query` | 用编译库重新解析一个 TU，输出有深度/节点上限的 Clang cursor 树；只读、不改索引 |
@@ -35,7 +35,7 @@ TU 是按某套编译参数解析的翻译单元。一个头文件可能同时�
 | 模式 | 保留的数据 | 常见用途 |
 |---|---|---|
 | basic | 符号、包含、调用、继承、编译诊断和基础未解析记录 | 降低分析成本 |
-| standard | basic 加调用证据、函数指针候选所需的关系、引用索引 | 新 CLI 索引默认值 |
+| standard | basic 加未解析调用的证据细节、引用索引 | 新 CLI 索引默认值 |
 
 CLI 未显式选模式时优先沿用已有索引模式。直接调用 Python 的 `index_project` 默认参数为 `"standard"`，传 `mode=None` 才进入自动选择。`full` 变量数据流模式已移除。测试和基准应显式指定模式。切换模式会重建图。
 
@@ -50,7 +50,7 @@ CLI 未显式选模式时优先沿用已有索引模式。直接调用 Python �
 | `edges`、`includes` | `edges_by_id` 用 `text_ids` 整数 ID 存源/目标/类别/文件/TU，WITHOUT ROWID，同名 `edges` 视图供文本查询；`includes_by_id` 同样整数化并有同名文本 `includes` 视图。反向包含遍历保持同一 TU，避免把互斥的宏配置拼在一起 |
 | `unresolved_calls` | `unresolved_calls_by_id` 用 `text_ids` 存 src/ref_name/file/tu/category/declaration，同名视图暴露文本列；保留源码位置、原因和候选相关信息 |
 | `uc_facts`、`uc_locations`、`uc_seek`、`meta.call_catalog` | 证据聚合、位置聚合、原始分页起点和计数缓存。`call_catalog` 是 meta 表中的键。改动后核对原始行数、分组权重与不同 TU 数 |
-| `symbol_refs`、`ref_targets` | 语义引用位置（Find All References），site 唯一、target/file 用 `text_ids`；`ref_targets.id` 也使用 text_ids 的整数 id（对外仍返回 USR 文本）。owners 为稠密 translation_units.id 的集合（不按 TU 重复 site）。`callable_flows_by_id`（同名视图为文本 `callable_flows`）带 owners 列，保存 standard 的间接调用候选证据 |
+| `symbol_refs`、`ref_targets` | 语义引用位置（Find All References），site 唯一、target/file 用 `text_ids`；`ref_targets.id` 也使用 text_ids 的整数 id（对外仍返回 USR 文本）。owners 为稠密 translation_units.id 的集合（不按 TU 重复 site）。 |
 
 主图通过一次事务对外发布。恢复日志独立提交，每个工作进程不直接写主图。中断时允许复用通过输入与文件状态校验的成功结果。`--force` 用于跳过恢复并重解析。失败 TU 可能保留上一次的图，查询需提示旧证据风险。索引模式迁移失败时检查回滚路径。
 

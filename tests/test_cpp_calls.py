@@ -90,13 +90,12 @@ int start(){
 """
     with indexed(tmp_path, {"callback.cpp": source}) as q:
         result = q.unresolved(reason="callable_parameter")
-        for label in ("candidate process", "candidate Task::operator()", "candidate <lambda@"):
-            assert label in result
         assert "callable type: F" in result
-        assert "Task::operator()" in q.unresolved(reason="functor")
-        assert "candidate <lambda@" in q.unresolved(reason="lambda")
+        assert "candidate process" not in result
+        assert "callable type: Task" in q.unresolved(reason="functor")
+        assert "lambda" in q.unresolved(reason="lambda")
         assert "process" not in q.callees("run", relation="direct")
-        assert "candidate caller run" in q.callers("process", relation="candidate")
+        assert "candidate relation was removed" in q.callers("process", relation="candidate")
 
 
 def test_group_locations_preserves_tu_records(tmp_path):

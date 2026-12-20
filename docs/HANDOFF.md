@@ -1,6 +1,6 @@
 # 新会话从这里开始
 
-**当前分支 `feat/references`：cppgraph 0.5.3，提取器版本 21。** 本分支移除 `full` 变量数据流（`cppgraph dataflow`），新增基于 AST 引用的 `cppgraph references` / `cppgraph_references`；另有按需 Clang AST 查询 `cppgraph ast` / `cppgraph_ast`（`ast_query.py`）、声明/原型 `cppgraph declarations`、类型定义 `cppgraph type-definition` 与类型层次 `cppgraph type-hierarchy`；`standard` 保留间接调用候选所需的 pointer-only flow。0.5.3 的优化记录见 [0.5.3 验证](VALIDATION-0.5.3.md)。先看用户当前请求，再决定需要阅读的文件。
+**当前分支 `feat/references`：cppgraph 0.5.3，提取器版本 22。** 本分支移除 `full` 变量数据流（`cppgraph dataflow`），新增基于 AST 引用的 `cppgraph references` / `cppgraph_references`；另有按需 Clang AST 查询 `cppgraph ast` / `cppgraph_ast`（`ast_query.py`）、声明/原型 `cppgraph declarations`、类型定义 `cppgraph type-definition` 与类型层次 `cppgraph type-hierarchy`；`standard` 保留间接调用候选所需的 pointer-only flow。0.5.3 的优化记录见 [0.5.3 验证](VALIDATION-0.5.3.md)。先看用户当前请求，再决定需要阅读的文件。
 
 ## 恢复现场
 
@@ -38,6 +38,7 @@ python -m cppgraph help index --cn
 - 2026-12-20 OpenCV 全量验证见 [VALIDATION-references](VALIDATION-references.md)：引用去重后 734.83 s / 6.10 GB；再把 edges、unresolved_calls、symbol_refs 的文本列字典化为 text_ids 整数 ID（保留同名文本视图）后 **656.97 s / 1.66 GB**；修掉 owner bitmask 用大 text_ids 导致的 7.82 GB 峰值后 peak_bytes 2.71 GB。对 0.5.3 源码基线 572.71 s / 5.59 GB 为 +14.7% 时间 / −70.3% 存储。742 TU 逐 TU计数一致、25/25 查询正常；25 条查询 mean 0.027 s。全量回归 179 passed in 44.62 s。提取器版本 19。
 - 2026-12-20 v20（callable / owner 压缩）：callable_flows 字典化为 callable_flows_by_id（同名文本视图）；删除 callable_owners、node_owners，owners 内联到 callable_flows_by_id 和 node_variants；translation_units 加 node_bits/flow_bits 反向 bitset 以加速 delete_tu。OpenCV：1.66→1.25 GB（−25.0%），656.97→654.83 s（−0.3%），peak 2.68 GB；25 查询 mean 0.030 s / max 0.166 s；179 passed in 43.43 s；提取器版本 20。
 - 2026-12-20 v21：ref_targets.id 改 text_ids 整数（find_ref_targets 仍返回 USR 文本）；edges_by_id 改 WITHOUT ROWID 并删 ix_edges_kind；includes 字典化为 includes_by_id + 同名文本视图。OpenCV：1.25→1.11 GB（−10.9%，对 0.5.3 基线 −80.1%）；654.83→650.23 s（−0.7%）；25 查询 mean 0.020 s / max 0.157 s；179 passed in 43.29 s；提取器版本 21。
+- 2026-12-20 v22：移除 callable_flow 候选分析（callable_flow.py、callable_flows 表/视图、flow_bits、_pointer_targets、candidate relation / include_candidates）。保留 unresolved 间接调用点与 AST 证据，不再推断候选目标。OpenCV：650.23→463.43 s（−28.7%，相对 0.5.3 基线 −19.1%）；1.11→0.95 GB（−14.8%，对基线 −83.1%）；25 查询 mean 0.013 s / max 0.070 s；171 passed in 41.05 s；提取器版本 22。
 
 ## 按任务选入口
 

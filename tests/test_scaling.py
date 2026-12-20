@@ -35,7 +35,7 @@ def test_modes_and_cli_persistence(tmp_path):
         assert "helper" in q.context("helper")
         assert "main.cpp:" in q.references("helper")
         assert main([*args, "--mode", "basic"]) == 0
-        assert "--mode standard" in q.callees("main", relation="candidate")
+        assert "mode: basic" in q.status()
         assert main(args) == 0 and "mode: basic" in q.status()
         with pytest.raises(SystemExit) as exc:
             main([*args, "--mode", "full"])
@@ -85,28 +85,6 @@ def test_resource_limit_retries(tmp_path, constraint):
     result = index_project(str(proj), jobs=2, quiet=True, **constraint)
     assert result["failed"] > 0
     assert index_project(str(proj), jobs=1, quiet=True)["success"] == result["failed"]
-
-
-def test_standard_cross_unit_callback_and_owner_gc(tmp_path):
-    files = {"a.c": "typedef void (*F)(void); void run(F f){ f(); }",
-             "b.c": "void run(void (*f)(void)); void target(void){} void start(void){run(target);}"}
-    entries = []
-    for name, code in files.items():
-        (tmp_path / name).write_text(code)
-        entries.append(dict(directory=str(tmp_path), file=name, arguments=["clang", "-c", name]))
-    (tmp_path / "compile_commands.json").write_text(json.dumps(entries))
-    def run():
-        return index_project(str(tmp_path), mode="standard", quiet=True, jobs=1)
-    q = Query(run()["db"])
-    try:
-        assert "candidate target" in q.unresolved(category="indirect")
-        (tmp_path / "b.c").write_text(files["b.c"].replace("target", "new_target"))
-        assert run()["dirty"] == 1
-        text = q.unresolved(category="indirect")
-        assert "candidate target" not in text and "candidate new_target" in text
-        assert not q.store.con.execute("PRAGMA foreign_key_check").fetchall()
-    finally:
-        q.close()
 
 
 def test_interrupted_refresh_retains_last_graph(tmp_path, monkeypatch):

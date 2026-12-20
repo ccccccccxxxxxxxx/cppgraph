@@ -12,7 +12,7 @@ GROUPS = {
 
 MODES = """Index modes
   basic      Symbols, includes, calls, inheritance and diagnostics.
-  standard   Adds indirect targets and C++ call evidence. Default for new CLI indexes.
+  standard   Adds unresolved-call evidence details. Default for new CLI indexes.
 
 Check the current mode with cppgraph status. Existing indexes keep their mode.
 Switching modes rebuilds the index. Use --db to keep separate indexes."""
@@ -27,8 +27,8 @@ K, M and G use powers of 1024. Native allocations may exceed the sampled budget.
 --log appends to PROJECT/.cppgraph/index.log. Use --log FILE for a custom path.
 --quiet suppresses terminal progress while keeping requested file logs.
 
-Use basic for graph navigation and standard for callback evidence and C++
-references. Try cppgraph help recovery after an interruption."""
+Use basic for graph navigation and standard for unresolved-call evidence
+and C++ details. Try cppgraph help recovery after an interruption."""
 
 RECOVERY = """Incremental updates and recovery
   cppgraph index --log
@@ -56,7 +56,7 @@ trusting an empty query. See cppgraph help performance or cppgraph help recovery
 GUIDES = {"modes": MODES, "performance": PERFORMANCE, "recovery": RECOVERY,
           "troubleshooting": TROUBLESHOOTING}
 
-EVIDENCE = "Indirect candidates require standard mode and are estimates."
+EVIDENCE = "Unresolved call evidence requires standard mode. Indirect targets are not inferred."
 REFERENCES = "Lists indexed semantic references (use sites) with file:line and context. Not variable dataflow."
 AST_NOTE = "Reparses one translation unit on demand with libclang and prints a bounded Clang AST cursor tree. Read-only."
 DECLARATIONS_NOTE = "Lists declaration/prototype and definition sites recovered from indexed node variants."
