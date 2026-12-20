@@ -196,7 +196,7 @@ python -m cppgraph impact Scope_TimerTick --project D:\proj
 python -m cppgraph context "scope initialization" --project D:\proj
 ```
 
-新建索引时，CLI 默认使用 `standard`，包含调用图、重载证据、函数指针候选和引用索引。
+新建索引时，CLI 默认使用 `standard`，包含调用图、重载证据、间接调用点和引用索引。
 只需要符号和调用图时可选 `basic`。模式保存在各自的数据库中，切换模式会重建索引。
 原 `full` 变量数据流模式已移除；旧索引下一次 `cppgraph index` 会按 `standard` 重建。
 
@@ -379,7 +379,7 @@ python -m cppgraph mcp uninstall --client all --yes
 
 ## 已知限制
 
-- 用 `cppgraph unresolved --category indirect` 查看间接调用候选、置信度和来源位置。
+- 用 `cppgraph unresolved --category indirect` 查看间接调用点和来源位置，工具不推断函数指针的目标。
   候选不会写入直接调用图。更新后运行 `cppgraph index` 重新提取旧索引。
 - UCOS/FreeRTOS 的 `OSTaskCreate`/`xTaskCreate` 通过函数指针传任务入口，静态图不会自动把
   `main` 连到任务函数；请从任务函数本身查询（如 `path MainTask GUI_Init`）。

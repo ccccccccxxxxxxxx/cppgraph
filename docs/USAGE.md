@@ -1611,3 +1611,12 @@ scripts\setup.cmd -Project D:\proj -Keil ^
 - **客户端没看到 cppgraph**：确认写入的是被放行 Python 的完整路径，然后重启客户端；
   Claude 的 `.mcp.json` 是**项目级**，要在该项目目录启动 Claude Code。
 - **索引后查询为空**：先 `cppgraph status` 看 `stale files`；叶子函数下游为空是正常的。
+
+
+## 提取版本 23 的使用说明
+
+旧索引需用原构建配置重新运行 `cppgraph index`。命名目标例如 `cppgraph index --target debug --compile-db build/debug`，另需重复原有筛选和编码等参数。只支持同提取版本增量更新。
+
+`Project parse success rate` 表示项目解析成功比例。系统头或明确的未知内建诊断按工具链告警统计，原始严重性仍可查。仅以双下划线开头的项目标识符不自动降级。
+
+变更影响报告按文件批量查询符号。每个符号的 `changed_lines` 最多列出前 256 行，完整范围见 `changed_line_ranges`，总数和截断标记见 `changed_line_count` 与 `changed_lines_truncated`。MCP 预算不足时检查 `truncated` 和 `incomplete_units`，必要时用 CLI 导出完整 JSON。

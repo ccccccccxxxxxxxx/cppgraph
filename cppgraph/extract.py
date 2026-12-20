@@ -374,15 +374,8 @@ def _diag_origin(diag: Any, message: str) -> str:
             return "toolchain"
     except Exception:
         pass
-    lower = message.lower()
-    # Resolved intrinsics in a compiler header are caught by the location
-    # check above. Clang also reports a few GCC ARM intrinsics at the call
-    # site (for example __dmb / __wfi); those are toolchain incompatibilities,
-    # not project symbols, and must not be counted as project errors.
-    if "__builtin" in message:
-        return "toolchain"
-    if ("undeclared" in lower or "must be a constant integer" in lower) and re.search(
-            r"'(__[A-Za-z0-9_]+)'", message):
+    # A reserved identifier alone is not evidence of a compiler intrinsic.
+    if re.search(r"\b(?:unknown builtin|use of unknown builtin|undeclared (?:function|identifier)) '__builtin_\w+'", message, re.I):
         return "toolchain"
     return "project"
 

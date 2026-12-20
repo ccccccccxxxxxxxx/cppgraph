@@ -8,13 +8,23 @@ import threading
 from pathlib import Path
 from typing import Any, Iterable
 
-SCHEMA = """
+from .config import EXTRACTION_VERSION
+
+
+class IndexVersionError(ValueError):
+    """The graph must be rebuilt before it can be queried."""
+
+
+CONNECTION_SETTINGS = """
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
 PRAGMA cache_size=-131072;
 PRAGMA wal_autocheckpoint=16384;
 PRAGMA temp_store=MEMORY;
+PRAGMA foreign_keys=ON;
+"""
 
+SCHEMA = """
 CREATE TABLE IF NOT EXISTS nodes(
   id        TEXT PRIMARY KEY,
   kind      TEXT NOT NULL,
@@ -157,6 +167,7 @@ CREATE TABLE IF NOT EXISTS diagnostics(
   extras TEXT NOT NULL DEFAULT '',
   origin TEXT NOT NULL DEFAULT 'project'
 );
+CREATE INDEX IF NOT EXISTS ix_diag_origin ON diagnostics(origin,tu);
 CREATE INDEX IF NOT EXISTS ix_diag_tu ON diagnostics(tu);
 CREATE INDEX IF NOT EXISTS ix_diag_file ON diagnostics(file,line);
 
@@ -259,7 +270,8 @@ class Store:
     """One SQLite handle.  Created with create=True for indexing, otherwise
     opened read-only.  A re-entrant lock makes it safe for MCP tool threads."""
 
-    def __init__(self, db_path: str | os.PathLike[str], create: bool = False):
+    def __init__(self, db_path: str | os.PathLike[str], create: bool = False,
+                 *, begin_index: bool = False):
         self.db_path = os.path.abspath(os.fspath(db_path))
         self.readonly = not create
         self._lock = threading.RLock()
@@ -275,86 +287,18 @@ class Store:
             os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
             self.con = sqlite3.connect(self.db_path, timeout=60, check_same_thread=False)
             self.con.row_factory = sqlite3.Row
-            # Extraction version 19 replaces the text columns of edges,
-            # unresolved_calls and symbol_refs with text_ids integers. Views
-            # keep the old text-facing SQL names for read queries. Old rows are
-            # disposable because the extraction version bump forces rebuild.
-            old_edge = self.con.execute(
-                "SELECT type FROM sqlite_master WHERE name='edges'").fetchone()
-            if old_edge and old_edge[0] == "table":
-                self.con.executescript(
-                    "DROP TABLE IF EXISTS edges;"
-                    "DROP TABLE IF EXISTS unresolved_calls;"
-                    "DROP TABLE IF EXISTS symbol_refs;"
-                    "DROP TABLE IF EXISTS ref_targets;"
-                    "DROP TABLE IF EXISTS text_ids;"
-                )
-            # v22 removes the callable_flow candidate feature and its storage.
-            # Also upgrade pre-v20 databases (old owner mapping tables and
-            # node_variants without the owners column) before recreating schema.
-            old_cf = self.con.execute(
-                "SELECT type FROM sqlite_master WHERE name='callable_flows'").fetchone()
-            if old_cf and old_cf[0] == "table":
-                self.con.executescript(
-                    "DROP TABLE IF EXISTS callable_owners;"
-                    "DROP TABLE IF EXISTS callable_flows;"
-                    "DROP TABLE IF EXISTS node_owners;"
-                    "DROP TABLE IF EXISTS node_variants;"
-                )
-            elif old_cf and old_cf[0] == "view":
-                self.con.execute("DROP VIEW callable_flows")
-                self.con.execute("DROP TABLE IF EXISTS callable_flows_by_id")
-            # v21: edges_by_id becomes WITHOUT ROWID; includes becomes id-based
-            # with a text view; ref_targets' USR key becomes a text_ids integer.
-            edge_sql = self.con.execute(
-                "SELECT sql FROM sqlite_master WHERE type='table' AND name='edges_by_id'").fetchone()
-            if edge_sql and "WITHOUT ROWID" not in str(edge_sql[0]).upper():
-                self.con.execute("DROP TABLE edges_by_id")
-            inc_type = self.con.execute(
-                "SELECT type FROM sqlite_master WHERE name='includes'").fetchone()
-            if inc_type and inc_type[0] == "table":
-                self.con.execute("DROP TABLE includes")
-            rt_cols = [r for r in self.con.execute("PRAGMA table_info(ref_targets)")]
-            rt_id = next((r for r in rt_cols if r[1] == "id"), None)
-            if rt_id and str(rt_id[2]).upper() == "TEXT":
-                self.con.execute("DROP TABLE ref_targets")
-            self.con.executescript(SCHEMA)
-            self.con.execute("PRAGMA foreign_keys=ON")
-            # The variable dataflow feature was removed in favour of references.
-            # Drop legacy tables when an old database is reopened for indexing.
-            for _legacy_table in ("variable_events", "variable_flows"):
-                if self._has_table(_legacy_table):
-                    self.con.execute("DROP TABLE " + _legacy_table)
-            tu_cols = {r[1] for r in self.con.execute("PRAGMA table_info(translation_units)")}
-            if "node_bits" not in tu_cols:
-                self.con.execute("ALTER TABLE translation_units ADD COLUMN node_bits BLOB NOT NULL DEFAULT X''")
-            elif "flow_bits" in tu_cols:
-                self.con.execute("ALTER TABLE translation_units DROP COLUMN flow_bits")
-            # Forward-compatible migration for indexes created before the
-            # virtual-dispatch column existed.
-            cols = {r[1] for r in self.con.execute("PRAGMA table_info(nodes)")}
-            if "is_virtual" not in cols:
-                self.con.execute(
-                    "ALTER TABLE nodes ADD COLUMN is_virtual INTEGER NOT NULL DEFAULT 0"
-                )
-            file_cols = {r[1] for r in self.con.execute("PRAGMA table_info(files)")}
-            if "synthetic" not in file_cols:
-                self.con.execute(
-                    "ALTER TABLE files ADD COLUMN synthetic INTEGER NOT NULL DEFAULT 0"
-                )
-            if "source_set" not in file_cols:
-                self.con.execute(
-                    "ALTER TABLE files ADD COLUMN source_set TEXT NOT NULL DEFAULT ''"
-                )
-            if not self._has_column("diagnostics", "extras"):
-                self.con.execute(
-                    "ALTER TABLE diagnostics ADD COLUMN extras TEXT NOT NULL DEFAULT ''"
-                )
-            if not self._has_column("diagnostics", "origin"):
-                self.con.execute(
-                    "ALTER TABLE diagnostics ADD COLUMN origin TEXT NOT NULL DEFAULT 'project'"
-                )
-            self.con.execute("CREATE INDEX IF NOT EXISTS ix_diag_origin ON diagnostics(origin,tu)")
+            try:
+                fresh = self._prepare_index()
+                if fresh or not begin_index:
+                    # Publish an empty schema for interrupted first builds.
+                    # Replacing a prior graph stays atomic with indexing.
+                    self.con.commit()
+                    if begin_index:
+                        self.con.execute("BEGIN IMMEDIATE")
+                        self._check_version()
+            except Exception:
+                self.close()
+                raise
             self.con.execute("CREATE TEMP TABLE new_categories(category TEXT PRIMARY KEY)")
             self.con.execute("CREATE TEMP TABLE changed_calls(file TEXT PRIMARY KEY)")
             self.con.execute("CREATE TEMP TABLE changed_nodes(id TEXT PRIMARY KEY)")
@@ -365,6 +309,56 @@ class Store:
             self.con = sqlite3.connect(uri, uri=True, timeout=60, check_same_thread=False)
             self.con.row_factory = sqlite3.Row
             self.con.execute("PRAGMA query_only=ON")
+            try:
+                self._check_version()
+            except Exception:
+                self.close()
+                raise
+
+    def _check_version(self):
+        names = {row[0] for row in self.con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"meta", "files", "nodes", "translation_units"}.issubset(names):
+            raise ValueError("Not a cppgraph index. Check --db before running cppgraph index.")
+        version = self.meta_get("extraction_version")
+        if version != str(EXTRACTION_VERSION):
+            raise IndexVersionError(
+                f"Index version {version or 'unknown'} requires rebuild "
+                f"(expected {EXTRACTION_VERSION}). Run cppgraph index.")
+
+    def _prepare_index(self) -> bool:
+        # Connection settings must precede BEGIN. Never use executescript
+        # for DDL inside the transaction: it implicitly commits first.
+        if self.con.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+            try:
+                self._check_version()
+            except IndexVersionError:
+                pass  # Recheck under the writer lock before replacing the cache.
+        self.con.executescript(CONNECTION_SETTINGS)
+        self.con.execute("BEGIN IMMEDIATE")
+        fresh = not self.con.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        try:
+            if not fresh:
+                self._check_version()
+        except IndexVersionError:
+            # This database is a disposable graph cache. Drop virtual tables
+            # before enumerating regular tables so SQLite removes FTS shadows.
+            for kind, condition in (("VIEW", "1"), ("TABLE", "sql LIKE 'CREATE VIRTUAL%'"),
+                                    ("TABLE", "1")):
+                names = self.con.execute(
+                    f"SELECT name FROM sqlite_master WHERE type=? AND {condition} "
+                    "AND name NOT GLOB 'sqlite_*'", (kind.lower(),)).fetchall()
+                for (name,) in names:
+                    quoted = name.replace('"', '""')
+                    self.con.execute(f'DROP {kind} "{quoted}"')
+        statement = ""
+        for line in SCHEMA.splitlines(True):
+            statement += line
+            if sqlite3.complete_statement(statement):
+                self.con.execute(statement)
+                statement = ""
+        self.meta_set("extraction_version", str(EXTRACTION_VERSION))
+        return fresh
 
     # ------------------------------------------------------------------ basic
     def close(self) -> None:
@@ -793,23 +787,13 @@ class Store:
                 ),
             )
 
-    def _has_column(self, table: str, column: str) -> bool:
-        return any(
-            r[1] == column
-            for r in self.con.execute(f"PRAGMA table_info({table})").fetchall()
-        )
-
     def file_synthetic(self, path: str) -> bool:
-        if not self._has_column("files", "synthetic"):
-            return False
         rows = self._rows(
             "SELECT synthetic FROM files WHERE path=?", (os.path.normpath(path),)
         )
         return bool(rows and int(rows[0][0] or 0))
 
     def synthetic_paths(self) -> set[str]:
-        if not self._has_column("files", "synthetic"):
-            return set()
         return {
             os.path.normcase(os.path.normpath(r[0]))
             for r in self._rows("SELECT path FROM files WHERE synthetic=1")
@@ -989,16 +973,6 @@ class Store:
         self._require_write()
         with self._lock:
             self.con.execute("DELETE FROM files WHERE path=?", (os.path.normpath(path),))
-
-    def reset_legacy_graph(self) -> None:
-        self._path_spellings = None
-        # Legacy node_tu omitted shared declarations and cannot be backfilled.
-        for table in ("edges_by_id", "includes_by_id", "unresolved_calls_by_id",
-                      "symbol_refs", "ref_targets", "translation_units", "node_variants",
-                      "nodes", "files", "text_ids"):
-            self.con.execute(f"DELETE FROM {table}")
-        self._text_id_cache = None
-        self.con.execute("DROP TABLE IF EXISTS node_tu")
 
     def gc(self) -> None:
         self._require_write()
@@ -1291,62 +1265,6 @@ class Store:
             frontier = nxt
         return levels
 
-    def _method_family_members(self, node: dict[str, Any]) -> list[str]:
-        """Methods reachable through the explicit class hierarchy.
-
-        Legacy indexes before extraction v12 recovered overrides from `inherits` edges plus the method name.
-        This is deliberately conservative: only virtual methods expand, and the
-        result is labelled inferred in the query layer.
-        """
-        if not node.get("is_virtual"):
-            return []
-        q = node.get("qualified") or ""
-        name = node.get("name") or ""
-        if "::" not in q or not name or name.startswith("<"):
-            return []
-        cls = q.rsplit("::", 1)[0]
-        class_rows = self._rows(
-            "SELECT id, qualified FROM nodes WHERE qualified=? "
-            "AND kind IN ('class','struct','class_template','union')",
-            (cls,),
-        )
-        if not class_rows:
-            stripped = re.sub(r"<.*>", "", cls)
-            if stripped != cls:
-                class_rows = self._rows(
-                    "SELECT id, qualified FROM nodes WHERE qualified=? "
-                    "AND kind IN ('class','struct','class_template','union')",
-                    (stripped,),
-                )
-        members: list[str] = []
-        for cls_row in class_rows:
-            related: list[str] = []
-            related += [
-                r[0]
-                for r in self._rows(
-                    "SELECT dst FROM edges WHERE src=? AND kind='inherits'",
-                    (cls_row["id"],),
-                )
-            ]
-            related += [
-                r[0]
-                for r in self._rows(
-                    "SELECT src FROM edges WHERE dst=? AND kind='inherits'",
-                    (cls_row["id"],),
-                )
-            ]
-            for other in self.get_nodes(related):
-                oq = other.get("qualified") or ""
-                if not oq:
-                    continue
-                rows = self._rows(
-                    "SELECT id FROM nodes WHERE kind IN ('method','destructor') "
-                    "AND is_virtual=1 AND name=? AND (qualified=? OR qualified LIKE ?)",
-                    (name, f"{oq}::{name}", f"{oq}<%>::{name}"),
-                )
-                members.extend(r[0] for r in rows)
-        return members
-
     def caller_targets(self, ids: list[str]) -> list[str]:
         """Expand virtual call targets without family lookups for ordinary functions."""
         marks = ",".join("?" for _ in ids)
@@ -1359,17 +1277,12 @@ class Store:
     def family(self, ids: Iterable[str]) -> list[str]:
         """The method itself, its base methods, and all derived overrides."""
         start = list(dict.fromkeys(ids))
-        legacy = int(self.meta_get("extraction_version") or 0) < 12
         visited = set(start)
         frontier = start
         while frontier:
             nxt: list[str] = []
             for nid in frontier:
                 candidates: list[str] = []
-                if legacy:
-                    node = self.get_node(nid)
-                    if node is not None:
-                        candidates.extend(self._method_family_members(node))
                 candidates.extend(
                     r[0]
                     for r in self._rows(
@@ -1562,24 +1475,19 @@ class Store:
         out["nodes"] = self.con.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
         out["edges"] = self.con.execute("SELECT COUNT(*) FROM edges").fetchone()[0]
         out["files"] = self.con.execute("SELECT COUNT(*) FROM files").fetchone()[0]
-        if self.meta_get("unit_ownership") == "1":
-            counts = dict(self.con.execute(
-                "SELECT state,COUNT(*) FROM translation_units GROUP BY state"
-            ))
-            out["tus"] = sum(counts.values())
-            for state in ("success", "partial", "failed"):
-                out[state] = counts.get(state, 0)
-            out["errors"] = summarize_diagnostics(
-                (path, json.loads(errors))
-                for path, errors in self.con.execute(
-                    "SELECT path,diagnostics FROM translation_units WHERE state!='success' "
-                    "ORDER BY state,path"
-                )
+        counts = dict(self.con.execute(
+            "SELECT state,COUNT(*) FROM translation_units GROUP BY state"
+        ))
+        out["tus"] = sum(counts.values())
+        for state in ("success", "partial", "failed"):
+            out[state] = counts.get(state, 0)
+        out["errors"] = summarize_diagnostics(
+            (path, json.loads(errors))
+            for path, errors in self.con.execute(
+                "SELECT path,diagnostics FROM translation_units WHERE state!='success' "
+                "ORDER BY state,path"
             )
-        elif self._has_table("node_tu"):
-            out["tus"] = self.con.execute("SELECT COUNT(DISTINCT tu) FROM node_tu").fetchone()[0]
-        else:
-            out["tus"] = 0
+        )
         out["edge_kinds"] = {
             r[0]: r[1]
             for r in self.con.execute(
@@ -1595,34 +1503,25 @@ class Store:
         source, weight = ("uc_facts", "sum(hits)") if self.meta_get("call_reports") == "1" else (
             "unresolved_calls", "count(*)")
         out["unresolved"] = self.con.execute(f"SELECT {weight} FROM {source}").fetchone()[0] or 0
-        if self._has_column("unresolved_calls", "reason"):
-            out["call_reasons"] = dict(self.con.execute(
-                f"SELECT reason,{weight} FROM {source} WHERE reason!='' GROUP BY reason"
-            ))
-        if self._has_column("unresolved_calls", "category"):
-            out["call_categories"] = dict(self.con.execute(
-                f"SELECT category,{weight} FROM {source} GROUP BY category ORDER BY category"
-            ))
-        if self._has_column("files", "synthetic"):
-            out["synthetic_tus"] = self.con.execute(
-                "SELECT COUNT(*) FROM files WHERE synthetic=1"
-            ).fetchone()[0]
-            out["source_sets"] = [
-                r[0]
-                for r in self.con.execute(
-                    "SELECT DISTINCT source_set FROM files WHERE source_set <> '' "
-                    "ORDER BY source_set"
-                ).fetchall()
-            ]
-        else:
-            out["synthetic_tus"] = 0
-            out["source_sets"] = []
-        if self._has_table("symbol_refs"):
-            out["symbol_refs"] = self.con.execute(
-                "SELECT COUNT(*) FROM symbol_refs"
-            ).fetchone()[0]
-        else:
-            out["symbol_refs"] = 0
+        out["call_reasons"] = dict(self.con.execute(
+            f"SELECT reason,{weight} FROM {source} WHERE reason!='' GROUP BY reason"
+        ))
+        out["call_categories"] = dict(self.con.execute(
+            f"SELECT category,{weight} FROM {source} GROUP BY category ORDER BY category"
+        ))
+        out["synthetic_tus"] = self.con.execute(
+            "SELECT COUNT(*) FROM files WHERE synthetic=1"
+        ).fetchone()[0]
+        out["source_sets"] = [
+            r[0]
+            for r in self.con.execute(
+                "SELECT DISTINCT source_set FROM files WHERE source_set <> '' "
+                "ORDER BY source_set"
+            ).fetchall()
+        ]
+        out["symbol_refs"] = self.con.execute(
+            "SELECT COUNT(*) FROM symbol_refs"
+        ).fetchone()[0]
         for key in ("indexed_at", "libclang", "project", "extraction_version", "source_encoding", "mode"):
             val = self.meta_get(key)
             if val is not None:

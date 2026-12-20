@@ -36,9 +36,10 @@ def test_system_header_diagnostics_become_toolchain_warnings(tmp_path, capsys):
         assert "Project diagnostics: none" in status
         assert "Toolchain diagnostics: 1 in 1 TU(s) (warning; not project errors)" in status
         assert "cppgraph diagnostics --origin toolchain" in status
-        assert "Clean parse rate: 1/1" in status
+        assert "Project parse success rate: 1/1" in status
         assert "0 results" in q.diagnostics()
         assert "toolchain diagnostics hidden" in q.diagnostics()
+        assert "hidden" not in q.diagnostics(message="unrelated")
         assert "1 results" in q.diagnostics(origin="toolchain")
         detail = q.diagnostics(origin="toolchain", group_by="none", detail="full")
         assert "toolchain_problem" in detail and "[toolchain]" in detail
@@ -106,7 +107,7 @@ def test_unrecognized_compiler_intrinsic_is_toolchain(tmp_path):
     project = tmp_path / "project"
     project.mkdir()
     (project / "a.c").write_text(
-        "void fence(void) { __dmb(); }\nint ok(void) { return 1; }\n", encoding="utf-8"
+        "void fence(void) { __builtin_unknown_operation(); }\nint ok(void) { return 1; }\n", encoding="utf-8"
     )
     _write_compile_db(project, "a.c")
 
@@ -114,9 +115,18 @@ def test_unrecognized_compiler_intrinsic_is_toolchain(tmp_path):
     q = Query(result["db"])
     try:
         rows = q.store.con.execute(
-            "SELECT origin,message FROM diagnostics WHERE message LIKE '%__dmb%'"
+            "SELECT origin,message FROM diagnostics WHERE message LIKE '%__builtin_unknown_operation%'"
         ).fetchall()
         assert rows and all(row[0] == "toolchain" for row in rows)
         assert result["toolchain_diagnostics"] >= 1
     finally:
         q.close()
+
+
+def test_project_reserved_name_and_builtin_text(tmp_path):
+    (tmp_path / "a.c").write_text(
+        "int f(void) { __dmb(); return __missing_config; }\n#error __builtin_text\n")
+    _write_compile_db(tmp_path, "a.c")
+    result = index_project(str(tmp_path), jobs=1, quiet=True)
+    assert result["partial"] == 1
+    assert result["toolchain_diagnostics"] == 0

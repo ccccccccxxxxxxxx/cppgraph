@@ -204,9 +204,8 @@ def _index_project(
     jobs = jobs or min(max(1, os.cpu_count() or 4), 8)
 
     progress.stage(f"Opening SQLite index: {db_path}")
-    store = Store(db_path, create=True)
+    store = Store(db_path, create=True, begin_index=True)
     try:
-        store.con.execute("BEGIN IMMEDIATE")
         if store.meta_get("indexed_at") and store.meta_get("build_target", "") != (build_target or ""):
             raise ValueError("Index belongs to a different build target")
         if build_target:
@@ -220,10 +219,6 @@ def _index_project(
         old_mode = store.meta_get("mode")
         if mode == "full":
             raise ValueError("the full/dataflow mode was removed; use standard")
-        if old_mode == "full":
-            progress.message("Dataflow mode was removed; rebuilding index in standard mode")
-            old_mode = "standard"
-            force = True
         mode = mode or old_mode or "standard"
         if (mode not in {"basic", "standard"} or not math.isfinite(timeout)
                 or timeout < 0 or memory_limit <= 0 or jobs < 1):
@@ -241,18 +236,11 @@ def _index_project(
             if old_enc != source_encoding:
                 force = True
                 progress.message(f"Source encoding changed ({old_enc} -> {source_encoding}), rebuilding")
-        if not force:
-            old_ver = store.meta_get("extraction_version")
-            if old_ver is not None and old_ver != str(EXTRACTION_VERSION):
-                force = True
-                progress.message(f"Extraction version changed ({old_ver} -> {EXTRACTION_VERSION}), rebuilding")
         if (store.meta_get("parse_environment") not in (None, fingerprint)
                 or store.meta_get("libclang") not in (None, libclang_ver)):
             progress.message("libclang or include environment changed, rebuilding")
             force = True
         existing = {row["path"]: row for row in store.files()}
-        migrate = store.meta_get("unit_ownership") != "1"
-        force = force or (migrate and bool(existing))
         previous = dict(store.con.execute("SELECT path,state FROM translation_units"))
         deleted_tus = previous.keys() - entry_by_file.keys()
         dirty: dict[str, CompileEntry] = {}
@@ -363,9 +351,6 @@ def _index_project(
         failed, partial = [], []
         progress.stage(f"Streaming {mode} index into SQLite")
         try:
-            if migrate:
-                store.reset_legacy_graph()
-                store.meta_set("unit_ownership", "1")
             store.con.executemany("UPDATE files SET mtime=? WHERE path=?", touched_headers)
             for tu in deleted_tus:
                 store.delete_tu(tu)
@@ -386,11 +371,11 @@ def _index_project(
                 if errors:
                     (failed if state == "failed" else partial).append({"tu": tu, "errors": errors})
                 if state == "failed":
-                    if (migrate or mode != (old_mode or "full")) and existing:
+                    if old_mode and mode != old_mode and existing:
                         raise RuntimeError("Cannot migrate incomplete index; previous graph retained: " + str(errors[0]))
                     store.record_unit(tu, "failed", errors, res.get("diagnostics", ()))
                     continue
-                replacing = tu in previous and not migrate
+                replacing = tu in previous
                 if replacing:
                     store.delete_tu(tu, keep_calls=True)
                 store.record_unit(tu, "partial" if errors else "success", errors, res.get("diagnostics", ()))
@@ -446,16 +431,16 @@ def _index_project(
                 progress.stage("Building SQLite indexes")
                 for sql in indexes:
                     store.con.execute(sql)
-            if migrate or tasks or deleted_tus:
+            if tasks or deleted_tus:
                 progress.stage("Merging symbols and cleaning stale records")
                 store.gc()
                 incomplete = store.con.execute(
                     "SELECT COUNT(*) FROM translation_units WHERE state!='success'"
                 ).fetchone()[0]
                 store.meta_set("incomplete_units", str(incomplete))
-            if tasks or deleted_tus or migrate or not store.meta_get("call_catalog"):
+            if tasks or deleted_tus or not store.meta_get("call_catalog"):
                 progress.stage("Aggregating unresolved call evidence")
-                store.refresh_call_reports(rebuild=migrate or not previous)
+                store.refresh_call_reports(rebuild=not previous)
             store.meta_set("parse_environment", fingerprint)
             store.meta_set("compile_summary", json.dumps({
                 "gcc_probe": gcc_driver or "disabled",
@@ -483,19 +468,16 @@ def _index_project(
             )
             store.meta_set("extraction_version", str(EXTRACTION_VERSION))
             progress.stage("Collecting index statistics")
-            cached = store.meta_get("graph_stats") if not (tasks or deleted_tus or migrate) else None
+            cached = store.meta_get("graph_stats") if not (tasks or deleted_tus) else None
             if cached:
                 stats = json.loads(cached)
                 for key in ("indexed_at", "libclang", "project", "source_encoding", "mode", "extraction_version"):
                     stats[key] = store.meta_get(key)
             else:
                 stats = store.stats()
-            toolchain_diagnostics = 0
-            toolchain_tus = 0
-            if store._has_column("diagnostics", "origin"):
-                toolchain_diagnostics, toolchain_tus = store.con.execute(
-                    "SELECT count(*),count(distinct tu) FROM diagnostics WHERE origin='toolchain'"
-                ).fetchone()
+            toolchain_diagnostics, toolchain_tus = store.con.execute(
+                "SELECT count(*),count(distinct tu) FROM diagnostics WHERE origin='toolchain'"
+            ).fetchone()
             store.meta_set("graph_stats", json.dumps(stats))
             metrics["peak_bytes"] = max(metrics["peak_bytes"], memory(os.getpid()))
             progress.stage("Committing index")

@@ -49,7 +49,7 @@ def test_related_diagnostics_and_incremental_cleanup(tmp_path, capsys):
     with build(tmp_path, files) as q:
         assert "0 results" in q.diagnostics()
         assert "partial=1" not in q.node("run")
-        assert "Clean parse rate: 3/3" in q.status()
+        assert "Project parse success rate: 3/3" in q.status()
 
 
 def test_page_budget_and_groups(tmp_path):
@@ -94,16 +94,14 @@ def test_diagnostics_native_detail_and_old_schema(tmp_path):
         con.execute("ALTER TABLE diagnostics DROP COLUMN extras")
         con.execute("DROP INDEX IF EXISTS ix_diag_origin")
         con.execute("ALTER TABLE diagnostics DROP COLUMN origin")
-    old = Query(str(db), project=str(tmp_path))
-    try:
-        old_text = old.diagnostics(group_by="none", detail="full", limit=30)
-        assert "incompatible integer to pointer conversion" in old_text
-        assert "category:" not in old_text
-    finally:
-        old.close()
+        con.execute("UPDATE meta SET value='21' WHERE key='extraction_version'")
+    import pytest
+    with pytest.raises(ValueError, match="cppgraph index"):
+        Query(str(db), project=str(tmp_path))
     with Store(db, create=True) as store:
-        assert store._has_column("diagnostics", "extras")
-        assert store._has_column("diagnostics", "origin")
+        columns = {r[1] for r in store.con.execute("PRAGMA table_info(diagnostics)")}
+        assert {"origin", "extras"} <= columns
+
 
 def test_access_and_candidate_queries(tmp_path):
     code = """int state;

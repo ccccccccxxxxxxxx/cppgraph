@@ -86,13 +86,11 @@ class Reports:
         return (f"SELECT path FROM translation_units WHERE id IN ({uh})", unit_list)
 
     def diagnostic_note(self, nodes):
-        if not nodes or not self.store._has_table("diagnostics"):
+        if not nodes:
             return ""
         return self.unit_note(*self._owners(nodes))
 
     def unit_note(self, sql, ids):
-        if not self.store._has_table("diagnostics"):
-            return ""
         count, partial, failed, issues = self.store.con.execute(
             "SELECT count(*), sum(state='partial'), sum(state='failed'), "
             "sum((SELECT count(*) FROM diagnostics d WHERE d.tu=t.path)) "
@@ -108,13 +106,8 @@ class Reports:
     def diagnostics(self, *, file=None, tu=None, function=None, severity=None, message=None,
                     origin="project", group_by="message", detail="normal", limit=50,
                     cursor=0, max_chars=0):
-        if not self.store._has_table("diagnostics"):
-            return "Structured diagnostics unavailable. Run cppgraph index."
-        has_origin = self.store._has_column("diagnostics", "origin")
         if origin not in (None, "all", "project", "toolchain"):
             return f"Invalid diagnostic origin: {origin}"
-        if origin == "toolchain" and not has_origin:
-            return "Toolchain diagnostic classification unavailable. Run cppgraph index."
         clauses, params = [], []
         path_filter("file", file, clauses, params)
         path_filter("tu", tu, clauses, params)
@@ -131,7 +124,12 @@ class Reports:
         if message:
             clauses.append("instr(lower(message),lower(?))>0")
             params.append(message)
-        if origin not in (None, "all") and has_origin:
+        hidden = 0
+        if origin == "project":
+            hidden = self.store.con.execute(
+                "SELECT count(*) FROM diagnostics" + where([*clauses, "origin='toolchain'"]),
+                params).fetchone()[0]
+        if origin not in (None, "all"):
             clauses.append("origin=?")
             params.append(origin)
         base = " FROM diagnostics" + where(clauses)
@@ -186,12 +184,8 @@ class Reports:
         rows = self._paged(sql, params, limit, cursor)
         scope = " in related translation units" if function else ""
         note = ""
-        if has_origin and origin == "project":
-            hidden = self.store.con.execute(
-                "SELECT count(*) FROM diagnostics WHERE origin='toolchain'"
-            ).fetchone()[0]
-            if hidden:
-                note = f"; {hidden} toolchain diagnostics hidden (use --origin toolchain)"
+        if hidden:
+            note = f"; {hidden} toolchain diagnostics hidden (use --origin toolchain)"
         return page(f"Diagnostics{scope}: {total} results (group_by={group_by}){note}",
                     (render(r) for r in rows), total, cursor, max_chars)
 
@@ -201,13 +195,9 @@ class Reports:
         clauses, params = [], []
         if self.store.meta_get("mode") == "basic" and reason:
             return "Call evidence was not indexed. Run `cppgraph index --mode standard`."
-        modern = self.store._has_column("unresolved_calls", "category")
-        kind = "u.category" if modern else "'unknown'"
-        evidence = self.store._has_column("unresolved_calls", "reason")
-        why = "coalesce(nullif(u.reason,''),'unclassified')" if evidence else "'unclassified'"
+        kind = "u.category"
+        why = "coalesce(nullif(u.reason,''),'unclassified')"
         if reason:
-            if not evidence:
-                return "Call evidence unavailable. Run cppgraph index."
             if reason == "unclassified":
                 clauses.append("u.reason IN ('','unclassified')")
             else:
@@ -231,7 +221,7 @@ class Reports:
         ):
             if not value:
                 continue
-            if ready and (column == "file" or self.store.meta_get("unit_ownership") == "1"):
+            if ready:
                 sub, bind = [], []
                 path_filter(field, value, sub, bind)
                 clauses.append(f"u.{column} IN (SELECT DISTINCT {field} FROM {table}" + where(sub) + ")")
@@ -299,7 +289,7 @@ class Reports:
                 rows = self._paged("SELECT *" + base + order, params, limit, cursor)
             else:
                 # Distinct TU counts cannot be added across evidence variants.
-                col = "u.col" if modern else "0"
+                col = "u.col"
                 sql = (f"SELECT u.file,u.line,{col} AS col,count(*) hits,count(distinct u.tu) units,"
                        "count(distinct u.ref_name) names,min(u.ref_name) label,"
                        f"group_concat(distinct {kind}) kinds" + raw + filters + " GROUP BY 1,2,3")
@@ -311,7 +301,7 @@ class Reports:
             return page(header + f"\n{total} locations", map(location, rows), total, cursor, max_chars)
         if group_by not in ("none", "evidence"):
             key = {"reason": why, "function": "u.ref_name", "file": "u.file", "category": kind,
-                   "declaration": "u.declaration" if modern else "''"}[group_by]
+                   "declaration": "u.declaration"}[group_by]
             sql = (f"SELECT {kind} AS kind,{key} AS label,{weight} AS hits" + base + filters
                    + " GROUP BY 1,2")
             rows, total = groups(sql, " ORDER BY hits DESC,kind,label")
@@ -322,7 +312,7 @@ class Reports:
                 return f"[{r['kind']}] {label}: {r['hits']}"
             return page(header + f"\n{total} groups", map(grouped, rows), total, cursor, max_chars)
         total = matched
-        if group_by == "evidence" and evidence and self.store._has_column("unresolved_calls", "details"):
+        if group_by == "evidence":
             if aggregate:
                 total = (catalog["facts"] if catalog and not filters else
                          db.execute("SELECT count(*)" + base + filters, params).fetchone()[0])
@@ -344,7 +334,7 @@ class Reports:
             rows = self._paged(sql + " ORDER BY file,line,col,tu,seq", binds, limit, cursor-anchor[0])
         else:
             rows = self._paged("SELECT u.*" + raw + filters + " ORDER BY u.file,u.line,"
-                               + ("u.col," if modern else "") + "u.tu,u.rowid", params, limit, cursor)
+                               + "u.col," + "u.tu,u.rowid", params, limit, cursor)
         rows = list(rows)
         callers = {n["id"]: n["qualified"] or n["name"]
                    for n in self.store.get_nodes({r["src"] for r in rows})}

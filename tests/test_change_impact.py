@@ -207,3 +207,63 @@ def test_change_impact_mcp_stdio_end_to_end(tmp_path):
         except Exception:
             pass
         proc.wait(timeout=10)
+
+
+def test_partial_mcp_envelope_and_large_ranges(tmp_path):
+    import sqlite3
+    from cppgraph.mcp_server import _handle
+    from cppgraph.query import Query
+    from cppgraph.change_impact import _unmapped_ranges
+
+    proj, db, report = _changed_report(tmp_path)
+    (proj / "change.json").write_text(json.dumps(report), encoding="utf-8")
+    with sqlite3.connect(db) as con:
+        con.execute("INSERT OR REPLACE INTO meta VALUES ('incomplete_units','1')")
+    q = Query(str(db), project=str(proj))
+    try:
+        for budget in (256, 12000):
+            response = _handle(q, {"id": 1, "method": "tools/call", "params": {
+                "name": "cppgraph_change_impact",
+                "arguments": {"diff": "change.json", "max_chars": budget}}})
+            text = response["result"]["content"][0]["text"]
+            assert len(text) <= budget
+            assert json.loads(text)["incomplete_units"] == 1
+    finally:
+        q.close()
+    assert _unmapped_ranges([(1, 10**9), (2, 5)], [
+        {"_ranges": [[2, 4], [7, 10**9]]}]) == [[1, 1], [5, 6]]
+
+
+def test_batch_symbol_queries_and_preview(tmp_path):
+    from cppgraph.change_impact import _symbol_candidates, _match_symbols
+    from cppgraph.store import Store
+    _, db, _ = build(tmp_path)
+    with Store(db) as store:
+        paths = [r["path"] for r in store.files()]
+        statements = []
+        store.con.set_trace_callback(statements.append)
+        groups = _symbol_candidates(store, paths)
+        assert sum(bool(v) for v in groups.values()) >= 2
+        assert len(statements) == 2
+    result = _match_symbols([({"line": 1, "end_line": 10**9}, "nodes")],
+                            [(1, 500), (4, 10**9)])[0]
+    assert result["_ranges"] == [[1, 10**9]]
+    assert result["_count"] == 10**9
+    assert result["_changed_lines"] == list(range(1, 257))
+
+
+def test_mcp_missing_project_marks_error(tmp_path):
+    from cppgraph.mcp_server import _handle, ProjectHub
+    response = _handle(ProjectHub(), {"id": 1, "method": "tools/call", "params": {
+        "name": "cppgraph_change_impact",
+        "arguments": {"projectPath": str(tmp_path / "missing"), "diff": "change.json"}}})
+    assert response["result"]["isError"] is True
+
+
+def test_innermost_equal_and_crossing_spans():
+    from cppgraph.change_impact import _match_symbols
+    spans = [(1, 7), (1, 5), (1, 5), (4, 8), (4, 9), (10, 12)]
+    rows = [({"id": i, "line": a, "end_line": b}, "nodes")
+            for i, (a, b) in enumerate(spans)]
+    matched = _match_symbols(rows, [(1, 12)])
+    assert [m["_innermost"] for m in matched] == [False, True, True, True, False, True]

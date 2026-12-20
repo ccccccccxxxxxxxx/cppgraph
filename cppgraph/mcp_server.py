@@ -406,7 +406,7 @@ def _bound_change_impact_json(text: str, budget: int) -> str:
         ],
         "warnings": data.get("warnings", []),
     }
-    candidates = [brief]
+    candidates = [brief.copy()]
     if brief.get("warnings"):
         brief["warnings"] = brief["warnings"][:10]
         brief["omitted"] = "impact details and some warnings omitted because of max_chars"
@@ -422,6 +422,7 @@ def _bound_change_impact_json(text: str, budget: int) -> str:
     candidates.append({"schema_version": data.get("schema_version"), "truncated": True,
                        "hint": "max_chars too small; raise it or use CLI --format json --output."})
     for candidate in candidates:
+        candidate["incomplete_units"] = data.get("incomplete_units", 0)
         compact = json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))
         if len(compact) <= budget:
             return compact
@@ -436,10 +437,7 @@ def call_tool(q: Query, name: str, args: dict[str, Any]) -> str:
     text = _dispatch(q, name, args, opts)
     budget = args.get("max_chars", 12000)
     if name == "cppgraph_change_impact":
-        try:
-            return _bound_change_impact_json(text, int(budget))
-        except (ValueError, TypeError):
-            return bounded(text, int(budget))
+        return _bound_change_impact_json(text, int(budget))
     return bounded(text, budget)
 
 
@@ -531,7 +529,7 @@ def _dispatch(q, name, args, opts):
 
         diff = str(args.get("diff", "")).strip()
         if not diff:
-            return "cppgraph_change_impact needs a non-empty 'diff' JSON report path."
+            raise ValueError("cppgraph_change_impact needs a non-empty diff JSON report path.")
         report_path = diff if os.path.isabs(diff) else os.path.join(q.project or os.getcwd(), diff)
         try:
             report = load_diff_report(report_path)
@@ -685,6 +683,9 @@ def _handle(q: Query, msg: dict[str, Any]) -> dict[str, Any] | None:
                         try:
                             call_q = q.resolve(arguments.get("projectPath"))
                         except ValueError as exc:
+                            from .store import IndexVersionError
+                            if name == "cppgraph_change_impact" or isinstance(exc, IndexVersionError):
+                                raise
                             text = str(exc)
                             return {
                                 "jsonrpc": "2.0",
@@ -696,7 +697,9 @@ def _handle(q: Query, msg: dict[str, Any]) -> dict[str, Any] | None:
                             }
                     text = call_tool(call_q, str(name), arguments)
                     incomplete = int(call_q.store.meta_get("incomplete_units") or 0)
-                if incomplete and name.removeprefix("cppgraph_") not in OPTIONS and "Scope: indexed" not in text:
+                if (incomplete and name != "cppgraph_change_impact"
+                        and name.removeprefix("cppgraph_") not in OPTIONS
+                        and "Scope: indexed" not in text):
                     text += (
                         f"\nWarning: index has {incomplete} partial or failed translation unit(s). "
                         "Results may be incomplete or stale. See cppgraph_status."

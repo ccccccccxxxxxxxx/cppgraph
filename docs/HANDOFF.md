@@ -1,6 +1,8 @@
 # 新会话从这里开始
 
-**当前分支 `feat/references`：cppgraph 0.5.3，提取器版本 22。** 本分支移除 `full` 变量数据流（`cppgraph dataflow`），新增基于 AST 引用的 `cppgraph references` / `cppgraph_references`；另有按需 Clang AST 查询 `cppgraph ast` / `cppgraph_ast`（`ast_query.py`）、声明/原型 `cppgraph declarations`、类型定义 `cppgraph type-definition` 与类型层次 `cppgraph type-hierarchy`；`standard` 保留间接调用候选所需的 pointer-only flow。0.5.3 的优化记录见 [0.5.3 验证](VALIDATION-0.5.3.md)。先看用户当前请求，再决定需要阅读的文件。
+**当前分支 `feat/references`：cppgraph 0.5.3，提取器版本 23。** 本分支移除 `full` 变量数据流（`cppgraph dataflow`），新增基于 AST 引用的 `cppgraph references` / `cppgraph_references`；另有按需 Clang AST 查询 `cppgraph ast` / `cppgraph_ast`（`ast_query.py`）、声明/原型 `cppgraph declarations`、类型定义 `cppgraph type-definition` 与类型层次 `cppgraph type-hierarchy`；`standard` 仅保留间接调用点和证据，因准确率不足已移除 `callable_flow`。数据库不做跨版本兼容，旧索引须重新运行 `cppgraph index`，命名目标重新指定构建参数。0.5.3 的优化记录见 [0.5.3 验证](VALIDATION-0.5.3.md)。先看用户当前请求，再决定需要阅读的文件。
+
+提取版本 23 全量回归使用 Python 3.15.2，PATH 包含 Arm GNU、CMake 和 Ninja，执行 `python -m pytest -q --tb=short -rs` 并指定独立临时目录，198 passed，0 skipped，48.36 秒。覆盖首次中断恢复、旧库重建回滚、MCP 小预算 JSON、批量符号映射与诊断筛选。局部性能数据见 [基准](BENCHMARKS.md)。
 
 ## 恢复现场
 

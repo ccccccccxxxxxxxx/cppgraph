@@ -960,9 +960,6 @@ class Query(Reports):
         raw = (symbol or "").strip()
         if not raw:
             return "references needs a symbol name."
-        if not self.store._has_table("symbol_refs"):
-            return ("This index has no reference data. Run `cppgraph index` to rebuild "
-                    "it with references.")
         nodes, err = self._resolve(raw)
         targets: list[str] = []
         label = raw
@@ -1105,34 +1102,30 @@ class Query(Reports):
             indexed = stats["success"] + stats["partial"]
             if selected:
                 lines.append(f"  Source coverage (selected TUs): {indexed}/{selected} ({indexed/selected:.1%})")
-                lines.append(f"  Clean parse rate: {stats['success']}/{selected} ({stats['success']/selected:.1%})")
-            if self.store._has_table("diagnostics"):
-                has_origin = self.store._has_column("diagnostics", "origin")
-                diagnostic_where = "" if not has_origin else " WHERE origin!='toolchain'"
-                counts = self.store.con.execute(
-                    "SELECT severity,count(*) FROM diagnostics" + diagnostic_where +
-                    " GROUP BY severity"
+                lines.append(f"  Project parse success rate: {stats['success']}/{selected} ({stats['success']/selected:.1%})")
+            diagnostic_where = " WHERE origin!='toolchain'"
+            counts = self.store.con.execute(
+                "SELECT severity,count(*) FROM diagnostics" + diagnostic_where +
+                " GROUP BY severity"
+            )
+            label = "Project diagnostics"
+            lines.append(f"  {label}: " + (", ".join(f"{k}={v}" for k,v in counts) or "none"))
+            error_where = "WHERE severity IN ('error','fatal')"
+            error_where += " AND origin!='toolchain'"
+            causes = self.store.con.execute(
+                f"SELECT {DIAGNOSTIC_KIND},count(*) FROM diagnostics " +
+                error_where + " GROUP BY 1 ORDER BY 1"
+            )
+            lines.append("  Error classes (heuristic): " + (", ".join(f"{k}={v}" for k,v in causes) or "none"))
+            toolchain_count, toolchain_tus = self.store.con.execute(
+                "SELECT count(*),count(distinct tu) FROM diagnostics WHERE origin='toolchain'"
+            ).fetchone()
+            if toolchain_count:
+                lines.append(
+                    f"  Toolchain diagnostics: {toolchain_count} in {toolchain_tus} TU(s) "
+                    "(warning; not project errors)"
                 )
-                label = "Project diagnostics" if has_origin else "Diagnostics"
-                lines.append(f"  {label}: " + (", ".join(f"{k}={v}" for k,v in counts) or "none"))
-                error_where = "WHERE severity IN ('error','fatal')"
-                if has_origin:
-                    error_where += " AND origin!='toolchain'"
-                causes = self.store.con.execute(
-                    f"SELECT {DIAGNOSTIC_KIND},count(*) FROM diagnostics " +
-                    error_where + " GROUP BY 1 ORDER BY 1"
-                )
-                lines.append("  Error classes (heuristic): " + (", ".join(f"{k}={v}" for k,v in causes) or "none"))
-                if has_origin:
-                    toolchain_count, toolchain_tus = self.store.con.execute(
-                        "SELECT count(*),count(distinct tu) FROM diagnostics WHERE origin='toolchain'"
-                    ).fetchone()
-                    if toolchain_count:
-                        lines.append(
-                            f"  Toolchain diagnostics: {toolchain_count} in {toolchain_tus} TU(s) "
-                            "(warning; not project errors)"
-                        )
-                        lines.append("    inspect: cppgraph diagnostics --origin toolchain")
+                lines.append("    inspect: cppgraph diagnostics --origin toolchain")
             absent = json.loads(self.store.meta_get("missing_sources") or "[]")
             if selected:
                 lines.append(f"  Missing selected TUs: {max(0, selected-indexed-stats['failed'])}")

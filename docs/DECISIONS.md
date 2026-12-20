@@ -42,11 +42,11 @@ Clang USR 优先标识符号，缺失时退回包含源码位置的标识。限�
 
 ## 07　诊断附加证据与循环边界用显式字段
 
-提取版本 13 把 libclang 诊断的 ranges、children/notes、fix-its、category、option 放入 `diagnostics.extras` JSON；旧库无该列仍可只读，下一次可写打开迁移。修复信息只展示、不应用。首次汇总用 `NOT INDEXED` 避开索引回表，并在新连接设置 `temp_store=MEMORY`；这是速度换内存，实测峰值 290.5 → 1299.7 MB，详见 [验证记录](VALIDATION-0.5.1.md)。循环/switch 后无法确定到达写时保留边界标记而不是静默显示确定的来源。简单、唯一的局部指针副本（`int *q=p`、`q=p`）传播到原 pointee；分支、多候选与字段实例不传播，仍按未知处理。
+提取版本 13 把 libclang 诊断的 ranges、children/notes、fix-its、category、option 放入 `diagnostics.extras` JSON。修复信息只展示、不应用。首次汇总用 `NOT INDEXED` 避开索引回表，并在新连接设置 `temp_store=MEMORY`；这是速度换内存，实测峰值 290.5 → 1299.7 MB，详见 [验证记录](VALIDATION-0.5.1.md)。循环/switch 后无法确定到达写时保留边界标记而不是静默显示确定的来源。简单、唯一的局部指针副本（`int *q=p`、`q=p`）传播到原 pointee；分支、多候选与字段实例不传播，仍按未知处理。
 
 ## 08　工具链诊断与项目诊断分开
 
-提取版本 14 给 `diagnostics` 增加 `origin`：来自系统头（`SourceLocation.is_in_system_header`）或编译器内建名（`__builtin*`，以及未声明但形如 `__*` 的内建名）的诊断归为 `toolchain`，其余为 `project`。libclang 解析固定追加 `-ferror-limit=0`，避免 20 条工具链错误截断后面的项目代码。工具链诊断保留原始 severity、位置和 extras，但不计入 TU 的 `errors`，因此只含工具链诊断的 TU 为 success。`status` 单独给出工具链诊断数量/TU 数及 `--origin toolchain` 提示；`diagnostics` 默认只显示 project，`--origin toolchain|all` 展开，`--group-by origin` 汇总。旧库缺列时只读兼容，下一次可写打开迁移为 project，并因提取版本变化重建。内建名启发式会保守漏判或把极少数保留名误归为工具链，原始诊断始终可查。见 [工具链诊断测试](../tests/test_toolchain_diagnostics.py)。
+提取版本 23 按 libclang 的系统头位置标记或明确的未知、未声明 `__builtin_*` 内建诊断识别工具链问题。普通双下划线标识符和诊断中任意出现的内建名称不足以降级项目错误。libclang 解析固定追加 `-ferror-limit=0`，避免 20 条工具链错误截断后面的项目代码。工具链诊断保留原始 severity、位置和 extras，但不计入 TU 的 `errors`，因此只含工具链诊断的 TU 为 success。`status` 单独给出工具链诊断数量/TU 数及 `--origin toolchain` 提示；`diagnostics` 默认只显示 project，`--origin toolchain|all` 展开，`--group-by origin` 汇总。隐藏数量沿用同一组筛选条件。见 [工具链诊断测试](../tests/test_toolchain_diagnostics.py)。
 
 ## 08　MCP 配置与项目绑定分离
 
@@ -55,3 +55,10 @@ Clang USR 优先标识符号，缺失时退回包含源码位置的标识。限�
 ## 09　变更差异与影响候选之间加确定性适配层
 
 CodeDiff 是独立 wheel，只负责比较和输出 schema v1 JSON。`cppgraph change-impact` 把 `changed_ranges.new` 映射到命中的最内层符号，再复用 Store/Query 的 family+bfs 得到 calls/registers/overrides 反向候选和 include 依赖。Skill 只负责流程、业务规则与最终解释；不能让 Agent 自己从 diff 文本猜行号到符号的映射。无法映射、未索引和删除项必须出现在 warnings/coverage_note 中。删除项旧索引支持先不在 v0.1 范围内。见 [change-impact 测试](../tests/test_change_impact.py)。
+
+
+## 索引版本与间接调用边界
+
+函数指针目标传播准确率不足，容易让 AI 将猜测的边当作修改影响。移除 `callable_flow` 及其存储，保留注册、未解析间接调用与引用证据。空结果不能排除运行时调用。
+
+SQLite 是专用缓存，不支持跨提取版本读写或数据迁移。版本缺失或不一致时查询报错，运行 `cppgraph index` 在事务内重建。命名目标需再次指定 `--target`、`--compile-db` 和原先的筛选、编码及可信驱动参数。提取版本与软件发布版本独立。历史验证记录仅适用于各自快照。

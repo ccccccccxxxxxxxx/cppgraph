@@ -95,11 +95,14 @@ def _build_inputs(args, cfg):
     target = args.build_target
     db_path = args.db or cfg.get("db_path") or None
     if target:
-        from .store import Store
+        from .store import IndexVersionError, Store
         inputs = {}
         if Path(db_path).is_file():
-            with Store(db_path) as previous:
-                inputs = json.loads(previous.meta_get("target_inputs") or "{}")
+            try:
+                with Store(db_path) as previous:
+                    inputs = json.loads(previous.meta_get("target_inputs") or "{}")
+            except IndexVersionError:
+                pass  # Re-supply named target inputs on a version change.
         compile_db = args.compile_db or inputs.get("compile_db")
         if not compile_db:
             raise ValueError("First index of a named target requires --compile-db")

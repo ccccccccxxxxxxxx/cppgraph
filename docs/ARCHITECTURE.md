@@ -25,7 +25,7 @@ TU 是按某套编译参数解析的翻译单元。一个头文件可能同时�
 | 执行和恢复 | [stream.py](../cppgraph/stream.py) 的 `scheduled`、`stream`、`restore` 和 [progress.py](../cppgraph/progress.py) | 进程资源、超时、检查点有效性、进度与日志 |
 | 语义提取 | [extract.py](../cppgraph/extract.py) 的 `parse_and_extract`、`_overridden_methods` | 符号 USR、引用、声明来源、原生 override、诊断、包含边 |
 | 间接调用与引用 | [call_details.py](../cppgraph/call_details.py)、[extract.py](../cppgraph/extract.py) | 调用对象、重载候选、参数与返回值；间接调用只作为 unresolved 记录，不做候选目标推断；引用索引记录语义引用位置 |
-| 存储与读取 | [store.py](../cppgraph/store.py) 的 `Store` | 建表、迁移、归属、删除、合并、聚合、遍历和只读访问 |
+| 存储与读取 | [store.py](../cppgraph/store.py) 的 `Store` | 建表、版本校验与重建、归属、删除、合并、聚合、遍历和只读访问 |
 | 查询与呈现 | [query.py](../cppgraph/query.py) 的 `Query`、[reports.py](../cppgraph/reports.py) 的 `Reports` | 歧义、证据路径、分页、预算、完整性提示 |
 | AST 按需查询 | [ast_query.py](../cppgraph/ast_query.py) 的 `ast_query` | 用编译库重新解析一个 TU，输出有深度/节点上限的 Clang cursor 树；只读、不改索引 |
 | 对外接口 | [cli.py](../cppgraph/cli.py)、[mcp_server.py](../cppgraph/mcp_server.py)、[report_options.py](../cppgraph/report_options.py) | CLI 参数、MCP schema、默认值和校验、共享查询逻辑 |
@@ -61,11 +61,11 @@ CLI 未显式选模式时优先沿用已有索引模式。直接调用 Python �
 | `uc_facts`、`uc_locations`、`uc_seek`、`meta.call_catalog` | 证据聚合、位置聚合、原始分页起点和计数缓存。`call_catalog` 是 meta 表中的键。改动后核对原始行数、分组权重与不同 TU 数 |
 | `symbol_refs`、`ref_targets` | 语义引用位置（Find All References），site 唯一、target/file 用 `text_ids`；`ref_targets.id` 也使用 text_ids 的整数 id（对外仍返回 USR 文本）。owners 为稠密 translation_units.id 的集合（不按 TU 重复 site）。 |
 
-主图通过一次事务对外发布。恢复日志独立提交，每个工作进程不直接写主图。中断时允许复用通过输入与文件状态校验的成功结果。`--force` 用于跳过恢复并重解析。失败 TU 可能保留上一次的图，查询需提示旧证据风险。索引模式迁移失败时检查回滚路径。
+数据库不做跨版本兼容。Store 校验提取版本，拒绝查询版本不符的索引。index 在同一写事务中重建旧库并写入新图。主图通过一次事务对外发布。恢复日志独立提交，每个工作进程不直接写主图。中断时允许复用通过输入与文件状态校验的成功结果。`--force` 用于跳过恢复并重解析。失败 TU 可能保留上一次的图，查询需提示旧证据风险。索引模式迁移失败时检查回滚路径。
 
 ## 从问题定位到代码
 
-- **查不到调用者**。先确认目标、模式、TU 状态和签名，再看 `Store.resolve`、`caller_targets`、`family`、`neighbors`、`bfs`。查不到间接边时检查 `Reports.indirect_relations` 和 `Query._pointer_targets`。
+- **查不到调用者**。先确认目标、模式、TU 状态和签名，再看 `Store.resolve`、`caller_targets`、`family`、`neighbors`、`bfs`。使用 `unresolved --category indirect` 检查调用位置。因准确率不足已移除 `callable_flow`，不推断函数指针的目标。
 - **影响范围异常**。符号影响从 `Query.impact` 开始，文件影响从 `Query.affected` 和 `Store.affected_files` 开始。后者依赖实际记录的包含关系，测试文件识别使用路径启发式。
 - **计数或分页异常**。从 `Reports.unresolved`、`page`、`Store.refresh_call_reports` 对照原表。筛选后的位置分组需要精确计算不同 TU 数。核对游标是否只消耗完整展示项。
 - **CLI 和 MCP 输出不同**。比较 `report_options.options`、`mcp_server._dispatch` 和 CLI 对应处理器。MCP 有默认字符预算和展示级别。`show` 对应 `cppgraph_node`，`tree` 对应 `cppgraph_call_tree`。

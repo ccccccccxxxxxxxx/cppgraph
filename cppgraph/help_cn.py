@@ -153,7 +153,7 @@ OPTIONS_CN = {
 GUIDES_CN = {
     "modes": """索引模式
   basic      提取符号、包含关系、调用图、继承和基础诊断。
-  standard   在 basic 基础上增加间接调用候选和 C++ 调用证据。新建 CLI 索引默认使用此模式。
+  standard   在 basic 基础上增加间接调用点和 C++ 调用证据。新建 CLI 索引默认使用此模式。
 
 用 cppgraph status 查看当前模式。已有索引沿用上一次的模式。
 切换模式会重建索引。如需保留多个模式，可用 --db 分别指定数据库。""",
@@ -167,7 +167,7 @@ GUIDES_CN = {
 --log 默认追加到工程下的 .cppgraph/index.log，也可用 --log FILE 指定文件。
 --quiet 只在终端显示摘要，可同时使用 --log。
 
-只查调用图可用 basic，需要函数指针候选时用 standard。
+只查调用图可用 basic，需要间接调用证据时用 standard。
 中断恢复请查看 cppgraph help recovery --cn。""",
     "recovery": """增量更新和断点恢复
   cppgraph index --log
@@ -222,7 +222,7 @@ COMMANDS = {
     "affected": "查找文件变更影响的测试及依赖项",
     "change-impact": "根据 CodeDiff JSON 的变更行映射到 cppgraph 符号并列出影响候选",
     "cycles": "检查循环包含关系，发现循环时退出码为 1",
-    "unresolved": "按类别检查未解析调用和间接调用候选",
+    "unresolved": "按类别检查未解析调用和间接调用点",
     "mcp": "管理用户级 MCP 客户端注册",
     "mcp reload": "重新注册用户级 MCP 配置",
     "mcp uninstall": "移除 cppgraph 的 MCP 注册",
@@ -238,7 +238,7 @@ TITLES = {
     "Progress and logs": "进度与日志", "Indexing": "索引设置", "Project and files": "工程与文件",
 }
 
-EVIDENCE_CN = "间接调用候选需要 standard 模式。候选是静态推断结果。"
+EVIDENCE_CN = "间接调用证据需要 standard 模式。仅报告调用点，不推断函数指针目标。"
 REFERENCES_CN = "列出已索引的语义引用位置（含 file:line 和上下文）。这不是变量数据流分析。"
 NOTES_CN = {
     "show": "重载可用带引号的限定签名或候选项中的 id:<USR> 精确选择。",

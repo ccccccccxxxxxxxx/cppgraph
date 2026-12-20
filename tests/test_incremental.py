@@ -195,7 +195,7 @@ def test_unreadable_compile_db_preserves_graph(project):
 
 def test_legacy_rebuild(project):
     with Store(project / "graph.db", create=True) as store:
-        store.con.execute("DELETE FROM meta WHERE key='unit_ownership'")
+        store.con.execute("DELETE FROM meta WHERE key='extraction_version'")
         store.con.execute("CREATE TABLE node_tu(node_id TEXT,tu TEXT)")
         store.commit()
     (project / "a.cpp").write_text("int newSymbol(){return 42;}\n")
@@ -253,3 +253,24 @@ def test_chained_changes_match_fresh_evidence(project):
     result = index(project)
     assert result["failed"] == 0 and result["partial"] == 0
     assert_fresh(project)
+
+
+def test_rebuild_rollback_and_unrelated_db(project):
+    import sqlite3
+    db = project / "graph.db"
+    with sqlite3.connect(db) as con:
+        con.execute("UPDATE meta SET value='21' WHERE key='extraction_version'")
+        count = con.execute("SELECT count(*) FROM nodes").fetchone()[0]
+    with Store(db, create=True, begin_index=True) as store:
+        assert not store.con.execute("SELECT 1 FROM nodes").fetchone()
+        store.con.rollback()
+    with sqlite3.connect(db) as con:
+        assert con.execute("SELECT count(*) FROM nodes").fetchone()[0] == count > 0
+        assert con.execute("SELECT value FROM meta WHERE key='extraction_version'").fetchone()[0] == "21"
+    other = project / "unrelated.db"
+    with sqlite3.connect(other) as con:
+        con.execute("CREATE TABLE customers(id INTEGER)")
+    with pytest.raises(ValueError, match="Not a cppgraph index"):
+        Store(other, create=True)
+    with sqlite3.connect(other) as con:
+        assert con.execute("SELECT name FROM sqlite_master").fetchall() == [("customers",)]

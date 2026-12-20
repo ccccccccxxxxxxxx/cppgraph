@@ -13,7 +13,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Sequence
 
 from . import __version__
 from .config import default_db_path
@@ -123,101 +123,94 @@ def _node_ref(node: dict[str, Any], project: str) -> dict[str, Any]:
     }
 
 
-def _merge_lines(lines: Iterable[int]) -> list[list[int]]:
-    ordered = sorted(set(lines))
-    if not ordered:
-        return []
-    out: list[list[int]] = []
-    start = previous = ordered[0]
-    for line in ordered[1:]:
-        if line == previous + 1:
-            previous = line
-            continue
-        out.append([start, previous])
-        start = previous = line
-    out.append([start, previous])
+def _merge_ranges(ranges):
+    out = []
+    for start, end in sorted(ranges):
+        if out and start <= out[-1][1] + 1:
+            out[-1][1] = max(out[-1][1], end)
+        else:
+            out.append([start, end])
     return out
 
 
-def _match_symbols(store: Any, abs_file: str, ranges: Sequence[tuple[int, int]]) -> list[dict[str, Any]]:
-    """Return indexed declarations/definitions overlapping changed new-side ranges.
+def _symbol_candidates(store, paths):
+    """Read primary locations and header declarations once per diff."""
+    grouped = {path: [] for path in paths}
+    if not grouped:
+        return grouped
+    # A JSON array keeps one bind parameter even for very large diffs.
+    params = (json.dumps(list(grouped)),)
+    for row in store.con.execute(
+            "SELECT * FROM nodes WHERE file IN (SELECT value FROM json_each(?))", params):
+        if row["kind"] in SYMBOL_KINDS:
+            grouped[row["file"]].append((dict(row), "nodes"))
+    for row in store.con.execute(
+            "SELECT n.*, v.payload FROM node_variants v JOIN nodes n ON n.id=v.node_id "
+            "WHERE json_extract(v.payload,'$.file') IN (SELECT value FROM json_each(?))", params):
+        node = dict(row)
+        record = json.loads(node.pop("payload"))
+        if record.get("kind") in SYMBOL_KINDS:
+            node.update({k: record[k] for k in node if k != "id" and k in record})
+            grouped[node["file"]].append((node, "variant"))
+    return grouped
 
-    `nodes` keeps the primary definition location.  Header declarations live
-    in `node_variants` under the same node id, so both sources are needed for
-    a changed C/C++ prototype to resolve to its symbol and callers.
-    """
-    if not ranges:
-        return []
-    kinds = ",".join("?" for _ in SYMBOL_KINDS)
-    candidates: list[dict[str, Any]] = []
-    for row in store._rows(
-        f"SELECT * FROM nodes WHERE file=? AND kind IN ({kinds})",
-        (abs_file, *SYMBOL_KINDS),
-    ):
-        candidates.append((dict(row), "nodes"))
 
-    # JSON1 is compiled into the SQLite builds shipped with supported Python.
-    # Variant payloads carry their own file/line/end_line/is_def/signature.
-    try:
-        variants = store._rows(
-            "SELECT node_id, payload FROM node_variants "
-            "WHERE json_extract(payload, '$.file')=?",
-            (abs_file,),
-        )
-    except Exception:
-        variants = []
-    for row in variants:
-        try:
-            record = json.loads(row["payload"])
-        except Exception:
-            continue
-        if not isinstance(record, dict) or record.get("kind") not in SYMBOL_KINDS:
-            continue
-        base = store.get_node(str(row["node_id"]))
-        if base is None:
-            continue
-        node = dict(base)
-        for key in ("kind", "name", "qualified", "file", "line", "end_line", "sig", "is_def"):
-            if key in record:
-                node[key] = record[key]
-        candidates.append((node, "variant"))
-
+def _match_symbols(candidates, ranges):
+    ranges = _merge_ranges(ranges)
     matched: list[dict[str, Any]] = []
     seen: set[tuple[Any, ...]] = set()
-    for node, origin in candidates:
+    for candidate, origin in candidates:
+        node = candidate.copy()
         key = (node.get("id"), node.get("file"), int(node.get("line") or 0),
                int(node.get("end_line") or 0), int(node.get("is_def") or 0))
         if key in seen:
             continue
         seen.add(key)
-        lines: set[int] = set()
+        overlaps = []
         for start, end in ranges:
-            lo, hi = max(start, int(node["line"])), min(end, int(node["end_line"]))
+            lo, hi = max(start, node["line"]), min(end, node["end_line"])
             if lo <= hi:
-                lines.update(range(lo, hi + 1))
-        if not lines:
+                overlaps.append([lo, hi])
+        if not overlaps:
             continue
-        node["_changed_lines"] = sorted(lines)
+        node["_ranges"] = overlaps
+        node["_count"] = sum(b - a + 1 for a, b in overlaps)
+        preview = []
+        for a, b in overlaps:
+            preview.extend(range(a, min(b + 1, a + 256 - len(preview))))
+            if len(preview) == 256:
+                break
+        node["_changed_lines"] = preview
         node["_origin"] = origin
         matched.append(node)
+    # Later starts and shorter spans with the same start come first.
+    # Equal spans (e.g. overloads on one line) must not enclose each other.
+    spans = {(node["line"], node["end_line"]) for node in matched}
+    inner = set()
+    min_end = None
+    for start, end in sorted(spans, key=lambda pair: (-pair[0], pair[1])):
+        if min_end is None or end < min_end:
+            inner.add((start, end))
+            min_end = end
     for node in matched:
-        node["_innermost"] = not any(
-            other is not node
-            and int(other["line"]) >= int(node["line"])
-            and int(other["end_line"]) <= int(node["end_line"])
-            and (int(other["line"]) > int(node["line"]) or int(other["end_line"]) < int(node["end_line"]))
-            for other in matched
-        )
+        node["_innermost"] = (node["line"], node["end_line"]) in inner
     return matched
 
 def _unmapped_ranges(ranges: Sequence[tuple[int, int]], matched: Sequence[dict[str, Any]]) -> list[list[int]]:
-    covered: set[int] = set()
-    for node in matched:
-        covered.update(int(x) for x in node["_changed_lines"])
-    missing: list[int] = []
-    for start, end in ranges:
-        missing.extend(line for line in range(start, end + 1) if line not in covered)
-    return _merge_lines(missing)
+    covered = iter(_merge_ranges(pair for node in matched for pair in node["_ranges"]))
+    current = next(covered, None)
+    missing = []
+    for start, end in _merge_ranges(ranges):
+        while current and current[0] <= end:
+            if current[0] > start:
+                missing.append([start, current[0] - 1])
+            start = max(start, current[1] + 1)
+            if current[1] > end:
+                break
+            current = next(covered, None)
+        if start <= end:
+            missing.append([start, end])
+    return missing
 
 
 def _impact_for(query: Query, node_id: str, depth: int, limit: int) -> dict[str, Any]:
@@ -326,6 +319,7 @@ def analyze_change_report(
         direct_count = 0
         indexed_for_includes: list[str] = []
 
+        prepared = []
         for record in records:
             if not isinstance(record, dict):
                 raise ChangeImpactError("each entry in 'files' must be an object")
@@ -340,6 +334,12 @@ def analyze_change_report(
             abs_file = os.path.abspath(os.path.join(project_path, *path_obj.parts))
             index_path = store.indexed_path(abs_file)
             indexed = store.file_row(index_path) is not None
+            prepared.append((record, rel, status, index_path, indexed))
+
+        candidates = _symbol_candidates(store, (
+            path for _, _, status, path, indexed in prepared
+            if indexed and status in ("added", "modified")))
+        for record, rel, status, index_path, indexed in prepared:
             new_ranges, old_ranges = _changed_ranges(record)
 
             entry: dict[str, Any] = {
@@ -399,7 +399,7 @@ def analyze_change_report(
                         f"no new-side changed lines in {rel}; symbols were guessed from hunk context"
                     )
 
-            matched = _match_symbols(store, index_path, ranges_for_mapping)
+            matched = _match_symbols(candidates[index_path], ranges_for_mapping)
             if not matched:
                 if ranges_for_mapping:
                     warnings.append(f"no indexed symbol covers changed lines in {rel}")
@@ -421,7 +421,9 @@ def analyze_change_report(
                     "role": "direct" if innermost else "enclosing",
                     "basis": basis,
                     "changed_lines": [int(x) for x in node["_changed_lines"]],
-                    "changed_line_ranges": _merge_lines(node["_changed_lines"]),
+                    "changed_line_ranges": node["_ranges"],
+                    "changed_line_count": node["_count"],
+                    "changed_lines_truncated": node["_count"] > len(node["_changed_lines"]),
                 }
                 all_symbols.append(symbol_entry)
                 if innermost:
@@ -499,6 +501,7 @@ def analyze_change_report(
                 "summary": report.get("summary", {}),
             },
             "depth": depth,
+            "incomplete_units": int(store.meta_get("incomplete_units") or 0),
             "coverage_note": query._coverage_note(),
             "files": file_entry,
             "symbols": all_symbols,
@@ -521,7 +524,7 @@ def render_text(result: dict[str, Any]) -> str:
     for symbol in direct:
         lines.append(f"  - {symbol['qualified']} [{symbol['kind']}]  "
                      f"{symbol['file']}:{symbol['line']}-{symbol['end_line']}  "
-                     f"(changed lines: {', '.join(str(x) for x in symbol['changed_lines'])}, "
+                     f"(changed lines: {', '.join(str(a) if a == b else f'{a}-{b}' for a, b in symbol['changed_line_ranges'])}, "
                      f"basis: {symbol['basis']})")
         impact = symbol.get("impact")
         if not impact:
