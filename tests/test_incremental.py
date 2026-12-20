@@ -42,9 +42,11 @@ def snapshot(path):
         assert not store.con.execute("PRAGMA foreign_key_check").fetchall()
         out = {
             table: sorted(tuple(r) for r in store.con.execute(f"SELECT * FROM {table}"))
-            for table in ("nodes", "nodes_fts", "edges", "includes", "unresolved_calls",
-                          "ref_targets")
+            for table in ("nodes", "nodes_fts", "edges", "includes", "unresolved_calls")
         }
+        out["ref_targets"] = sorted(tuple(r) for r in store.con.execute(
+            "SELECT k.value,t.name,t.qualified,t.kind FROM ref_targets t "
+            "JOIN text_ids k ON k.id=t.id"))
         # symbol_refs stores integer target/file ids and dense owner ids. Expand
         # them back to text for the snapshot and compare owner path sets.
         units = {int(r[0]): r[1] for r in store.con.execute(

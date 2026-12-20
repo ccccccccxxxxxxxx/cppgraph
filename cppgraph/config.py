@@ -7,7 +7,7 @@ from pathlib import Path
 
 APP_DIR = ".cppgraph"
 DB_NAME = "graph.db"
-EXTRACTION_VERSION = 20
+EXTRACTION_VERSION = 21
 DEFAULT_BUDGET = 8 << 30
 
 # Directory names that are tool output, dependencies or caches.  These are

@@ -48,11 +48,10 @@ CREATE TABLE IF NOT EXISTS edges_by_id(
   col        INTEGER NOT NULL DEFAULT 0,
   confidence REAL NOT NULL DEFAULT 1.0,
   tu_id      INTEGER NOT NULL,
-  UNIQUE(src_id, dst_id, kind_id, file_id, line, tu_id)
-);
+  PRIMARY KEY(src_id, dst_id, kind_id, file_id, line, tu_id)
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS ix_edges_dst ON edges_by_id(dst_id, kind_id);
 CREATE INDEX IF NOT EXISTS ix_edges_src ON edges_by_id(src_id, kind_id);
-CREATE INDEX IF NOT EXISTS ix_edges_kind ON edges_by_id(kind_id);
 CREATE INDEX IF NOT EXISTS ix_edges_tu ON edges_by_id(tu_id);
 
 CREATE VIEW IF NOT EXISTS edges AS
@@ -65,16 +64,19 @@ JOIN text_ids k ON k.id=e.kind_id
 JOIN text_ids f ON f.id=e.file_id
 JOIN text_ids u ON u.id=e.tu_id;
 
-CREATE TABLE IF NOT EXISTS includes(
-  src_file TEXT NOT NULL,
-  dst_file TEXT NOT NULL,
-  line     INTEGER NOT NULL DEFAULT 0,
-  tu       TEXT NOT NULL,
-  UNIQUE(src_file, dst_file, line, tu)
-);
-CREATE INDEX IF NOT EXISTS ix_includes_src ON includes(src_file);
-CREATE INDEX IF NOT EXISTS ix_includes_dst ON includes(dst_file);
-CREATE INDEX IF NOT EXISTS ix_includes_tu ON includes(tu);
+CREATE TABLE IF NOT EXISTS includes_by_id(
+  src_id INTEGER NOT NULL, dst_id INTEGER NOT NULL,
+  line INTEGER NOT NULL DEFAULT 0, tu_id INTEGER NOT NULL,
+  PRIMARY KEY(src_id, dst_id, line, tu_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ix_includes_dst ON includes_by_id(dst_id);
+CREATE INDEX IF NOT EXISTS ix_includes_tu ON includes_by_id(tu_id);
+CREATE VIEW IF NOT EXISTS includes AS
+SELECT s.value AS src_file, d.value AS dst_file, i.line AS line, t.value AS tu
+FROM includes_by_id i
+JOIN text_ids s ON s.id=i.src_id
+JOIN text_ids d ON d.id=i.dst_id
+JOIN text_ids t ON t.id=i.tu_id;
 
 CREATE TABLE IF NOT EXISTS unresolved_calls_by_id(
   src_id         INTEGER NOT NULL,
@@ -155,7 +157,7 @@ JOIN text_ids dn ON dn.id=c.dst_name_id;
 -- comma-separated list of translation_units.id values (one per TU). The primary
 -- key is also the lookup/order index used by references queries.
 CREATE TABLE IF NOT EXISTS ref_targets(
-  id        TEXT PRIMARY KEY,
+  id        INTEGER PRIMARY KEY,
   name      TEXT NOT NULL,
   qualified TEXT NOT NULL DEFAULT '',
   kind      TEXT NOT NULL DEFAULT ''
@@ -324,6 +326,20 @@ class Store:
                     "DROP TABLE IF EXISTS node_owners;"
                     "DROP TABLE IF EXISTS node_variants;"
                 )
+            # v21: edges_by_id becomes WITHOUT ROWID; includes becomes id-based
+            # with a text view; ref_targets' USR key becomes a text_ids integer.
+            edge_sql = self.con.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='edges_by_id'").fetchone()
+            if edge_sql and "WITHOUT ROWID" not in str(edge_sql[0]).upper():
+                self.con.execute("DROP TABLE edges_by_id")
+            inc_type = self.con.execute(
+                "SELECT type FROM sqlite_master WHERE name='includes'").fetchone()
+            if inc_type and inc_type[0] == "table":
+                self.con.execute("DROP TABLE includes")
+            rt_cols = [r for r in self.con.execute("PRAGMA table_info(ref_targets)")]
+            rt_id = next((r for r in rt_cols if r[1] == "id"), None)
+            if rt_id and str(rt_id[2]).upper() == "TEXT":
+                self.con.execute("DROP TABLE ref_targets")
             self.con.executescript(SCHEMA)
             self.con.execute("PRAGMA foreign_keys=ON")
             # The variable dataflow feature was removed in favour of references.
@@ -388,7 +404,7 @@ class Store:
         """Only for an empty graph inside a transaction. Rollback restores DDL."""
         self._require_write()
         indexes = []
-        for table in ("edges_by_id", "includes", "unresolved_calls_by_id", "symbol_refs"):
+        for table in ("edges_by_id", "includes_by_id", "unresolved_calls_by_id", "symbol_refs"):
             for name, sql in self.con.execute(
                 "SELECT name,sql FROM sqlite_master WHERE type='index' AND tbl_name=? "
                 "AND sql IS NOT NULL", (table,)
@@ -573,12 +589,12 @@ class Store:
         self._require_write()
         with self._lock:
             self.con.executemany(
-                "INSERT OR IGNORE INTO includes(src_file,dst_file,line,tu) VALUES(?,?,?,?)",
+                "INSERT OR IGNORE INTO includes_by_id(src_id,dst_id,line,tu_id) VALUES(?,?,?,?)",
                 ((
-                    rec["src_file"],
-                    rec["dst_file"],
+                    self._text_id(rec["src_file"]),
+                    self._text_id(rec["dst_file"]),
                     _clamp_int(rec.get("line")),
-                    rec.get("tu", ""),
+                    self._text_id(rec.get("tu", "")),
                 ) for rec in records),
             )
 
@@ -769,7 +785,7 @@ class Store:
                             "UPDATE callable_flows_by_id SET owners=? WHERE id=?", updates)
             self._ref_unit_ids.pop(tu, None)
             self.con.execute("DELETE FROM edges_by_id WHERE tu_id=?", (tu_key,))
-            self.con.execute("DELETE FROM includes WHERE tu=?", (tu,))
+            self.con.execute("DELETE FROM includes_by_id WHERE tu_id=?", (tu_key,))
             if not keep_calls:
                 if self.meta_get("call_reports"):
                     self.con.execute("INSERT OR IGNORE INTO changed_calls SELECT file FROM unresolved_calls WHERE tu=?", (tu,))
@@ -989,7 +1005,8 @@ class Store:
             if self._pending_ref_targets:
                 self.con.executemany(
                     "INSERT OR IGNORE INTO ref_targets(id,name,qualified,kind) VALUES(?,?,?,?)",
-                    list(self._pending_ref_targets.values()))
+                    ((self._text_id(t[0]), t[1], t[2], t[3])
+                     for t in self._pending_ref_targets.values()))
             if self._pending_refs:
                 records = []
                 for (target, file, line, col), mask in self._pending_refs.items():
@@ -1015,16 +1032,21 @@ class Store:
             return []
         if raw.startswith("id:"):
             raw = raw[3:]
+            hit = self.con.execute("SELECT id FROM text_ids WHERE value=?", (raw,)).fetchone()
+            if hit is None:
+                return []
             return [dict(r) for r in self._rows(
-                "SELECT t.*, (SELECT count(*) FROM symbol_refs r JOIN text_ids k "
-                "ON k.id=r.target_id WHERE k.value=t.id) AS refs "
-                "FROM ref_targets t WHERE t.id=?", (raw,))]
+                "SELECT k.value AS id, t.name, t.qualified, t.kind, "
+                "(SELECT count(*) FROM symbol_refs r WHERE r.target_id=t.id) AS refs, "
+                "t.id AS target_id FROM ref_targets t JOIN text_ids k ON k.id=t.id "
+                "WHERE t.id=?", (int(hit[0]),))]
         name = raw.split("::")[-1]
         return [dict(r) for r in self._rows(
-            "SELECT t.*, (SELECT count(*) FROM symbol_refs r JOIN text_ids k "
-            "ON k.id=r.target_id WHERE k.value=t.id) AS refs "
-            "FROM ref_targets t WHERE t.name=? OR t.qualified=? OR t.qualified LIKE ? "
-            "ORDER BY (t.qualified=?) DESC, refs DESC, t.qualified, t.id LIMIT ?",
+            "SELECT k.value AS id, t.name, t.qualified, t.kind, "
+            "(SELECT count(*) FROM symbol_refs r WHERE r.target_id=t.id) AS refs, "
+            "t.id AS target_id FROM ref_targets t JOIN text_ids k ON k.id=t.id "
+            "WHERE t.name=? OR t.qualified=? OR t.qualified LIKE ? "
+            "ORDER BY (t.qualified=?) DESC, refs DESC, t.qualified, k.value LIMIT ?",
             (name, raw, "%::" + raw, raw, int(limit)))]
 
     def symbol_refs_count(self, targets) -> int:
@@ -1059,7 +1081,7 @@ class Store:
     def reset_legacy_graph(self) -> None:
         self._path_spellings = None
         # Legacy node_tu omitted shared declarations and cannot be backfilled.
-        for table in ("edges_by_id", "includes", "callable_flows_by_id", "unresolved_calls_by_id",
+        for table in ("edges_by_id", "includes_by_id", "callable_flows_by_id", "unresolved_calls_by_id",
                       "symbol_refs", "ref_targets", "translation_units", "node_variants",
                       "nodes", "files", "text_ids"):
             self.con.execute(f"DELETE FROM {table}")
@@ -1075,8 +1097,7 @@ class Store:
             self.con.execute("DELETE FROM callable_flows_by_id WHERE owners=''")
             self.con.execute(
                 "DELETE FROM ref_targets WHERE NOT EXISTS "
-                "(SELECT 1 FROM symbol_refs r JOIN text_ids k ON k.id=r.target_id "
-                " WHERE k.value=ref_targets.id)"
+                "(SELECT 1 FROM symbol_refs r WHERE r.target_id=ref_targets.id)"
             )
             # Recompute affected USRs from their surviving declarations and
             # definitions in the same order as a fresh, path-sorted index.

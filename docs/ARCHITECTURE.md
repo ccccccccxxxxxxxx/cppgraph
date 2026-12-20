@@ -47,10 +47,10 @@ CLI 未显式选模式时优先沿用已有索引模式。直接调用 Python �
 |---|---|
 | `meta`、`files`、`translation_units`、`diagnostics`、`missing_headers` | 索引版本、构建输入、文件变化、TU 状态与缺失依赖。成功、部分成功、失败和缺失输入分别统计 |
 | `node_variants`、`nodes` | 按 TU 保存符号变体归属（包括同一 USR 的声明和定义记录），`owners` 文本列保存稠密 translation_units.id 集合；合并为可查询节点，更新某个 TU 时保留其他 TU 仍持有的定义或声明 |
-| `edges`、`includes` | `edges_by_id` 用 `text_ids` 整数 ID 存源/目标/类别/文件/TU，同名 `edges` 视图供文本查询；`includes` 仍存文本路径。反向包含遍历保持同一 TU，避免把互斥的宏配置拼在一起 |
+| `edges`、`includes` | `edges_by_id` 用 `text_ids` 整数 ID 存源/目标/类别/文件/TU，WITHOUT ROWID，同名 `edges` 视图供文本查询；`includes_by_id` 同样整数化并有同名文本 `includes` 视图。反向包含遍历保持同一 TU，避免把互斥的宏配置拼在一起 |
 | `unresolved_calls` | `unresolved_calls_by_id` 用 `text_ids` 存 src/ref_name/file/tu/category/declaration，同名视图暴露文本列；保留源码位置、原因和候选相关信息 |
 | `uc_facts`、`uc_locations`、`uc_seek`、`meta.call_catalog` | 证据聚合、位置聚合、原始分页起点和计数缓存。`call_catalog` 是 meta 表中的键。改动后核对原始行数、分组权重与不同 TU 数 |
-| `symbol_refs`、`ref_targets` | 语义引用位置（Find All References），site 唯一、target/file 用 `text_ids`；owners 为稠密 translation_units.id 的集合（不按 TU 重复 site）。`callable_flows_by_id`（同名视图为文本 `callable_flows`）带 owners 列，保存 standard 的间接调用候选证据 |
+| `symbol_refs`、`ref_targets` | 语义引用位置（Find All References），site 唯一、target/file 用 `text_ids`；`ref_targets.id` 也使用 text_ids 的整数 id（对外仍返回 USR 文本）。owners 为稠密 translation_units.id 的集合（不按 TU 重复 site）。`callable_flows_by_id`（同名视图为文本 `callable_flows`）带 owners 列，保存 standard 的间接调用候选证据 |
 
 主图通过一次事务对外发布。恢复日志独立提交，每个工作进程不直接写主图。中断时允许复用通过输入与文件状态校验的成功结果。`--force` 用于跳过恢复并重解析。失败 TU 可能保留上一次的图，查询需提示旧证据风险。索引模式迁移失败时检查回滚路径。
 

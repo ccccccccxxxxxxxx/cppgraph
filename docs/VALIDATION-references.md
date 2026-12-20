@@ -1,6 +1,18 @@
 # feat/references 全量验证（2026-12-20）
 
-## 最新：第四轮 callable_flows 字典化与 owner 集合内联（提取版本 20）
+## 最新：第五轮 ref_targets / edges / includes 结构压缩（提取版本 21）
+
+- ref_targets.id 从 USR 文本改为 text_ids 整数主键（与 symbol_refs.target_id 同一个 id）；find_ref_targets 对外仍返回 id=USR 文本，CLI 的 id:<USR> 参数保持可用。ref_targets 从 80.9 MiB → 19.7 MiB。
+- edges_by_id 改为 PRIMARY KEY(...) WITHOUT ROWID，并删除无查询依赖的 ix_edges_kind（kind 只有 11 种值）；现在只有 ix_edges_src/dst/tu 三个索引。注意：SQLite 会把 PK 列复制到二级索引，三个索引从 24.4/24.2/21.8 MiB 增到各 41.7 MiB；因此 edges 总占用只从 197.4 → 179.7 MiB（−17.7），空间收益主要来自删除 ix_edges_kind。insert_edges 10.9→9.8 s，查询未退化。
+- includes 改为 includes_by_id（src_id/dst_id/line/tu_id，PRIMARY KEY WITHOUT ROWID），同名 includes 视图暴露 src_file/dst_file/tu 文本；删除可由 PK 前缀覆盖的 ix_includes_src。includes 53.3 → 2.5 MiB。
+- 数据一致：edges 1,897,328、includes 48,036、ref_targets 250,821 与 v20 相同；742 TU 逐 TU 计数与基线一致；quick_check ok、foreign_key_check 0、freelist 0。
+- 文件：1,246,765,056 B → **1,111,175,168 B**（−135,589,888 B，**−10.9%**；对比 0.5.3 基线 −80.1%；pages 271,283）。
+- 全流程：654.83 s → **650.23 s**（−0.7%；相对 0.5.3 +13.5%）。peak_bytes 2.74 GB（v20 2.68 GB）。
+- Store 时间总和 167.4 → 164.6 s；insert_edges 10.9→9.8、insert_includes 0.6→0.2、stats 1.3→1.1、commit 7.3→6.6。
+- 25/25 查询正常，mean 0.020 s / max 0.157 s（v20 0.030/0.166）。
+- 全量回归 **179 passed in 43.29 s**；v20 DB 副本打开验证了 v21 迁移会 drop 旧 edges_by_id/includes/ref_targets 并按新结构重建（提取器版本 20→21，需重建）。
+
+## 第四轮 callable_flows 字典化与 owner 集合内联（提取版本 20）
 
 - callable_flows 改成 callable_flows_by_id：dst/src/kind/file/src_name/dst_name 全部改走 text_ids；同名视图 callable_flows 保留原文本列和查询接口。
 - 删除 callable_owners 和 node_owners 两张 owner 映射表；callable_flows_by_id 和 node_variants 各加 owners TEXT 列（逗号分隔、稠密 translation_units.id）。add 时以 instr 去重追加；gc 清理 owners='' 的孤儿；reports 的 owner 查询改为读 node_variants.owners。
