@@ -1,23 +1,26 @@
 # feat/references 全量验证（2026-12-20）
 
-## 最新：第三轮字典化（提取版本 19）
+## 最新：第三轮字典化 + 内存峰值修复（提取版本 19）
 
-在 v18 的 6.10 GB / 734.83 s 基础上，把 edges、unresolved_calls、symbol_refs 的大文本列改为 text_ids 整数 ID：新增 text_ids(id,value)，用 edges_by_id / unresolved_calls_by_id 存 ID 列，并用同名视图 edges / unresolved_calls 给现有查询提供原来的文本列；symbol_refs 的 target/file 也改成 text_ids ID。owner 列表改用 text_ids 的 TU path id。EXTRACTION_VERSION=19。
+在 v18 的 6.10 GB / 734.83 s 基础上，把 edges、unresolved_calls、symbol_refs 的大文本列改为 text_ids 整数 ID：新增 text_ids(id,value)，用 edges_by_id / unresolved_calls_by_id 存 ID 列，并用同名视图 edges / unresolved_calls 给现有查询提供原来的文本列；symbol_refs 的 target/file 也改成 text_ids ID。owner 列表使用稠密的 translation_units.id（1..742），不跟 text_ids 的大编号混用（原因见下）。
 
-| 指标 | 0.5.3 源码基线 | v18 去重后 | v19 字典化后 |
+| 指标 | 0.5.3 源码基线 | v18 去重后 | v19 字典化（最终） |
 |---|---:|---:|---:|
-| 全流程 | 572.71 s | 734.83 s | **690.18 s** |
-| 数据库 | 5.59 GB | 6.10 GB | **1.67 GB** |
-| 相对 v18 | — | — | 时间 −6.1%，数据库 −72.6% |
-| 相对 0.5.3 | — | +28.3% 时间 / +9.1% 存储 | **+20.5% 时间 / −70.1% 存储** |
+| 全流程 | 572.71 s | 734.83 s | **656.97 s** |
+| 数据库 | 5.59 GB | 6.10 GB | **1.66 GB** |
+| peak_bytes | — | 2.69 GB | **2.71 GB** |
 
-- 大小：1,671,487,488 B（1.56 GiB）；pages 408,078；quick_check ok、foreign_key_check 0、freelist 0。
-- 数据完整：edges_by_id 1,897,328；unresolved_calls_by_id 2,539,335；symbol_refs 1,110,932；text_ids 272,910。742 个 TU 逐 TU 计数与 v18/基线一致；25/25 查询正常。
-- Query 性能：视图首次实现后 25 条 OpenCV 查询 mean 0.163 s / max 1.562 s（退步，因为 neighbors/path 对视图做了五表 JOIN）。把 Store.neighbors 和 Store._outgoing 改为先按整数 src_id/dst_id/kind_id 过滤、只对结果解码后，25 条 mean **0.026 s** / max **0.135 s**（v18 为 0.034/0.264）。
+- 相对 v18：时间 **−10.6%**，数据库 **−72.8%**。
+- 相对 0.5.3 基线：时间 +14.7%，数据库 **−70.3%**。
+- 大小：1,661,804,544 B（1.55 GiB）；pages 405,714；quick_check ok、foreign_key_check 0、freelist 0。
+- 数据完整：edges_by_id 1,897,328；unresolved_calls_by_id 2,539,335；symbol_refs 1,110,932；text_ids 272,910。742 个 TU 逐 TU 计数与 v18/基线一致；25/25 查询正常（mean 0.027 s / max 0.148 s）。
+- 查询性能：视图首次实现后 mean 0.163 s / max 1.562 s；把 Store.neighbors 与 Store._outgoing 改为先按整数 src_id/dst_id/kind_id 过滤、只对结果解码后，mean 0.027 s / max 0.148 s（v18 为 0.034/0.264）。
+- 全量回归：179 passed in 44.62 s。
 - 初始化时 v18 旧表被丢弃并由版本 19 全量重建；旧文本表被替换为 ID 表 + 兼容视图。
-- 余留：仍比 0.5.3 慢约 117.5 s（+20.5%），主要在 streaming 的 worker 提取（worker 累计 4,412 s）；存储已低于 0.5.3 基线约 70%。
-- 全量回归：179 passed in 44.16 s。
-- 附带观察：本次 measure 的 peak_bytes 为 7.82 GB（v18 2.69 GB）。单独在新连接上测 stats/gc/refresh_call_reports 只有约 170 MB，原因未定位；需要进一步确认是否视图查询/连接缓存造成，合并前建议复查。
+
+### 内存峰值根因和修复
+
+第一次 v19 复测 peak_bytes 为 7.82 GB（v18 2.69 GB）。逐 TU 实测主进程内存从 74 MB 涨到 6,041 MB，flush_references 后降到 2.2 GB。查得原因是 owner bitmask 用了 text_ids.id（最大 272,910）：对每个 site 做 1<<uid 得到的 Python int 约数十 KB，1.11M 个 site 的 pending dict 实测占 5.37 GB。改回 dense translation_units.id（最大 742）后，逐 TU 主进程内存峰值约 1.02 GB，peak_bytes 回到 **2.71 GB**，总时间也从 690.18 s 降到 656.97 s，数据库 1.66 GB 不变。
 
 下面是 v18 的去重记录，作为历史保留。
 

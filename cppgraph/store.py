@@ -672,9 +672,12 @@ class Store:
         self._require_write()
         with self._lock:
             tu_key = self._text_id(tu)
-            # Reference ownership is applied by flush_references (indexing
-            # calls it before gc/stats/commit).
-            self._pending_removed_ref_units.add(tu_key)
+            unit = self.con.execute(
+                "SELECT id FROM translation_units WHERE path=?", (tu,)).fetchone()
+            if unit is not None:
+                # Reference ownership uses the dense translation_units.id.
+                self._pending_removed_ref_units.add(int(unit[0]))
+            self._ref_unit_ids.pop(tu, None)
             self.con.execute("DELETE FROM edges_by_id WHERE tu_id=?", (tu_key,))
             self.con.execute("DELETE FROM includes WHERE tu=?", (tu,))
             if not keep_calls:
@@ -815,7 +818,17 @@ class Store:
             if not target:
                 continue
             tu = r.get("tu") or ""
-            uid = self._text_id(tu)
+            # Keep the dense small translation_units.id as the bit position;
+            # text_ids ids go up to hundreds of thousands and a 1<<id mask
+            # per site would cost gigabytes.
+            uid = self._ref_unit_ids.get(tu)
+            if uid is None:
+                row = self.con.execute(
+                    "SELECT id FROM translation_units WHERE path=?", (tu,)).fetchone()
+                if row is None:
+                    continue
+                uid = int(row[0])
+                self._ref_unit_ids[tu] = uid
             site = (str(target), str(r.get("file") or ""),
                     _clamp_int(r.get("line")), _clamp_int(r.get("col")))
             pending[site] = pending.get(site, 0) | (1 << uid)

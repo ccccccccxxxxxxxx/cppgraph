@@ -45,10 +45,10 @@ def snapshot(path):
             for table in ("nodes", "nodes_fts", "edges", "includes", "unresolved_calls",
                           "ref_targets")
         }
-        # symbol_refs stores integer target/file ids and owner ids. Expand them
-        # back to text for the snapshot and compare owner path sets.
+        # symbol_refs stores integer target/file ids and dense owner ids. Expand
+        # them back to text for the snapshot and compare owner path sets.
         units = {int(r[0]): r[1] for r in store.con.execute(
-            "SELECT id,value FROM text_ids")}
+            "SELECT id,path FROM translation_units")}
         refs = []
         for target, file, line, col, owners in store.con.execute(
                 "SELECT k.value,f.value,r.line,r.col,r.owners FROM symbol_refs r "

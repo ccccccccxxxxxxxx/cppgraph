@@ -129,7 +129,7 @@ inline int read_shared() { return shared_value; }
     from cppgraph.store import Store
     with Store(db, create=True) as store:
         paths = {int(r[0]): r[1] for r in store.con.execute(
-            "SELECT id,value FROM text_ids")}
+            "SELECT id,path FROM translation_units")}
         owner_paths = [paths[int(x)] for x in owner_text.split(",")]
         assert any(p.endswith("a.cpp") for p in owner_paths)
         assert any(p.endswith("b.cpp") for p in owner_paths)
