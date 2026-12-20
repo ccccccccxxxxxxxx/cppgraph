@@ -419,8 +419,8 @@ try {
             } else {
                 Write-Step ("Client configuration: " + $Clients)
                 $argv = @(
-                    "-m", "cppgraph", "install", "--client", $Clients,
-                    "--project", $Project, "--python", $Python, "--db", $IndexDb
+                    "-m", "cppgraph", "mcp", "reload", "--client", $Clients,
+                    "--python", $Python, "--db", $IndexDb
                 )
                 $out = Invoke-Exe -Exe $Python -Argv $argv -AllowFail
                 Write-Host $out

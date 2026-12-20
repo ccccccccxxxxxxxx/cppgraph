@@ -22,7 +22,6 @@ from .help_topics import GROUPS, GUIDES, MODES, NOTES, help_page
 from .query import Query
 from .report_options import OPTIONS, options
 
-
 def _find_db(args: argparse.Namespace) -> str:
     db = getattr(args, "db", None)
     if db:
@@ -40,12 +39,10 @@ def _find_db(args: argparse.Namespace) -> str:
         "No index found. Run `cppgraph init` and `cppgraph index` in the project folder."
     )
 
-
 def _target_options(paths):
     paths.add_argument("--output-glob", help="Select compile commands by output or -o path glob")
     paths.add_argument("--gcc-driver", metavar="EXE",
                        help="Probe a trusted absolute GCC executable for target and system includes")
-
 
 def _report_options(parser, command):
     for key, (kind, help_text) in OPTIONS[command].items():
@@ -57,7 +54,6 @@ def _report_options(parser, command):
             kwargs = {"type": kind}
         parser.add_argument("--" + key.replace("_", "-"), help=help_text, **kwargs)
 
-
 def _with_query(args: argparse.Namespace, fn) -> int:
     q = Query(_find_db(args), project=getattr(args, "project", None))
     try:
@@ -65,7 +61,6 @@ def _with_query(args: argparse.Namespace, fn) -> int:
     finally:
         q.close()
     return 0
-
 
 def _compile_db_value(args: argparse.Namespace, cfg: dict) -> str | list[str] | None:
     project = os.path.abspath(cfg.get("project") or os.getcwd())
@@ -82,13 +77,11 @@ def _compile_db_value(args: argparse.Namespace, cfg: dict) -> str | list[str] | 
     value = cfg.get("compile_db")
     return resolve(str(value)) if value else None
 
-
 def _memory_size(value):
     match = re.fullmatch(r"(\d+)([KMG]?)(?:IB|B)?", value.upper())
     if not match or int(match[1]) <= 0:
         raise argparse.ArgumentTypeError("use a positive size, e.g. 4096M or 8G")
     return int(match[1]) << (10 * ["", "K", "M", "G"].index(match[2]))
-
 
 def _index_options(parser):
     parser.add_argument("--mode", choices=("basic", "standard"),
@@ -97,7 +90,6 @@ def _index_options(parser):
                         help="Soft parser and writer memory budget (default: 8G)")
     parser.add_argument("--timeout", type=float, default=0, metavar="SECONDS",
                         help="Timeout per parser task (default: disabled)")
-
 
 def _build_inputs(args, cfg):
     target = args.build_target
@@ -120,7 +112,6 @@ def _build_inputs(args, cfg):
     else:
         compile_db = _compile_db_value(args, cfg)
     return compile_db, db_path
-
 
 def cmd_index(args: argparse.Namespace) -> int:
     from .indexer import index_project
@@ -186,10 +177,8 @@ def cmd_index(args: argparse.Namespace) -> int:
             print("hint: cppgraph diagnostics --origin toolchain")
     return 0
 
-
 def cmd_status(args: argparse.Namespace) -> int:
     return _with_query(args, lambda q: q.status(**options("status", vars(args))))
-
 
 def cmd_watch(args: argparse.Namespace) -> int:
     from .indexer import watch
@@ -221,18 +210,6 @@ def cmd_watch(args: argparse.Namespace) -> int:
     )
     return 0
 
-
-def cmd_mcp(args: argparse.Namespace) -> int:
-    from .mcp_server import run_server
-
-    try:
-        db = _find_db(args)
-    except SystemExit:
-        db = None
-    run_server(db, project=args.project)
-    return 0
-
-
 def cmd_keil(args: argparse.Namespace) -> int:
     from .keil import generate_keil_compdb
 
@@ -257,7 +234,6 @@ def cmd_keil(args: argparse.Namespace) -> int:
         print(f"  output: {summary.get('out', '(stdout)')}")
     return 0
 
-
 def cmd_doctor(args: argparse.Namespace) -> int:
     from .doctor import run_doctor
 
@@ -268,20 +244,6 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         python=args.python,
         db=args.db,
     )
-
-
-def cmd_install(args: argparse.Namespace) -> int:
-    from .install_clients import install, print_all
-
-    project = os.path.abspath(args.project) if args.project else find_project_root()
-    cfg = load_config(project)
-    db = os.path.abspath(args.db or cfg.get("db_path") or default_db_path(project))
-    if args.print or args.client == "print":
-        print(print_all(project, args.python, db))
-        return 0
-    print(install(args.client, project, python=args.python, db=db))
-    return 0
-
 
 def _choose_agent_clients() -> list[str] | None:
     print("请选择要配置的 MCP 客户端：")
@@ -317,83 +279,87 @@ def _choose_agent_clients() -> list[str] | None:
             continue
         return selected
 
-
-def cmd_agent(args: argparse.Namespace) -> int:
-    from .install_clients import install_claude, install_codex, install_dsh
-
-    project = os.path.abspath(args.project) if args.project else os.getcwd()
-    cfg = load_config(project)
-    db = os.path.abspath(args.db or cfg.get("db_path") or default_db_path(project))
-    python = args.python or sys.executable
-    scope = args.scope or "local"
-    use_db = args.db is not None
+def _mcp_clients(args: argparse.Namespace) -> list[str] | None:
     if args.client is None:
         if not sys.stdin.isatty():
             print(
-                "error: `cppgraph agent` needs --client in a non-interactive shell.",
+                "error: cppgraph mcp needs --client in a non-interactive shell.",
                 file=sys.stderr,
             )
             print("Use --client claude|codex|dsh|all.", file=sys.stderr)
-            return 2
+            return None
         selected = _choose_agent_clients()
         if selected is None:
             print("Cancelled.")
-            return 0
-        clients = selected
-    else:
-        clients = (
-            ["claude", "codex", "dsh"]
-            if args.client == "all"
-            else [args.client]
-        )
+            return []
+        return selected
+    return ["claude", "codex", "dsh"] if args.client == "all" else [args.client]
+
+def _install_mcp_clients(clients: list[str], python: str, db: str | None,
+                          print_only: bool) -> list[str]:
+    from .install_clients import install_claude, install_codex, install_dsh
+
     out: list[str] = []
+    use_db = db is not None
     for name in clients:
         if name == "claude":
-            out.append(
-                install_claude(
-                    project,
-                    python,
-                    db,
-                    print_only=args.print,
-                    scope="user" if scope == "global" else "project",
-                    use_db=use_db,
-                )
-            )
+            out.append(install_claude(os.getcwd(), python, db, print_only=print_only,
+                                      scope="user", use_db=use_db))
         elif name == "codex":
-            out.append(
-                install_codex(
-                    project, python, db, print_only=args.print, use_db=use_db, replace=True,
-                    scope="local" if scope == "local" else "user",
-                )
-            )
+            out.append(install_codex(os.getcwd(), python, db, print_only=print_only,
+                                     use_db=use_db, replace=True, scope="user"))
         elif name == "dsh":
-            out.append(
-                install_dsh(
-                    project, python, db, print_only=args.print, use_db=use_db, replace=True
-                )
-            )
-    print("\n".join(x for x in out if x))
+            out.append(install_dsh(os.getcwd(), python, db, print_only=print_only,
+                                   use_db=use_db, replace=True))
+    return out
+
+def cmd_mcp_reload(args: argparse.Namespace) -> int:
+    clients = _mcp_clients(args)
+    if clients is None:
+        return 2
+    if not clients:
+        return 0
+    python = args.python or sys.executable
+    db = os.path.abspath(args.db) if args.db else None
+    out = _install_mcp_clients(clients, python, db, args.print)
+    print(chr(10).join(x for x in out if x))
     if not args.print:
-        print(
-            "\nThe MCP config is project-neutral by default: cppgraph resolves the project "
-            "from MCP workspace roots or process cwd, and every project tool accepts projectPath."
-        )
-        if use_db:
+        print(chr(10) + "Registered user-level MCP configuration. Projects are resolved through "
+              "MCP workspace roots or the optional projectPath argument.")
+        if db:
             print(f"Pinned DB (explicit --db): {db}")
-        if scope == "local" and "dsh" in clients:
-            print("DeepSeek Harness has no project-level MCP layer; its shared config is "
-                  "project-neutral and uses roots/list or projectPath.")
-    if not os.path.isfile(db):
-        print(
-            f"warning: index not found: {db}; run `cppgraph init` and "
-            "`cppgraph index` before using the MCP tools."
-        )
+            if not os.path.isfile(db):
+                print(f"warning: index not found: {db}; run cppgraph init and cppgraph index.")
     return 0
 
+def cmd_mcp_uninstall(args: argparse.Namespace) -> int:
+    from .install_clients import uninstall
+    from .project import find_project_root
+
+    clients = _mcp_clients(args)
+    if clients is None:
+        return 2
+    if not clients:
+        return 0
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print("error: cppgraph mcp uninstall needs --yes in a non-interactive shell.",
+                  file=sys.stderr)
+            return 2
+        try:
+            answer = input("Remove cppgraph MCP from " + ", ".join(clients) + "? [y/N] ").strip().lower()
+        except EOFError:
+            answer = ""
+        if answer not in ("y", "yes"):
+            print("Aborted.")
+            return 1
+    project = find_project_root()
+    for name in clients:
+        print(uninstall(name, project, scope="all"))
+    return 0
 
 def _extra_project(args: argparse.Namespace) -> str:
     return os.path.abspath(args.project) if getattr(args, "project", None) else find_project_root()
-
 
 def cmd_extra_add(args: argparse.Namespace) -> int:
     project = _extra_project(args)
@@ -448,7 +414,6 @@ def cmd_extra_add(args: argparse.Namespace) -> int:
     print("Run `cppgraph index` to update the graph.")
     return 0
 
-
 def cmd_extra_list(args: argparse.Namespace) -> int:
     project = _extra_project(args)
     cfg = load_config(project)
@@ -468,7 +433,6 @@ def cmd_extra_list(args: argparse.Namespace) -> int:
         if spec.get("allow_external"):
             print("    allow_external: true")
     return 0
-
 
 def cmd_extra_remove(args: argparse.Namespace) -> int:
     project = _extra_project(args)
@@ -494,7 +458,6 @@ def cmd_extra_remove(args: argparse.Namespace) -> int:
     save_config(project, cfg)
     print(f"Removed source set {removed['name']!r}. Run `cppgraph index` to clean its TUs.")
     return 0
-
 
 def cmd_init(args: argparse.Namespace) -> int:
     from .project import (
@@ -611,9 +574,17 @@ def cmd_init(args: argparse.Namespace) -> int:
         print("  cppgraph check")
         if not args.index:
             print("  cppgraph index")
-        print("  cppgraph agent --local")
-    return 0
 
+    if not getattr(args, "no_mcp", False) and sys.stdin.isatty():
+        print()
+        selected = _choose_agent_clients()
+        if selected:
+            out = _install_mcp_clients(selected, sys.executable, None, False)
+            print(chr(10).join(x for x in out if x))
+            print("Registered user-level MCP config. Projects are resolved through MCP workspace roots or projectPath.")
+        else:
+            print("MCP registration skipped.")
+    return 0
 
 def cmd_check(args: argparse.Namespace) -> int:
     from .doctor import run_doctor
@@ -644,7 +615,6 @@ def cmd_check(args: argparse.Namespace) -> int:
             print("\n(no index yet: run `cppgraph index`)")
     return code
 
-
 def cmd_node(args: argparse.Namespace) -> int:
     if args.file:
         return _with_query(args, lambda q: q.file_view(args.file, args.start, args.end))
@@ -653,13 +623,11 @@ def cmd_node(args: argparse.Namespace) -> int:
         return 1
     return _with_query(args, lambda q: q.node(args.symbol, **options("node", vars(args))))
 
-
 def cmd_references(args: argparse.Namespace) -> int:
     return _with_query(
         args,
         lambda q: q.references(args.symbol, limit=args.limit, **options("references", vars(args))),
     )
-
 
 def cmd_ast(args: argparse.Namespace) -> int:
     return _with_query(
@@ -670,20 +638,17 @@ def cmd_ast(args: argparse.Namespace) -> int:
         ),
     )
 
-
 def cmd_declarations(args: argparse.Namespace) -> int:
     return _with_query(
         args,
         lambda q: q.declarations(args.symbol, **options("declarations", vars(args))),
     )
 
-
 def cmd_type_definition(args: argparse.Namespace) -> int:
     return _with_query(
         args,
         lambda q: q.type_definition(args.symbol, **options("type_definition", vars(args))),
     )
-
 
 def cmd_type_hierarchy(args: argparse.Namespace) -> int:
     return _with_query(
@@ -694,7 +659,6 @@ def cmd_type_hierarchy(args: argparse.Namespace) -> int:
         ),
     )
 
-
 def cmd_cycles(args: argparse.Namespace) -> int:
     q = Query(_find_db(args), project=getattr(args, "project", None))
     try:
@@ -704,15 +668,12 @@ def cmd_cycles(args: argparse.Namespace) -> int:
     finally:
         q.close()
 
-
 def cmd_version(args: argparse.Namespace) -> int:
     print(f"cppgraph {__version__}")
     return 0
 
-
 def cmd_files(args: argparse.Namespace) -> int:
     return _with_query(args, lambda q: q.files(args.limit))
-
 
 def cmd_uninit(args: argparse.Namespace) -> int:
     project = os.path.abspath(args.project or args.path or os.getcwd())
@@ -731,23 +692,6 @@ def cmd_uninit(args: argparse.Namespace) -> int:
     shutil.rmtree(app)
     print(f"Removed {app}")
     return 0
-
-
-def cmd_uninstall(args: argparse.Namespace) -> int:
-    from .install_clients import uninstall
-
-    project = os.path.abspath(args.project) if args.project else find_project_root()
-    if not args.yes:
-        try:
-            answer = input(f"Remove cppgraph from {args.client}? [y/N] ").strip().lower()
-        except EOFError:
-            answer = ""
-        if answer not in ("y", "yes"):
-            print("Aborted.")
-            return 1
-    print(uninstall(args.client, project, scope=args.scope))
-    return 0
-
 
 COMPILE_DB_HELP = (
     "compile_commands.json or its directory. Provides files and compiler flags. "
@@ -801,7 +745,7 @@ Command format:
         "affected": "affected src/main.c --tests-only",
         "watch": "watch --interval 10 -j 4",
         "keil": "keil --uvprojx USER/Project.uvprojx",
-        "agent": "agent --local --print",
+        "mcp": "mcp reload --client all",
     }
 
     def command(name, *, help, **kwargs):
@@ -836,6 +780,7 @@ Command format:
     pinit.add_argument("-j", "--jobs", type=int, default=None, help="Number of parallel parser workers")
     pinit.add_argument("--source-encoding", default=None, help="Source encoding, e.g. gbk/gb18030 (default: UTF-8/UTF-16 BOM)")
     pinit.add_argument("--extra-source", action="append", default=None, metavar="GLOB", help=EXTRA_SOURCE_HELP)
+    pinit.add_argument("--no-mcp", action="store_true", help="Skip the interactive MCP client registration prompt")
     pinit.set_defaults(func=cmd_init)
 
     pun = command("uninit", help="Remove .cppgraph/ from a project")
@@ -1071,10 +1016,37 @@ Command format:
         func=lambda a: _with_query(a, lambda q: q.context(" ".join(a.query), a.max_files, a.max_tokens))
     )
 
-    pm = command("mcp", help="Run the MCP stdio server")
-    pm.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
-    pm.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
-    pm.set_defaults(func=cmd_mcp)
+    pm = command("mcp", help="Manage user-level MCP client registration")
+    msub = pm.add_subparsers(dest="mcp_action", required=True, metavar="<action>")
+
+    pmr = msub.add_parser(
+        "reload",
+        help="Re-register the user-level MCP configuration",
+        description="Re-register the cppgraph MCP server in Claude/Codex/DSH user-level config. "
+                    "The generated config is project-neutral and does not pin a database.",
+        epilog="Examples:\n  cppgraph mcp reload --client all\n  cppgraph mcp reload --client claude --print",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    pmr.add_argument("--client", choices=["claude", "codex", "dsh", "all"], default=None,
+                     help="MCP client; omit for an interactive menu")
+    pmr.add_argument("--python", default=None, help="Python executable for client configuration")
+    pmr.add_argument("--db", default=None,
+                     help="Optional pinned SQLite index; omit for project-neutral MCP configuration")
+    pmr.add_argument("--print", action="store_true", help="Only print the configuration")
+    pmr.set_defaults(func=cmd_mcp_reload)
+
+    pmu = msub.add_parser(
+        "uninstall",
+        help="Remove cppgraph MCP registration",
+        description="Remove cppgraph from Claude/Codex/DSH configuration, including legacy "
+                    "project-level entries in the current project.",
+        epilog="Examples:\n  cppgraph mcp uninstall --client all --yes\n  cppgraph mcp uninstall --client dsh",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    pmu.add_argument("--client", choices=["claude", "codex", "dsh", "all"], default=None,
+                     help="MCP client; omit for an interactive menu")
+    pmu.add_argument("--yes", action="store_true", help="Skip the confirmation prompt")
+    pmu.set_defaults(func=cmd_mcp_uninstall)
 
     pw = command("watch", help="Re-index on a polling interval")
     _index_options(pw)
@@ -1105,40 +1077,6 @@ Command format:
     pd.add_argument("--python", default=None, help="Python executable to put in client configs")
     pd.add_argument("--db", default=None, help="Index path used in the printed MCP/client configs")
     pd.set_defaults(func=cmd_doctor)
-
-    pin = command("install", help="Register the MCP server with Claude/Codex/DSH")
-    pin.add_argument("--client", choices=["claude", "codex", "dsh", "all", "print"], default="all", help="MCP client (default: %(default)s)")
-    pin.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
-    pin.add_argument("--python", default=None, help="Python executable for client configuration")
-    pin.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
-    pin.add_argument("--print", action="store_true", help="Only print the configuration")
-    pin.set_defaults(func=cmd_install)
-
-    puni = command("uninstall", help="Remove cppgraph MCP config from Claude/Codex/DSH")
-    puni.add_argument("--client", choices=["claude", "codex", "dsh", "all"], default="all", help="MCP client (default: %(default)s)")
-    puni.add_argument("--scope", choices=["all", "project", "local", "user"], default="all", help="Configuration scope (default: %(default)s)")
-    puni.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
-    puni.add_argument("--yes", action="store_true", help="Skip the confirmation prompt")
-    puni.set_defaults(func=cmd_uninstall)
-
-    pagent = command(
-        "agent", help="Configure MCP clients (interactive menu by default)"
-    )
-    mode = pagent.add_mutually_exclusive_group()
-    mode.add_argument("--local", dest="scope", action="store_const", const="local", help="Configure this project (default)")
-    mode.add_argument("--global", dest="scope", action="store_const", const="global", help="Configure the current user")
-    pagent.set_defaults(scope="local")
-    pagent.add_argument(
-        "--client",
-        choices=["claude", "codex", "dsh", "all"],
-        default=None,
-        help="Client to configure; omit for an interactive menu",
-    )
-    pagent.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
-    pagent.add_argument("--python", default=None, help="Python executable for client configuration")
-    pagent.add_argument("--db", default=None, help="Optional pinned SQLite index; omit for project-neutral MCP configuration")
-    pagent.add_argument("--print", action="store_true", help="Only print the configuration")
-    pagent.set_defaults(func=cmd_agent)
 
     pex = command(
         "sources",
@@ -1219,7 +1157,7 @@ Command format:
     pver.set_defaults(func=cmd_version)
 
     for name in ("index search show callers callees tree path impact implementations affected cycles "
-                 "context unresolved diagnostics files status references ast mcp watch").split():
+                 "context unresolved diagnostics files status references ast watch").split():
         sub.choices[name].add_argument("--target", dest="build_target", metavar="NAME",
                                        help="Use a separate named build index (first index requires --compile-db)")
 
@@ -1237,7 +1175,6 @@ Command format:
                   "  cppgraph help --cn              中文帮助，例如 cppgraph help index --cn"])
     p.epilog = "\n".join(lines)
     return p
-
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()

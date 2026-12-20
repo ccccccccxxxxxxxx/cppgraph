@@ -74,13 +74,11 @@ def test_path_spelling_and_source_without_includes(tmp_path):
                 assert "Affected TUs: (none)" in lower
 
 
-def test_dsh_uses_explicit_project_database(tmp_path, capsys):
-    db = str(tmp_path / "my graph.db")
-    assert main(["agent", "--client", "dsh", "--local", "--print",
-                 "--project", str(tmp_path), "--db", db]) == 0
+def test_dsh_mcp_reload_is_project_neutral(capsys):
+    assert main(["mcp", "reload", "--client", "dsh", "--print"]) == 0
     text = capsys.readouterr().out
     line = next(line for line in text.splitlines() if line.strip().startswith("args:"))
-    assert json.loads(line.split("args:", 1)[1])[-2:] == ["--db", db]
+    assert json.loads(line.split("args:", 1)[1]) == ["-m", "cppgraph.mcp_server"]
 
 
 def test_registration_label_and_schema_validation(tmp_path):

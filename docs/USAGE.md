@@ -30,8 +30,7 @@ python -m cppgraph callers SomeFunction --project D:\proj
 python -m cppgraph path main SomeFunction --project D:\proj
 
 :: 5. 接入客户端（默认不写项目 DB 路径；MCP 会从 workspace root / projectPath 动态选择项目）
-python -m cppgraph agent --local  --project D:\proj
-python -m cppgraph agent --global --project D:\proj
+python -m cppgraph mcp reload
 ```
 
 重启客户端后，AI 侧就能调用 `cppgraph_*` 工具。
@@ -88,7 +87,7 @@ cppgraph init --compile-db D:\proj\build   :: 或 --keil / --auto
 cppgraph check
 cppgraph index
 cppgraph status
-cppgraph agent --local
+cppgraph mcp reload
 ```
 
 `init` 写 `<project>\.cppgraph\config.json`：
@@ -106,7 +105,7 @@ cppgraph agent --local
 }
 ```
 
-后续 `check` / `index` / `status` / `agent` / `install` 自动读取它，不再需要每次带参数。
+后续 `check` / `index` / `status` 自动读取它，不再需要每次带参数。
 `index` / `check` / `status` / `search` / `path` 等也可以从子目录运行：会向上找到
 `.cppgraph\config.json`。
 
@@ -994,130 +993,72 @@ python -m cppgraph impact SomeHeaderFunction --project D:\proj
 
 ## 7. 接入 AI 客户端
 
-### 7.1 选择 scope：agent --local / --global
-
-在项目目录：
+### 7.1 管理 MCP：cppgraph mcp reload / uninstall
 
 ```cmd
-cd /d D:\proj
-
-cppgraph agent --local --print
-cppgraph agent --local
-cppgraph agent --global
+cppgraph mcp reload --print                 :: 预览要写入的配置
+cppgraph mcp reload                         :: 交互选择客户端并重新注册
+cppgraph mcp reload --client all            :: 非交互：重新注册三个客户端
+cppgraph mcp reload --client claude --print
+cppgraph mcp uninstall                      :: 交互选择要卸载的客户端
+cppgraph mcp uninstall --client all --yes   :: 非交互：直接删除
 ```
 
-从当前版本开始，`agent` 生成的 MCP 配置默认不含 `--db`，启动参数只有：
+- 两个子命令只操作**用户级 MCP 配置**，不再区分 local/global；
+- 旧的 `agent`、`install`、`uninstall` 命令已移除；
+- `--client claude|codex|dsh|all`：省略时在终端显示交互菜单，非交互环境必须显式传；
+- `--python PY`：写入配置的 Python 可执行文件（`reload`）；
+- `--db DB`：可选，只有显式传入时才固定数据库路径；正常使用不要传；
+- `--print`：只打印配置，不写文件（`reload`）；
+- `--yes`：跳过卸载确认（`uninstall`）；
+- `mcp uninstall` 还会尽力清理当前项目里旧版本留下的 `.mcp.json`、`.codex/config.toml` 注册。
+
+### 7.2 cppgraph init 的交互注册
+
+`cppgraph init` 成功后会检测 stdin：
+
+- 如果 stdin 是交互终端，弹出客户端菜单（Claude Code / Codex / DeepSeek Harness / 全部 / 跳过）；
+- 可输入多选编号（如 `1,3`）；输入 `0` 或直接回车跳过；
+- 非交互环境（管道、CI、Agent 后台调用）自动跳过，不会阻塞或报错；
+- 加 `--no-mcp` 可在交互终端里也跳过这次询问。
+
+交互选择后等价于执行一次 `cppgraph mcp reload --client ...`。如果需要在脚本里非交互注册，请在初始化后单独运行 `cppgraph mcp reload --client ...`。
+
+### 7.3 项目无关的 MCP 配置
+
+默认写入的启动参数只是：
 
 ```text
 -m cppgraph.mcp_server
 ```
 
-MCP 服务启动时从以下优先级确定当前项目：
+MCP 服务启动后按以下优先级确定当前项目：
 
-1. 客户端 `initialize` 里的 `rootUri` / `workspaceFolders`；
-2. 客户端支持 MCP roots 时发起的 `roots/list`；
-3. 最后回退到进程当前目录向上找 `.cppgraph/`。
+1. 客户端 `initialize` 的 `rootUri` / `workspaceFolders`；
+2. 客户端支持 MCP roots 时发送的 `roots/list`；
+3. 回退到进程当前目录向上找 `.cppgraph/`。
 
-此外，所有项目查询工具（`cppgraph_search`、`cppgraph_callers`、`cppgraph_status` 等）都接受可选的 `projectPath` 参数，可传项目根目录或文件路径。没有默认项目时，工具会返回“请传 projectPath”的提示，而不是连到别的项目。
+所有项目查询工具（`cppgraph_search`、`cppgraph_callers`、`cppgraph_status` 等）都接受可选的 `projectPath`（项目根目录或文件路径），可让同一个 server 查询其他项目。没有默认项目时，工具会返回“请传 projectPath”的提示，不会误连别的项目。
 
-- `agent --local`：Claude 写项目根 `.mcp.json`（project scope）；Codex 写项目根 `.codex/config.toml`（Codex 要在该项目里标记 trusted 后才启用）；DSH 只有用户级配置，写入的是不带项目路径的共享配置。
-- `agent --global`：Claude 用 user scope；Codex/DSH 写用户级配置，但默认同样不固定 DB 路径。
-- 只有显式传 `--db <path>` 时才会把绝对 DB 路径写进配置，作为手动固定的例外。
-- 不带 `--client` 时显示二级菜单（1 Claude / 2 Codex / 3 DSH / 4 全部 / 0 取消），可多选如 `1,3`；非交互环境必须显式 `--client`。
+各客户端默认写用户级配置：
 
-### 7.2 先看配置（install 兼容）
+- Claude Code：`claude mcp add --scope user ...`（可通过 `claude mcp list` 查看）；
+- Codex：通过 `codex mcp add cppgraph -- ...` 写 `/.codex/config.toml`；
+- DeepSeek Harness：写 `%USERPROFILE%\.dsh\cordis.patch.yml` 或 `$DSH_HOME`；该 profile 需要先安装 `@deepseek-ai/dsh-mcp-client` 插件。
 
-```cmd
-python -m cppgraph install --client print --project D:\proj
-```
+### 7.4 启动 MCP stdio server
 
-会打印 Claude 项目配置、Codex 配置、DSH YAML 和 MCP 启动命令。`install` 是旧入口，写入的配置也默认项目无关（不含绝对 DB 路径）。
-
-**命令行里的 Python 必须是加密机上被放行的那个解释器完整路径。** 不确定时：
+不需要启动客户端也能自测，直接运行模块：
 
 ```cmd
-python -m cppgraph install --client print --project D:\proj --python "C:\path\to\python.exe"
+python -m cppgraph.mcp_server
 ```
 
-### 7.3 Claude Code
+旧的 `cppgraph mcp`（直接启动 stdio server）已改为管理子命令；继续使用 `python -m cppgraph.mcp_server` 或安装后的等价入口。调试时也可以显式固定一个 DB：
 
 ```cmd
-python -m cppgraph agent --client claude --local --project D:\proj
+python -m cppgraph.mcp_server --db D:\proj\.cppgraph\graph.db
 ```
-
-会在项目根写 `.mcp.json`（project scope），内容不包含固定 DB：
-
-```json
-{
-  "mcpServers": {
-    "cppgraph": {
-      "type": "stdio",
-      "command": "C:\\path\\to\\python.exe",
-      "args": ["-m", "cppgraph.mcp_server"]
-    }
-  }
-}
-```
-
-`--global` 使用 user scope；也可以在项目根手工执行：
-
-```cmd
-claude mcp add --transport stdio cppgraph -- "C:\path\to\python.exe" -m cppgraph.mcp_server
-```
-
-重启 Claude Code，`/mcp` 或 `claude mcp list` 应能看到 `cppgraph`。当前项目由 Claude 的 workspace root/roots 或 cwd 解析；也可以给任何工具调用传 `projectPath`。
-
-### 7.4 Codex
-
-```cmd
-python -m cppgraph agent --client codex --local --project D:\proj
-```
-
-`--local` 直接写项目根 `.codex/config.toml`（Codex 的 project config layer，需要在 Codex 里信任该项目才会生效），不再固定绝对 DB 路径：
-
-```toml
-[mcp_servers.cppgraph]
-command = "C:\\path\\to\\python.exe"
-args = ["-m", "cppgraph.mcp_server"]
-```
-
-`--global` 才通过 `codex mcp add` 写用户配置。验证：
-
-```cmd
-codex mcp list
-```
-
-### 7.5 DeepSeek Harness（dsh）
-
-前置：该 profile 需要 `@deepseek-ai/dsh-mcp-client` 插件。
-
-```cmd
-dsh plugin --profile <profile> add @deepseek-ai/dsh-mcp-client
-python -m cppgraph agent --client dsh --local --project D:\proj
-```
-
-DSH 只有用户级 MCP 配置（没有项目级层），所以即使 `--local` 也写 `%USERPROFILE%\.dsh\cordis.patch.yml`（或 `$DSH_HOME`）。但配置已经是**项目无关**的，不再把当前项目的 DB 路径写进去：
-
-```yaml
-- insert:
-    - id: mcp-cppgraph
-      name: '@deepseek-ai/dsh-mcp-client'
-      config:
-        serverName: cppgraph
-        transport: stdio
-        command: "C:\\path\\to\\python.exe"
-        args: ["-m", "cppgraph.mcp_server"]
-```
-
-DSH 会话通过 `roots/list` 告诉 server 当前 workspace；若客户端不支持，则在工具调用里传 `projectPath`。切项目不用再重新安装或覆盖全局配置。
-
-验证配置能被解析：
-
-```cmd
-dsh --dump-config
-```
-
-重启 dsh 会话。
 
 ### 7.6 MCP 服务自测
 
@@ -1431,16 +1372,11 @@ python -m cppgraph type-definition SYMBOL [--project P] [--db DB]
 python -m cppgraph type-hierarchy CLASS [--depth N] [--limit N] [--project P] [--db DB]
 python -m cppgraph context QUERY [--max-files N] [--max-tokens N] [--project P] [--db DB]
                            (alias of context; takes multiple words)
-python -m cppgraph mcp     [--db DB] [--project P]
+python -m cppgraph mcp reload    [--client claude|codex|dsh|all] [--python PY] [--db DB] [--print]
+python -m cppgraph mcp uninstall [--client claude|codex|dsh|all] [--yes]
 python -m cppgraph watch   --project P [--compile-db D] [--interval S] [--exclude GLOB ...]
 python -m cppgraph keil    --project P [--uvprojx FILE] [--target NAME] [--out FILE] [--print]
 python -m cppgraph doctor  [--project P] [--sample FILE] [--compile-db D] [--python PY] [--db DB]
-python -m cppgraph agent  [--local|--global] [--client claude|codex|dsh|all]
-                           [--project P] [--python PY] [--db DB] [--print]
-python -m cppgraph install --client claude|codex|dsh|all|print [--project P]
-                           [--python PY] [--db DB] [--print]
-python -m cppgraph uninstall --client claude|codex|dsh|all [--scope all|project|local|user]
-                           [--project P] [--yes]
 python -m cppgraph version
 ```
 

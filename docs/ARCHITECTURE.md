@@ -32,7 +32,7 @@ TU 是按某套编译参数解析的翻译单元。一个头文件可能同时�
 
 ## MCP 项目解析
 
-MCP 安装配置默认与项目无关（`args: ["-m", "cppgraph.mcp_server"]`，不写 `--db`）。`mcp_server.ProjectHub` 在 initialize 时读取客户端 `rootUri` / `workspaceFolders`；客户端声明 MCP roots 时发一次 `roots/list` 采用返回的 workspace root，否则回退到进程 cwd 向上查找 `.cppgraph`。每个 Query 工具接受可选的 `projectPath`（目录或文件），按解析后的项目根缓存独立 Query。没有默认项目时返回 `projectPath` 指引，不误用其他项目。显式 `--db` 仍可作为手动固定。Claude 本地写 `.mcp.json`、Codex 本地写 `.codex/config.toml`、DSH 用用户级 `cordis.patch.yml`（DSH 没有项目级层）。
+MCP 的 CLI 管理入口统一为 `cppgraph mcp reload` / `cppgraph mcp uninstall`（`cppgraph init` 成功后可在交互终端询问客户端，非交互跳过；旧 agent/install/uninstall 已移除）。配置只写用户级并默认与项目无关（`args: ["-m", "cppgraph.mcp_server"]`，不写 `--db`）。`mcp_server.ProjectHub` 在 initialize 时读取客户端 `rootUri` / `workspaceFolders`；客户端声明 MCP roots 时发一次 `roots/list` 采用返回的 workspace root，否则回退到进程 cwd 向上查找 `.cppgraph`。每个 Query 工具接受可选的 `projectPath`（目录或文件），按解析后的项目根缓存独立 Query。没有默认项目时返回 `projectPath` 指引，不误用其他项目。显式 `--db` 仍可作为手动固定。Claude 本地写 `.mcp.json`、Codex 本地写 `.codex/config.toml`、DSH 用用户级 `cordis.patch.yml`（DSH 没有项目级层）。
 
 
 ## 索引模式

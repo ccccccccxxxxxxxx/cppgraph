@@ -312,19 +312,38 @@ def uninstall_claude(project: str, print_only: bool = False, scope: str = "all")
 
 
 def uninstall_codex(project: str, print_only: bool = False) -> str:
+    out: list[str] = []
+    local = Path(project) / ".codex" / "config.toml"
+    if local.is_file():
+        text = local.read_text(encoding="utf-8-sig")
+        if re.search(r"^\s*\[mcp_servers\.cppgraph\]\s*(?:#.*)?$", text, re.M):
+            if print_only:
+                out.append(f"Codex: remove cppgraph from {local}")
+            else:
+                new_text = _remove_codex_cppgraph_table(text)
+                if new_text.strip():
+                    local.write_text(new_text, encoding="utf-8")
+                else:
+                    local.unlink()
+                out.append(f"Codex: removed cppgraph from {local}")
     cmd = ["codex", "mcp", "remove", "cppgraph"]
     if print_only:
-        return "Codex: " + " ".join(cmd)
+        out.append("Codex: " + " ".join(cmd))
+        return chr(10).join(out)
     exe = shutil.which("codex")
     if not exe:
-        return "Codex CLI not found; run: codex mcp remove cppgraph"
+        out.append("Codex CLI not found; run: codex mcp remove cppgraph")
+        return chr(10).join(out)
     rc, _ = _run_cli([exe, "mcp", "get", "cppgraph"])
     if rc != 0:
-        return "Codex: cppgraph is not configured."
-    rc, out = _run_cli([exe, "mcp", "remove", "cppgraph"])
-    if rc != 0:
-        return f"Codex: remove failed ({out.strip()})"
-    return "Codex: removed cppgraph."
+        out.append("Codex: cppgraph is not configured.")
+    else:
+        rc, msg = _run_cli([exe, "mcp", "remove", "cppgraph"])
+        if rc != 0:
+            out.append(f"Codex: remove failed ({msg.strip()})")
+        else:
+            out.append("Codex: removed cppgraph.")
+    return chr(10).join(out)
 
 
 def _remove_dsh_block(text: str) -> tuple[str, bool]:

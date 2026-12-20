@@ -427,40 +427,24 @@ cppgraph context "Module_Init"
 
 ### 4.4 接入 Claude Code / Codex / DeepSeek Harness
 
-推荐用 `agent` 选择 scope：
+`cppgraph init` 成功后在交互终端里会询问要注册哪些 MCP 客户端；非交互环境自动跳过，也可加 `--no-mcp`。也可以随时单独执行：
 
 ```cmd
 cd /d D:\proj
 
-cppgraph agent --local --print   :: 先预览
-cppgraph agent --local           :: 交互式选择客户端
-cppgraph agent --global          :: 用户级配置（默认不固定 DB）
-cppgraph agent --local --client all
+cppgraph mcp reload --print      :: 先预览
+cppgraph mcp reload              :: 交互式选择客户端并重新注册
+cppgraph mcp reload --client all
+cppgraph mcp reload --client claude --print
+cppgraph mcp uninstall --client all --yes
 ```
 
-不带 `--client` 时会显示二级菜单：
+不带 `--client` 时会显示菜单（1 Claude Code / 2 Codex / 3 DeepSeek Harness / 4 全部 / 0 取消），可多选（如 `1,3`）；非交互环境必须显式传 `--client`。旧的 `agent`、`install`、`uninstall` 命令已删除，统一为 `cppgraph mcp reload` / `uninstall`。
 
-```text
-1. Claude Code
-2. Codex
-3. DeepSeek Harness
-4. 全部
-0. 取消
-```
-
-可多选（如 `1,3`）；非交互环境必须显式传 `--client`。
-
-- `--local`：Claude 写项目根 `.mcp.json`；Codex 写项目根 `.codex/config.toml`（需在 Codex 中把项目标记为 trusted）；DSH 只有用户级共享配置。
-- `--global`：Claude 用 **user scope**；Codex/DSH 写用户级配置。默认所有配置都不写 `--db`。
-- MCP 服务从 `initialize` 的 `rootUri` / `workspaceFolders`、MCP `roots/list` 或进程 cwd 解析当前项目；每个查询工具还接受 `projectPath`。只有显式传 `--db` 才固定 DB。
-- `--client claude|codex|dsh` 可只配置一个；`--print` 只预览。
-
-旧的 `install` 命令仍然可用，同样默认项目无关、不固定 DB：
-
-```cmd
-cppgraph install --client print
-cppgraph install --client all --python "C:\Users\<user>\AppData\Local\Programs\Python\Python313\python.exe"
-```
+- 只写**用户级 MCP 配置**，不再区分 `--local` / `--global`；
+- 配置默认不含 `--db`：MCP server 从 `initialize` 的 `rootUri` / `workspaceFolders`、MCP `roots/list` 或进程 cwd 解析当前项目，所有查询工具还接受可选的 `projectPath`；
+- 只有显式传 `--db` 才固定数据库路径；`--python`、`--print` 用于 reload，`--yes` 用于 uninstall；
+- `cppgraph init` 交互注册等价于执行 `cppgraph mcp reload --client ...`。
 
 然后**重启客户端**。在 Claude Code 里 `/mcp` 应能看到 `cppgraph`。
 
@@ -541,34 +525,21 @@ cppgraph uninit      :: 删除当前项目的 .cppgraph（谨慎）
 
 ### 1. 从客户端移除配置
 
-在**对应项目目录**执行（默认清理 Claude 的 project/local/user 三个 scope，以及 Codex/DSH）：
+在当前项目目录执行（清理用户级 MCP 注册，并尽力清理当前项目旧版本留下的 local/project 条目）：
 
 ```cmd
-cd /d "E:\...\CtrlSW"
-cppgraph uninstall --client all --yes
-```
-
-只想清理某一个 Claude scope：
-
-```cmd
-cppgraph uninstall --client claude --scope local --yes
-cppgraph uninstall --client claude --scope user --yes
-cppgraph uninstall --client claude --scope project --yes
-```
-
-或指定项目：
-
-```cmd
-cppgraph uninstall --client all --yes --project "E:\...\CtrlSW"
+cppgraph mcp uninstall --client all --yes
 ```
 
 只移除一个客户端：
 
 ```cmd
-cppgraph uninstall --client claude --yes
-cppgraph uninstall --client codex --yes
-cppgraph uninstall --client dsh --yes
+cppgraph mcp uninstall --client claude --yes
+cppgraph mcp uninstall --client codex --yes
+cppgraph mcp uninstall --client dsh --yes
 ```
+
+旧的 `--scope`、`--project` 参数已随统一命令移除。
 
 ### 2. 删除项目索引/配置
 
@@ -639,7 +610,7 @@ dir "E:\...\CtrlSW\.cppgraph"
 
 | 层 | 命令 | 删除 |
 |---|---|---|
-| 客户端配置 | `cppgraph uninstall --client all --yes` | Claude 的 project/local/user scope、Codex/DSH 配置 |
+| 客户端配置 | `cppgraph mcp uninstall --client all --yes` | 用户级 MCP 配置及当前项目的旧 local/project 条目 |
 | 项目索引 | `cppgraph uninit --project ... --yes` | `.cppgraph/`（DB + config + 生成的 compile DB） |
 | Python 包 | `pip uninstall -y cppgraph` | 包、`cppgraph` 命令；单文件 wheel 还会移除内置 `clang` |
 | 工具目录 | `rmdir /s /q ...` | scripts、docs、向导、日志 |
@@ -660,7 +631,7 @@ dir "E:\...\CtrlSW\.cppgraph"
 | 索引很慢/被中断 | 新索引默认 standard。可用 `cppgraph index --jobs 2 --memory-limit 4G --log` 恢复，查看项目下的 `.cppgraph/index.log`。连续约 10 秒没有新进度时会显示等待时长。 |
 | `cycles` 返回 1 | 有循环 include，属正常；CI 可据此拦截 |
 | `affected` 没找到测试 | 测试路径是启发式（`tests/`、`test_*`、`*_test`）；可先用 dependents/TU 结果 |
-| 客户端看不到工具 | 重新 `cppgraph install --client ...`；重启客户端；确认 Python 路径和 DB 路径 |
+| 客户端看不到工具 | 重新 `cppgraph mcp reload --client ...`；重启客户端；确认 Python 路径；没有默认项目时给工具传 `projectPath` |
 | 升级后 AI 仍看到旧行为 | 已运行的 MCP 进程不会热更新。升级包后重启 Claude/Codex/dsh；`cppgraph status` 应显示 `cppgraph: 0.5.3`，边类型取决于项目；`cppgraph index` 会自动全量重建（extraction 版本变化，如 13→14） |
 | 多台 Python/虚拟环境 | 用 `python -c "import sys; print(sys.executable)"` 找到实际环境，在那边装/卸 |
 | wheel 安装被拒（平台） | 单文件 wheel 是 `win_amd64`；Linux/macOS 需在对应平台构建 |
@@ -741,10 +712,10 @@ cppgraph path A B
 cppgraph callers X
 
 :: 接入 AI
-cppgraph agent --local        :: 或 --global
+cppgraph mcp reload
 
 :: 卸载
-cppgraph uninstall --client all --yes
+cppgraph mcp uninstall --client all --yes
 cppgraph uninit --project D:\proj --yes
 python -m pip uninstall -y cppgraph
 rmdir /s /q C:\Tools\CodeReview

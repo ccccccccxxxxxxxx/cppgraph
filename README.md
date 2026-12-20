@@ -120,8 +120,7 @@ cppgraph init --compile-db D:\proj\build   :: 或 --keil / --auto
 cppgraph check
 cppgraph index
 cppgraph status
-cppgraph agent --local        :: 当前项目
-cppgraph agent --global       :: 全局（项目无关；默认不固定 DB）
+cppgraph mcp reload          :: 用户级注册 MCP（init 成功时也会交互询问）
 
 :: 补充主 compile DB 之外的源码
 cppgraph sources add --name foo --source-dir "libs/foo/src" --include "libs/foo/include"
@@ -130,7 +129,7 @@ cppgraph index
 ```
 
 `init` 会写 `<project>\.cppgraph\config.json`（compile DB、索引路径、exclude、jobs、sample）；
-`check` / `index` / `status` / `agent` / `install` 会自动读取它，不需要每次再带参数。
+`check` / `index` / `status` 会自动读取它，不需要每次再带参数。
 
 - 编译库在项目外：`cppgraph init --compile-db "D:\trunk\cmake\build"`（目录或 JSON 均可）；
 - Keil 工程：`cppgraph init --keil`；
@@ -139,34 +138,23 @@ cppgraph index
 - 找不到 `cppgraph` 命令：把 `<Python>\Scripts` 加进 PATH，或改用
   `python -m cppgraph ...`。
 
-### MCP 配置 scope：agent --local / --global
+### 管理 MCP：cppgraph mcp reload / uninstall
 
 ```cmd
-cd /d D:\proj
-
-cppgraph agent --local --print   :: 预览
-cppgraph agent --local           :: 交互式选择客户端
-cppgraph agent --global          :: 全局（项目无关；默认不固定 DB）
-cppgraph agent --local --client claude
-cppgraph agent --local --client all
+cppgraph mcp reload --print                  :: 预览配置
+cppgraph mcp reload                          :: 交互选择客户端并重新注册
+cppgraph mcp reload --client all             :: 非交互注册三个客户端
+cppgraph mcp uninstall                       :: 交互选择要卸载的客户端
+cppgraph mcp uninstall --client all --yes    :: 非交互卸载
 ```
 
-`cppgraph agent` 不再默认注册所有客户端，而是显示二级菜单：
+- 旧命令 `cppgraph agent`、`install`、`uninstall` 已删除，统一为 `cppgraph mcp reload` / `uninstall`；
+- 只写用户级 MCP 配置，不再区分 `--local` / `--global`；
+- `--client claude|codex|dsh|all` 省略时在终端交互选择，非交互环境必须显式传；
+- `--python`、`--db`、`--print` 用于 reload，`--yes` 用于 uninstall；
+- `cppgraph init` 成功后如果 stdin 是交互终端，会询问注册哪些客户端；可以选跳过，非交互环境自动跳过；`init --no-mcp` 可禁用询问。
 
-```text
-1. Claude Code
-2. Codex
-3. DeepSeek Harness
-4. 全部
-0. 取消
-```
-
-可多选，例如 `1,3`。非交互环境必须显式传 `--client claude|codex|dsh|all`。
-
-- `--local`：Claude 写项目根 `.mcp.json`；Codex 写项目根 `.codex/config.toml`（Codex 需将项目标记为 trusted）；DSH 只有用户级共享配置。
-- `--global`：Claude 使用 user scope；Codex/DSH 写用户级配置。**默认的 agent 配置不再写 `--db`**。
-- MCP server 在初始化时从客户端 `rootUri` / `workspaceFolders`、MCP `roots/list` 或进程 cwd 解析当前项目；所有项目查询工具还接受可选的 `projectPath`。只有显式 `--db` 才固定索引路径。
-- `cppgraph install` 是旧的兼容入口，同样不再固定 DB。
+配置默认不含 `--db`，MCP server 从客户端 `rootUri` / `workspaceFolders`、MCP `roots/list` 或 cwd 解析项目；所有项目查询工具还接受 `projectPath`。只有显式 `--db` 才固定一个索引路径。
 
 ### CLI 命令速查
 
@@ -318,54 +306,17 @@ scripts\setup.cmd -Project D:\proj -Keil -Clients print
 
 ## 接入三个客户端
 
-统一入口：
-
 ```bash
-# 只打印配置，不写文件
-python -m cppgraph install --client print --project D:\proj
-
-# 自动写入已检测到的客户端
-python -m cppgraph install --client all --project D:\proj
-
-# 单个客户端
-python -m cppgraph install --client claude --project D:\proj
-python -m cppgraph install --client codex  --project D:\proj
-python -m cppgraph install --client dsh    --project D:\proj
+python -m cppgraph mcp reload --client all
+python -m cppgraph mcp reload --client claude --print
+python -m cppgraph mcp uninstall --client all --yes
 ```
 
-### Claude Code
+三个客户端都使用用户级、项目无关的配置：启动参数只有 `-m cppgraph.mcp_server`，项目由 workspace root / `roots/list` 或工具调用的 `projectPath` 决定。
 
-写入 `<project>/.mcp.json`：
-
-```json
-{
-  "mcpServers": {
-    "cppgraph": {
-      "type": "stdio",
-      "command": "<被放行的 python.exe>",
-      "args": ["-m", "cppgraph.mcp_server"]
-    }
-  }
-}
-```
-
-或：`claude mcp add --transport stdio cppgraph -- <python> -m cppgraph.mcp_server`。
-
-### Codex
-
-项目级配置由 `cppgraph agent --local --client codex` 写到 `<project>/.codex/config.toml`；
-等价于 `~/.codex/config.toml`：
-
-```toml
-[mcp_servers.cppgraph]
-command = "<python>"
-args = ["-m", "cppgraph.mcp_server"]
-```
-
-### DeepSeek Harness (`dsh`)
-
-写入 `$DSH_HOME/cordis.patch.yml`（默认 `~/.dsh`），并可选在 `$DSH_HOME/AGENTS.md`
-追加使用说明：
+- Claude Code：通过 `claude mcp add --scope user ...` 写用户级配置；
+- Codex：通过 `codex mcp add cppgraph -- ...` 写 `/.codex/config.toml`；
+- DeepSeek Harness：写 `$DSH_HOME/cordis.patch.yml`（默认 `/.dsh），需要该 profile 已安装 `@deepseek-ai/dsh-mcp-client` 插件；可选在 `$DSH_HOME/AGENTS.md` 追加说明。
 
 ```yaml
 - insert:
@@ -378,11 +329,7 @@ args = ["-m", "cppgraph.mcp_server"]
         args: ["-m", "cppgraph.mcp_server"]
 ```
 
-前置条件：该 dsh profile 需已安装插件
-`dsh plugin --profile <name> add @deepseek-ai/dsh-mcp-client`。
-
-> 客户端本身不需要解密权限：它只通过 stdio 收发 JSON，真正读文件的是 MCP 服务进程
-> （`python.exe`）。
+> 客户端本身不需要解密权限：它只通过 stdio 收发 JSON，真正读文件的是 MCP 服务进程（`python.exe`）。
 
 ## 加密机部署
 

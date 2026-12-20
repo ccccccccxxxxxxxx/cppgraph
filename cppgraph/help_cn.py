@@ -54,6 +54,8 @@ OPTIONS_CN = {
     'Exclude matching files (repeatable, overrides configured patterns)': '排除匹配的文件，可重复指定。显式参数覆盖配置中的排除规则',
     'Source file to test parsing': '用于测试解析的源文件',
     'Python executable for client configuration': '客户端配置使用的 Python 可执行文件',
+    'MCP client; omit for an interactive menu': 'MCP 客户端；省略时显示交互菜单',
+    'Skip the interactive MCP client registration prompt': '跳过初始化后的 MCP 客户端注册提示',
     'SQLite index file (default: project configuration)': 'SQLite 索引路径，默认读取工程配置',
     'Optional pinned SQLite index; omit for project-neutral MCP configuration': '可选的固定 SQLite 索引；省略时使用与项目无关的 MCP 配置',
     'Output detail': '输出详细程度',
@@ -213,10 +215,9 @@ COMMANDS = {
     "affected": "查找文件变更影响的测试及依赖项",
     "cycles": "检查循环包含关系，发现循环时退出码为 1",
     "unresolved": "按类别检查未解析调用和间接调用候选",
-    "agent": "配置 MCP 客户端，默认使用交互菜单",
-    "install": "为 Claude、Codex 或 DSH 注册 MCP 服务",
-    "uninstall": "移除客户端中的 cppgraph MCP 配置",
-    "mcp": "启动 MCP 标准输入输出服务",
+    "mcp": "管理用户级 MCP 客户端注册",
+    "mcp reload": "重新注册用户级 MCP 配置",
+    "mcp uninstall": "移除 cppgraph 的 MCP 注册",
     "doctor": "检查 Python、libclang 和源码解密环境并打印客户端配置",
     "version": "显示当前安装的版本",
 }
@@ -244,8 +245,8 @@ NOTES_CN = {
     "sources": "参数优先级依次为主编译库、文件集编译库、手动配置、模板、最近的主编译单元。",
     "sources add": "头文件目录用 --include 指定，头文件通过包含它的编译单元解析。",
     "watch": "默认沿用已有索引模式。资源设置见 cppgraph help performance --cn。",
-    "status": "每个构建目标可单独启动 cppgraph mcp --target NAME。遇到空结果时，请先确认当前模式、完整解析率和编译诊断。",
-    "mcp": '可通过 cppgraph_help 查询帮助，例如 {"topic":"index","language":"cn"}。',
+    "status": "遇到空结果时，请先确认当前模式、完整解析率和编译诊断。多个构建目标使用独立数据库，或给 MCP 查询传 projectPath。",
+    "mcp": '用 mcp reload 重新注册用户级 MCP，用 mcp uninstall 移除。客户端配置项目无关，项目由 workspace root / roots/list 或 projectPath 解析。',
     "diagnostics": "默认只显示项目诊断；工具链头文件或编译器内建导致的诊断归为 toolchain，用 --origin toolchain 展开，--origin all 显示全部。detail=full 且 group_by=none 时还显示 libclang 的 ranges、notes、fix-it、category、option；fix-it 不会自动应用。",
 }
 

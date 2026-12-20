@@ -14,10 +14,10 @@ cppgraph watch --target debug
 cppgraph status --target debug
 cppgraph callers run --target release
 cppgraph impact run --target debug
-cppgraph mcp --target debug
+python -m cppgraph.mcp_server --db .cppgraph/targets/graph-debug.db
 ```
 
-每个目标使用 `.cppgraph/targets/graph-名称.db`，单独保存元数据、图和解析检查点。名称允许字母、数字、下划线、短横线和非首位的点。避免只用大小写区分 Windows 文件名。不同时传 --db 和 --target。MCP 每个进程绑定一个索引，可以分别启动多个进程，通过 cppgraph_status 核对目标。
+每个目标使用 `.cppgraph/targets/graph-名称.db`，单独保存元数据、图和解析检查点。名称允许字母、数字、下划线、短横线和非首位的点。避免只用大小写区分 Windows 文件名。不同时传 --db 和 --target。`cppgraph mcp` 现在只负责注册/卸载；启动 stdio MCP 用 `python -m cppgraph.mcp_server --db <索引路径>`。项目查询工具也接受可选 `projectPath`。
 
 如果编译数据库里同一个源文件有多个命令，可按 output 字段或命令中的 -o 路径筛选。路径按命令中的拼写匹配，反斜杠转为正斜杠。目标名本身不筛选编译命令。
 

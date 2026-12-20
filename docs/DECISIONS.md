@@ -18,6 +18,8 @@ Python 工作进程内加载 libclang，满足部分环境只有 Python 能读�
 
 ## 03　索引分层，失败与未启用要可见
 
+MCP 注册只保留用户级配置：CLI 统一为 `cppgraph mcp reload` / `cppgraph mcp uninstall`，旧的 agent/install/uninstall 不再对外；`cppgraph init` 可在交互终端后置询问注册客户端，非交互跳过。
+
 `basic` 和 `standard` 分别服务轻量查询与调用证据；`standard` 增加未解析调用的证据细节。旧的 `full` 变量数据流模式和 callable_flow 候选分析已移除，变量位置查询改用基于 AST 引用的 `references`（Find All References）。模式不足时返回启用方式。检查点用于恢复，读者看到的是已提交的主图。
 
 覆盖率用已选 TU 为分母，分子为 success 加 partial。完整解析率只计 success。不存在的源文件、失败 TU 和有错误的部分解析分别报告。失败 TU 可能仍有旧图，不要把它作为最新证据。见 [资源和恢复测试](../tests/test_scaling.py)、[增量测试](../tests/test_incremental.py)。

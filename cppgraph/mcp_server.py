@@ -259,7 +259,8 @@ TOOLS.append({
     "inputSchema": {"type": "object", "properties": {
         "topic": {"type": "string", "default": "overview",
                   "enum": ["overview", *GUIDES, *(n for names in GROUPS.values() for n in names.split()),
-                           "sources add", "sources list", "sources remove"],
+                           "sources add", "sources list", "sources remove",
+                           "mcp reload", "mcp uninstall"],
                   "description": "Guide or CLI command. Use show for cppgraph_node and tree for cppgraph_call_tree."},
         "language": {"type": "string", "enum": ["en", "cn"], "default": "en"},
     }, "additionalProperties": False},
