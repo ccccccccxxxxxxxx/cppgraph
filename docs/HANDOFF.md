@@ -39,6 +39,7 @@ python -m cppgraph help index --cn
 - 2026-12-20 v20（callable / owner 压缩）：callable_flows 字典化为 callable_flows_by_id（同名文本视图）；删除 callable_owners、node_owners，owners 内联到 callable_flows_by_id 和 node_variants；translation_units 加 node_bits/flow_bits 反向 bitset 以加速 delete_tu。OpenCV：1.66→1.25 GB（−25.0%），656.97→654.83 s（−0.3%），peak 2.68 GB；25 查询 mean 0.030 s / max 0.166 s；179 passed in 43.43 s；提取器版本 20。
 - 2026-12-20 v21：ref_targets.id 改 text_ids 整数（find_ref_targets 仍返回 USR 文本）；edges_by_id 改 WITHOUT ROWID 并删 ix_edges_kind；includes 字典化为 includes_by_id + 同名文本视图。OpenCV：1.25→1.11 GB（−10.9%，对 0.5.3 基线 −80.1%）；654.83→650.23 s（−0.7%）；25 查询 mean 0.020 s / max 0.157 s；179 passed in 43.29 s；提取器版本 21。
 - 2026-12-20 v22：移除 callable_flow 候选分析（callable_flow.py、callable_flows 表/视图、flow_bits、_pointer_targets、candidate relation / include_candidates）。保留 unresolved 间接调用点与 AST 证据，不再推断候选目标。OpenCV：650.23→463.43 s（−28.7%，相对 0.5.3 基线 −19.1%）；1.11→0.95 GB（−14.8%，对基线 −83.1%）；25 查询 mean 0.013 s / max 0.070 s；171 passed in 41.05 s；提取器版本 22。
+- 2026-12-20 MCP 项目解析：安装配置默认项目无关（不写 --db）；新增 initialize rootUri/workspaceFolders + MCP roots/list 自动选项目、每个工具可选 projectPath 及按项目 Query 缓存；Claude 本地写 .mcp.json，Codex 本地写 .codex/config.toml，DSH 只写用户级共享项目无关配置。测试 174 passed in 41.93 s（无提取版本变更，仍为22）。
 
 ## 按任务选入口
 

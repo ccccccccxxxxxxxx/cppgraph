@@ -6,6 +6,7 @@ import os
 import sys
 import traceback
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 from . import __version__
 from .help_topics import GROUPS, GUIDES, NOTES, help_page
@@ -285,6 +286,11 @@ def _add_report_options():
                 spec.update(minimum=0)
             props[key] = dict(spec, description=description)
         props.setdefault("max_chars", {"type": "integer", "minimum": 256, "default": 12000, "description": "Output character budget"})
+        if tool["name"] != "cppgraph_help":
+            props["projectPath"] = {
+                "type": "string",
+                "description": "Optional project root or file path. Selects another indexed project for this call; omit to use the session default.",
+            }
 
 
 TOOLS.append({
@@ -530,6 +536,8 @@ def _handle(q: Query, msg: dict[str, Any]) -> dict[str, Any] | None:
         if method == "initialize":
             params = msg.get("params") or {}
             requested = params.get("protocolVersion") if isinstance(params, dict) else None
+            if isinstance(q, ProjectHub):
+                q.on_initialize(params if isinstance(params, dict) else {})
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,
@@ -559,7 +567,9 @@ def _handle(q: Query, msg: dict[str, Any]) -> dict[str, Any] | None:
                         "(depth-limited; the TU is reparsed on demand). Use cppgraph_declarations "
                         "for declaration/prototype sites, cppgraph_type_definition for a "
                         "symbol's type definition, and cppgraph_type_hierarchy for "
-                        "base/derived types. Use cppgraph_diagnostics to inspect related TUs."
+                        "base/derived types. Use cppgraph_diagnostics to inspect related TUs. "
+                        "Each project tool accepts an optional projectPath; omit it to use the MCP workspace root/default project. "
+                        "If no default project is found, pass projectPath as the project directory or file path."
                     ),
                 },
             }
@@ -576,8 +586,26 @@ def _handle(q: Query, msg: dict[str, Any]) -> dict[str, Any] | None:
             if not isinstance(arguments, dict):
                 arguments = {}
             try:
-                text = call_tool(q, str(name), arguments)
-                incomplete = 0 if name == "cppgraph_help" else int(q.store.meta_get("incomplete_units") or 0)
+                if name == "cppgraph_help":
+                    text = call_tool(None, str(name), arguments)
+                    incomplete = 0
+                else:
+                    call_q = q
+                    if isinstance(q, ProjectHub):
+                        try:
+                            call_q = q.resolve(arguments.get("projectPath"))
+                        except ValueError as exc:
+                            text = str(exc)
+                            return {
+                                "jsonrpc": "2.0",
+                                "id": msg_id,
+                                "result": {
+                                    "content": [{"type": "text", "text": text}],
+                                    "isError": False,
+                                },
+                            }
+                    text = call_tool(call_q, str(name), arguments)
+                    incomplete = int(call_q.store.meta_get("incomplete_units") or 0)
                 if incomplete and name.removeprefix("cppgraph_") not in OPTIONS and "Scope: indexed" not in text:
                     text += (
                         f"\nWarning: index has {incomplete} partial or failed translation unit(s). "
@@ -618,22 +646,159 @@ def _discover_db(project: str | None = None) -> tuple[str, str]:
     from .project import find_project_root, load_config
 
     root = os.path.abspath(project) if project else find_project_root()
+    if project and not os.path.isdir(root):
+        raise ValueError(f"cppgraph: project path not found: {root}")
     cfg = load_config(root)
     db = cfg.get("db_path") or os.path.join(root, ".cppgraph", "graph.db")
     db = os.path.abspath(db)
     if not os.path.isfile(db):
-        raise SystemExit(
+        raise ValueError(
             f"No cppgraph index found for {root}. "
-            "Run `cppgraph init` and `cppgraph index` in the project."
+            "Run cppgraph init and cppgraph index in the project."
         )
     return db, root
 
 
+def _uri_to_path(value: Any) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    try:
+        parsed = urlparse(text)
+        if parsed.scheme == "file":
+            path = unquote(parsed.path or "")
+            if os.name == "nt" and len(path) > 2 and path[0] == "/" and path[2] == ":":
+                path = path[1:]
+            return os.path.normpath(path)
+        if parsed.scheme:
+            return None
+        return os.path.abspath(text)
+    except Exception:
+        return None
+
+
+def _root_hint_from_initialize(params: dict[str, Any]) -> str | None:
+    path = _uri_to_path(params.get("rootUri"))
+    if path:
+        return path
+    folders = params.get("workspaceFolders")
+    if isinstance(folders, list):
+        for item in folders:
+            uri = item.get("uri") if isinstance(item, dict) else item
+            path = _uri_to_path(uri)
+            if path:
+                return path
+    return None
+
+
+class ProjectHub:
+    """Per-connection project resolver for default roots and optional projectPath calls."""
+
+    def __init__(self, db_path: str | None = None, project: str | None = None):
+        self._queries: dict[str, Query] = {}
+        self._default: Query | None = None
+        self._root_hint = os.path.abspath(project) if project else None
+        self._roots_wanted = False
+        self._awaiting_roots = False
+        if db_path:
+            q = Query(db_path, project=project)
+            self._queries[os.path.normcase(q.db_path)] = q
+            self._default = q
+            if not self._root_hint:
+                self._root_hint = q.project or None
+        elif project:
+            self._try_default(project)
+
+    def _try_default(self, path: str) -> bool:
+        try:
+            q = self._open_project(path)
+        except Exception:
+            return False
+        self._default = q
+        return True
+
+    def _open_project(self, path: str) -> Query:
+        target = os.path.abspath(os.path.expanduser(os.fspath(path)))
+        if os.path.isfile(target):
+            target = os.path.dirname(target)
+        if not os.path.isdir(target):
+            raise ValueError(f"cppgraph: project path not found: {target}")
+        db, root = _discover_db(target)
+        key = os.path.normcase(os.path.abspath(db))
+        q = self._queries.get(key)
+        if q is None:
+            q = Query(db, project=root)
+            self._queries[key] = q
+        return q
+
+    def on_initialize(self, params: dict[str, Any]) -> None:
+        if self._default is not None:
+            return
+        hint = _root_hint_from_initialize(params)
+        if hint:
+            self._root_hint = os.path.abspath(hint)
+            if self._try_default(hint):
+                return
+        caps = params.get("capabilities") if isinstance(params, dict) else {}
+        if hint is None and isinstance(caps, dict) and "roots" in caps:
+            self._roots_wanted = True
+            return
+        self._try_default(os.getcwd())
+
+    def take_roots_request(self) -> str | None:
+        if self._roots_wanted:
+            self._roots_wanted = False
+            self._awaiting_roots = True
+            return "cppgraph-roots-1"
+        return None
+
+    def accept_roots(self, result: Any) -> None:
+        roots = result.get("roots") if isinstance(result, dict) else None
+        if isinstance(roots, list):
+            for item in roots:
+                uri = item.get("uri") if isinstance(item, dict) else item
+                path = _uri_to_path(uri)
+                if path and self._try_default(path):
+                    break
+        if self._default is None:
+            self._try_default(os.getcwd())
+        self._awaiting_roots = False
+
+    def resolve(self, project_path: Any = None) -> Query:
+        if project_path is not None and str(project_path).strip():
+            path = str(project_path).strip()
+            if not os.path.isabs(path):
+                base = (self._default.project if self._default and self._default.project
+                        else self._root_hint or os.getcwd())
+                path = os.path.join(base, path)
+            return self._open_project(path)
+        if self._default is not None:
+            return self._default
+        if self._awaiting_roots:
+            raise ValueError(
+                "No default cppgraph project yet while waiting for MCP workspace roots. "
+                "Pass projectPath to the cppgraph tool call."
+            )
+        if self._try_default(os.getcwd()):
+            return self._default
+        raise ValueError(
+            "No default cppgraph project found. Pass projectPath to the cppgraph tool call, "
+            "for example projectPath: D:/your/project, then run cppgraph init and cppgraph index if needed."
+        )
+
+    def close(self) -> None:
+        for q in list(self._queries.values()):
+            try:
+                q.close()
+            except Exception:
+                pass
+        self._queries.clear()
+        self._default = None
+
+
 def run_server(db_path: str | None = None, project: str | None = None) -> None:
-    root = os.path.abspath(project) if project else None
-    if not db_path:
-        db_path, root = _discover_db(project)
-    q = Query(db_path, project=root)
+    hub = ProjectHub(db_path=db_path, project=project)
+    roots_id: str | None = None
     try:
         while True:
             line = sys.stdin.buffer.readline()
@@ -650,17 +815,25 @@ def run_server(db_path: str | None = None, project: str | None = None) -> None:
             if not isinstance(msg, dict):
                 _write(_error(None, -32600, "Invalid Request"))
                 continue
-            response = _handle(q, msg)
+            if roots_id is not None and msg.get("id") == roots_id and "method" not in msg:
+                hub.accept_roots(msg.get("result"))
+                roots_id = None
+                continue
+            response = _handle(hub, msg)
             if response is not None:
                 _write(response)
+            if msg.get("method") == "initialize":
+                roots_id = hub.take_roots_request()
+                if roots_id:
+                    _write({"jsonrpc": "2.0", "id": roots_id, "method": "roots/list"})
     finally:
-        q.close()
+        hub.close()
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="cppgraph MCP stdio server")
-    parser.add_argument("--db", default=None, help="Path to .cppgraph/graph.db; omit to auto-discover from the current project")
-    parser.add_argument("--project", default=None, help="Project root (defaults to index metadata)")
+    parser.add_argument("--db", default=None, help="Optional pinned database; omit to resolve the current project dynamically")
+    parser.add_argument("--project", default=None, help="Optional project root; projectPath per tool call can override it")
     parser.add_argument("--version", action="store_true")
     args = parser.parse_args(argv)
     if args.version:

@@ -55,6 +55,7 @@ OPTIONS_CN = {
     'Source file to test parsing': '用于测试解析的源文件',
     'Python executable for client configuration': '客户端配置使用的 Python 可执行文件',
     'SQLite index file (default: project configuration)': 'SQLite 索引路径，默认读取工程配置',
+    'Optional pinned SQLite index; omit for project-neutral MCP configuration': '可选的固定 SQLite 索引；省略时使用与项目无关的 MCP 配置',
     'Output detail': '输出详细程度',
     'Character budget (minimum 256)': '输出字符上限，最少 256',
     '0 = all': '设为 0 显示全部',

@@ -30,6 +30,11 @@ TU 是按某套编译参数解析的翻译单元。一个头文件可能同时�
 | AST 按需查询 | [ast_query.py](../cppgraph/ast_query.py) 的 `ast_query` | 用编译库重新解析一个 TU，输出有深度/节点上限的 Clang cursor 树；只读、不改索引 |
 | 对外接口 | [cli.py](../cppgraph/cli.py)、[mcp_server.py](../cppgraph/mcp_server.py)、[report_options.py](../cppgraph/report_options.py) | CLI 参数、MCP schema、默认值和校验、共享查询逻辑 |
 
+## MCP 项目解析
+
+MCP 安装配置默认与项目无关（`args: ["-m", "cppgraph.mcp_server"]`，不写 `--db`）。`mcp_server.ProjectHub` 在 initialize 时读取客户端 `rootUri` / `workspaceFolders`；客户端声明 MCP roots 时发一次 `roots/list` 采用返回的 workspace root，否则回退到进程 cwd 向上查找 `.cppgraph`。每个 Query 工具接受可选的 `projectPath`（目录或文件），按解析后的项目根缓存独立 Query。没有默认项目时返回 `projectPath` 指引，不误用其他项目。显式 `--db` 仍可作为手动固定。Claude 本地写 `.mcp.json`、Codex 本地写 `.codex/config.toml`、DSH 用用户级 `cordis.patch.yml`（DSH 没有项目级层）。
+
+
 ## 索引模式
 
 | 模式 | 保留的数据 | 常见用途 |

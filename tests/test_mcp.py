@@ -196,3 +196,92 @@ def test_mcp_auto_discovery(tmp_path):
         except Exception:
             pass
         proc.wait(timeout=10)
+
+
+def _indexed_for_mcp(tmp_path):
+    proj = make_project(tmp_path)
+    assert main([
+        "init", "--project", str(proj),
+        "--compile-db", str(proj / "compile_commands.json"),
+        "--index", "--jobs", "1",
+    ]) == 0
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    return proj, env
+
+
+def _mcp_proc(cwd, env):
+    return subprocess.Popen(
+        [sys.executable, "-m", "cppgraph.mcp_server"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        cwd=str(cwd), env=env,
+    )
+
+
+def _initialize_payload(params=None):
+    base = {
+        "protocolVersion": "2025-06-18",
+        "capabilities": {},
+        "clientInfo": {"name": "pytest", "version": "0"},
+    }
+    if params:
+        base.update(params)
+    return {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": base}
+
+
+def test_mcp_project_path_without_default_project(tmp_path):
+    proj, env = _indexed_for_mcp(tmp_path)
+    proc = _mcp_proc(ROOT, env)
+    try:
+        _send(proc, _initialize_payload())
+        assert _recv(proc)["result"]["serverInfo"]["name"] == "cppgraph"
+        _send(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+        _send(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        tools = {t["name"]: t for t in _recv(proc)["result"]["tools"]}
+        assert "projectPath" in tools["cppgraph_search"]["inputSchema"]["properties"]
+        assert "projectPath" not in tools["cppgraph_help"]["inputSchema"]["properties"]
+
+        _send(proc, {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                     "params": {"name": "cppgraph_search", "arguments": {"query": "main"}}})
+        missing = _recv(proc)["result"]
+        assert not missing["isError"]
+        assert "projectPath" in missing["content"][0]["text"]
+
+        _send(proc, {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                     "params": {"name": "cppgraph_search",
+                                "arguments": {"query": "main", "projectPath": str(proj)}}})
+        found = _recv(proc)["result"]
+        assert not found["isError"]
+        assert "main" in found["content"][0]["text"]
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        proc.wait(timeout=10)
+
+
+def test_mcp_roots_list_selects_default_project(tmp_path):
+    proj, env = _indexed_for_mcp(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    proc = _mcp_proc(elsewhere, env)
+    try:
+        _send(proc, _initialize_payload({"capabilities": {"roots": {}}}))
+        assert _recv(proc)["result"]["serverInfo"]["name"] == "cppgraph"
+        root_request = _recv(proc)
+        assert root_request["method"] == "roots/list"
+        _send(proc, {"jsonrpc": "2.0", "id": root_request["id"],
+                     "result": {"roots": [{"uri": proj.as_uri(), "name": "cppgraph-test"}]}})
+        _send(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+        _send(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                     "params": {"name": "cppgraph_search", "arguments": {"query": "main"}}})
+        result = _recv(proc)["result"]
+        assert not result["isError"]
+        assert "main" in result["content"][0]["text"]
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        proc.wait(timeout=10)

@@ -1,3 +1,4 @@
+import json
 import sys
 
 from cppgraph.cli import main
@@ -50,7 +51,7 @@ def test_agent_menu_selects_one_client(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr("builtins.input", lambda prompt="": "1")
     assert main(["agent", "--local", "--print", "--project", str(proj), "--db", db]) == 0
     out = capsys.readouterr().out
-    assert "Claude Code: local scope" in out
+    assert "Claude Code: write" in out and ".mcp.json" in out
     assert "Codex:" not in out
     assert "DeepSeek Harness:" not in out
 
@@ -62,7 +63,7 @@ def test_agent_menu_selects_multiple_clients(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr("builtins.input", lambda prompt="": "1,2")
     assert main(["agent", "--local", "--print", "--project", str(proj), "--db", db]) == 0
     out = capsys.readouterr().out
-    assert "Claude Code: local scope" in out
+    assert "Claude Code: write" in out and ".mcp.json" in out
     assert "Codex:" in out
     assert "DeepSeek Harness:" not in out
 
@@ -73,3 +74,25 @@ def test_agent_non_interactive_requires_client(monkeypatch, capsys, tmp_path):
     assert main(["agent", "--local", "--print", "--project", str(proj)]) == 2
     out = capsys.readouterr()
     assert "needs --client" in (out.out + out.err)
+
+
+def test_agent_default_writes_project_neutral_mcp_configs(tmp_path, monkeypatch, capsys):
+    proj = make_project(tmp_path)
+    monkeypatch.setenv("DSH_HOME", str(tmp_path / "dsh-home"))
+
+    assert main(["agent", "--client", "claude", "--local", "--project", str(proj)]) == 0
+    claude = json.loads((proj / ".mcp.json").read_text(encoding="utf-8"))
+    claude_args = claude["mcpServers"]["cppgraph"]["args"]
+    assert "--db" not in claude_args
+
+    assert main(["agent", "--client", "codex", "--local", "--project", str(proj)]) == 0
+    codex = (proj / ".codex" / "config.toml").read_text(encoding="utf-8")
+    assert "[mcp_servers.cppgraph]" in codex
+    assert "cppgraph.mcp_server" in codex and "--db" not in codex
+
+    assert main(["agent", "--client", "dsh", "--local", "--project", str(proj)]) == 0
+    dsh = (tmp_path / "dsh-home" / "cordis.patch.yml").read_text(encoding="utf-8")
+    assert "serverName: cppgraph" in dsh
+    assert "cppgraph.mcp_server" in dsh and "--db" not in dsh
+    out = capsys.readouterr().out
+    assert "project-neutral" in out

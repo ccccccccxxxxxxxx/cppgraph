@@ -326,7 +326,7 @@ def cmd_agent(args: argparse.Namespace) -> int:
     db = os.path.abspath(args.db or cfg.get("db_path") or default_db_path(project))
     python = args.python or sys.executable
     scope = args.scope or "local"
-    use_db = scope == "global"
+    use_db = args.db is not None
     if args.client is None:
         if not sys.stdin.isatty():
             print(
@@ -355,31 +355,34 @@ def cmd_agent(args: argparse.Namespace) -> int:
                     python,
                     db,
                     print_only=args.print,
-                    scope="user" if scope == "global" else "local",
+                    scope="user" if scope == "global" else "project",
                     use_db=use_db,
                 )
             )
         elif name == "codex":
             out.append(
                 install_codex(
-                    project, python, db, print_only=args.print, use_db=use_db, replace=True
+                    project, python, db, print_only=args.print, use_db=use_db, replace=True,
+                    scope="local" if scope == "local" else "user",
                 )
             )
         elif name == "dsh":
             out.append(
                 install_dsh(
-                    project, python, db, print_only=args.print, use_db=True, replace=True
+                    project, python, db, print_only=args.print, use_db=use_db, replace=True
                 )
             )
     print("\n".join(x for x in out if x))
     if not args.print:
-        if scope == "local":
-            print(
-                "\nlocal: Claude uses local scope. Codex discovers the project from its "
-                "working directory. DSH uses the project DB in its user-level entry."
-            )
-        else:
-            print(f"\nglobal: a fixed DB is configured: {db}")
+        print(
+            "\nThe MCP config is project-neutral by default: cppgraph resolves the project "
+            "from MCP workspace roots or process cwd, and every project tool accepts projectPath."
+        )
+        if use_db:
+            print(f"Pinned DB (explicit --db): {db}")
+        if scope == "local" and "dsh" in clients:
+            print("DeepSeek Harness has no project-level MCP layer; its shared config is "
+                  "project-neutral and uses roots/list or projectPath.")
     if not os.path.isfile(db):
         print(
             f"warning: index not found: {db}; run `cppgraph init` and "
@@ -1133,7 +1136,7 @@ Command format:
     )
     pagent.add_argument("-p", "--project", metavar="DIR", default=None, help="Project root directory")
     pagent.add_argument("--python", default=None, help="Python executable for client configuration")
-    pagent.add_argument("--db", default=None, help="SQLite index file (default: project configuration)")
+    pagent.add_argument("--db", default=None, help="Optional pinned SQLite index; omit for project-neutral MCP configuration")
     pagent.add_argument("--print", action="store_true", help="Only print the configuration")
     pagent.set_defaults(func=cmd_agent)
 

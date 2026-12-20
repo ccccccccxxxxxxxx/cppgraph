@@ -121,7 +121,7 @@ cppgraph check
 cppgraph index
 cppgraph status
 cppgraph agent --local        :: 当前项目
-cppgraph agent --global       :: 全局（固定 DB）
+cppgraph agent --global       :: 全局（项目无关；默认不固定 DB）
 
 :: 补充主 compile DB 之外的源码
 cppgraph sources add --name foo --source-dir "libs/foo/src" --include "libs/foo/include"
@@ -146,7 +146,7 @@ cd /d D:\proj
 
 cppgraph agent --local --print   :: 预览
 cppgraph agent --local           :: 交互式选择客户端
-cppgraph agent --global          :: 全局（固定 DB）
+cppgraph agent --global          :: 全局（项目无关；默认不固定 DB）
 cppgraph agent --local --client claude
 cppgraph agent --local --client all
 ```
@@ -163,12 +163,10 @@ cppgraph agent --local --client all
 
 可多选，例如 `1,3`。非交互环境必须显式传 `--client claude|codex|dsh|all`。
 
-- `--local` 下 Claude 使用项目私有配置，Codex 从客户端工作目录查找项目。
-  DSH 的用户级条目显式指定当前项目的数据库绝对路径。切换项目时请在新项目下重新执行 `cppgraph agent --client dsh`。
-- `--global`：Claude 使用 **user scope**；Codex/DSH 写显式固定 DB。适合一台机器只分析
-  一个项目。
-- `cppgraph install` 仍然保留：Claude 写项目 `.mcp.json`（project scope），Codex/DSH
-  写固定 DB。两种方式选一种，别同时配。
+- `--local`：Claude 写项目根 `.mcp.json`；Codex 写项目根 `.codex/config.toml`（Codex 需将项目标记为 trusted）；DSH 只有用户级共享配置。
+- `--global`：Claude 使用 user scope；Codex/DSH 写用户级配置。**默认的 agent 配置不再写 `--db`**。
+- MCP server 在初始化时从客户端 `rootUri` / `workspaceFolders`、MCP `roots/list` 或进程 cwd 解析当前项目；所有项目查询工具还接受可选的 `projectPath`。只有显式 `--db` 才固定索引路径。
+- `cppgraph install` 是旧的兼容入口，同样不再固定 DB。
 
 ### CLI 命令速查
 
@@ -345,26 +343,23 @@ python -m cppgraph install --client dsh    --project D:\proj
     "cppgraph": {
       "type": "stdio",
       "command": "<被放行的 python.exe>",
-      "args": ["-m", "cppgraph.mcp_server", "--db", "<project>/.cppgraph/graph.db"]
+      "args": ["-m", "cppgraph.mcp_server"]
     }
   }
 }
 ```
 
-或：`claude mcp add --transport stdio cppgraph -- <python> -m cppgraph.mcp_server --db <db>`。
+或：`claude mcp add --transport stdio cppgraph -- <python> -m cppgraph.mcp_server`。
 
 ### Codex
 
-```bash
-codex mcp add cppgraph -- <python> -m cppgraph.mcp_server --db <db>
-```
-
+项目级配置由 `cppgraph agent --local --client codex` 写到 `<project>/.codex/config.toml`；
 等价于 `~/.codex/config.toml`：
 
 ```toml
 [mcp_servers.cppgraph]
 command = "<python>"
-args = ["-m", "cppgraph.mcp_server", "--db", "<db>"]
+args = ["-m", "cppgraph.mcp_server"]
 ```
 
 ### DeepSeek Harness (`dsh`)
@@ -380,7 +375,7 @@ args = ["-m", "cppgraph.mcp_server", "--db", "<db>"]
         serverName: cppgraph
         transport: stdio
         command: "<python>"
-        args: ["-m", "cppgraph.mcp_server", "--db", "<db>"]
+        args: ["-m", "cppgraph.mcp_server"]
 ```
 
 前置条件：该 dsh profile 需已安装插件

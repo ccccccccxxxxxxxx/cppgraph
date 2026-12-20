@@ -29,7 +29,7 @@ python -m cppgraph status --project D:\proj
 python -m cppgraph callers SomeFunction --project D:\proj
 python -m cppgraph path main SomeFunction --project D:\proj
 
-:: 5. 接入客户端（--local 为当前项目；--global 写固定 DB）
+:: 5. 接入客户端（默认不写项目 DB 路径；MCP 会从 workspace root / projectPath 动态选择项目）
 python -m cppgraph agent --local  --project D:\proj
 python -m cppgraph agent --global --project D:\proj
 ```
@@ -1006,11 +1006,24 @@ cppgraph agent --local
 cppgraph agent --global
 ```
 
-- `agent --local` 下 Claude 用 local scope，Codex 从客户端工作目录向上找 `.cppgraph/config.json`。
-  DSH 用户级条目带项目数据库的绝对路径，切换项目后重新运行 `cppgraph agent --client dsh`。
-- `agent --global`：Claude 用 user scope；Codex/DSH 写显式固定 DB。
-- 不带 `--client` 时显示二级菜单（1 Claude / 2 Codex / 3 DSH / 4 全部 / 0 取消），
-  可多选如 `1,3`；非交互环境必须显式 `--client`。
+从当前版本开始，`agent` 生成的 MCP 配置默认不含 `--db`，启动参数只有：
+
+```text
+-m cppgraph.mcp_server
+```
+
+MCP 服务启动时从以下优先级确定当前项目：
+
+1. 客户端 `initialize` 里的 `rootUri` / `workspaceFolders`；
+2. 客户端支持 MCP roots 时发起的 `roots/list`；
+3. 最后回退到进程当前目录向上找 `.cppgraph/`。
+
+此外，所有项目查询工具（`cppgraph_search`、`cppgraph_callers`、`cppgraph_status` 等）都接受可选的 `projectPath` 参数，可传项目根目录或文件路径。没有默认项目时，工具会返回“请传 projectPath”的提示，而不是连到别的项目。
+
+- `agent --local`：Claude 写项目根 `.mcp.json`（project scope）；Codex 写项目根 `.codex/config.toml`（Codex 要在该项目里标记 trusted 后才启用）；DSH 只有用户级配置，写入的是不带项目路径的共享配置。
+- `agent --global`：Claude 用 user scope；Codex/DSH 写用户级配置，但默认同样不固定 DB 路径。
+- 只有显式传 `--db <path>` 时才会把绝对 DB 路径写进配置，作为手动固定的例外。
+- 不带 `--client` 时显示二级菜单（1 Claude / 2 Codex / 3 DSH / 4 全部 / 0 取消），可多选如 `1,3`；非交互环境必须显式 `--client`。
 
 ### 7.2 先看配置（install 兼容）
 
@@ -1018,7 +1031,7 @@ cppgraph agent --global
 python -m cppgraph install --client print --project D:\proj
 ```
 
-会打印 Claude `.mcp.json`、Codex 命令/TOML、DSH YAML，以及 MCP 启动命令。
+会打印 Claude 项目配置、Codex 配置、DSH YAML 和 MCP 启动命令。`install` 是旧入口，写入的配置也默认项目无关（不含绝对 DB 路径）。
 
 **命令行里的 Python 必须是加密机上被放行的那个解释器完整路径。** 不确定时：
 
@@ -1029,11 +1042,10 @@ python -m cppgraph install --client print --project D:\proj --python "C:\path\to
 ### 7.3 Claude Code
 
 ```cmd
-python -m cppgraph install --client claude --project D:\proj
+python -m cppgraph agent --client claude --local --project D:\proj
 ```
 
-会在项目根写 `.mcp.json`（project scope）。也可以用 `cppgraph agent --local`（local
-scope）或 `cppgraph agent --global`（user scope）：
+会在项目根写 `.mcp.json`（project scope），内容不包含固定 DB：
 
 ```json
 {
@@ -1041,44 +1053,38 @@ scope）或 `cppgraph agent --global`（user scope）：
     "cppgraph": {
       "type": "stdio",
       "command": "C:\\path\\to\\python.exe",
-      "args": ["-m", "cppgraph.mcp_server", "--db", "D:\\proj\\.cppgraph\\graph.db"]
+      "args": ["-m", "cppgraph.mcp_server"]
     }
   }
 }
 ```
 
-也可以用 CLI：
+`--global` 使用 user scope；也可以在项目根手工执行：
 
 ```cmd
-claude mcp add --transport stdio cppgraph -- "C:\path\to\python.exe" -m cppgraph.mcp_server --db "D:\proj\.cppgraph\graph.db"
+claude mcp add --transport stdio cppgraph -- "C:\path\to\python.exe" -m cppgraph.mcp_server
 ```
 
-重启 Claude Code，`/mcp` 或 `claude mcp list` 应能看到 `cppgraph`。
+重启 Claude Code，`/mcp` 或 `claude mcp list` 应能看到 `cppgraph`。当前项目由 Claude 的 workspace root/roots 或 cwd 解析；也可以给任何工具调用传 `projectPath`。
 
 ### 7.4 Codex
 
 ```cmd
-python -m cppgraph install --client codex --project D:\proj
+python -m cppgraph agent --client codex --local --project D:\proj
 ```
 
-底层执行：
-
-```cmd
-codex mcp add cppgraph -- "C:\path\to\python.exe" -m cppgraph.mcp_server --db "D:\proj\.cppgraph\graph.db"
-```
-
-验证：
-
-```cmd
-codex mcp list
-```
-
-配置落在 `~/.codex/config.toml`：
+`--local` 直接写项目根 `.codex/config.toml`（Codex 的 project config layer，需要在 Codex 里信任该项目才会生效），不再固定绝对 DB 路径：
 
 ```toml
 [mcp_servers.cppgraph]
 command = "C:\\path\\to\\python.exe"
-args = ["-m", "cppgraph.mcp_server", "--db", "D:\\proj\\.cppgraph\\graph.db"]
+args = ["-m", "cppgraph.mcp_server"]
+```
+
+`--global` 才通过 `codex mcp add` 写用户配置。验证：
+
+```cmd
+codex mcp list
 ```
 
 ### 7.5 DeepSeek Harness（dsh）
@@ -1087,10 +1093,10 @@ args = ["-m", "cppgraph.mcp_server", "--db", "D:\\proj\\.cppgraph\\graph.db"]
 
 ```cmd
 dsh plugin --profile <profile> add @deepseek-ai/dsh-mcp-client
-python -m cppgraph install --client dsh --project D:\proj
+python -m cppgraph agent --client dsh --local --project D:\proj
 ```
 
-追加到 `%USERPROFILE%\.dsh\cordis.patch.yml`（或 `$DSH_HOME`）：
+DSH 只有用户级 MCP 配置（没有项目级层），所以即使 `--local` 也写 `%USERPROFILE%\.dsh\cordis.patch.yml`（或 `$DSH_HOME`）。但配置已经是**项目无关**的，不再把当前项目的 DB 路径写进去：
 
 ```yaml
 - insert:
@@ -1100,8 +1106,10 @@ python -m cppgraph install --client dsh --project D:\proj
         serverName: cppgraph
         transport: stdio
         command: "C:\\path\\to\\python.exe"
-        args: ["-m", "cppgraph.mcp_server", "--db", "D:\\proj\\.cppgraph\\graph.db"]
+        args: ["-m", "cppgraph.mcp_server"]
 ```
+
+DSH 会话通过 `roots/list` 告诉 server 当前 workspace；若客户端不支持，则在工具调用里传 `projectPath`。切项目不用再重新安装或覆盖全局配置。
 
 验证配置能被解析：
 
@@ -1173,6 +1181,8 @@ cppgraph help troubleshooting --cn
 | `cppgraph_help` | `topic`（默认 overview）、`language`（en 或 cn）、`max_chars` |
 | `cppgraph_status` | `detail`, `max_chars` |
 | `cppgraph_diagnostics` | `file`, `tu`, `function`, `severity`, `message`, `origin`, `group_by`, `limit`, `cursor` |
+
+除 `cppgraph_help` 外，所有查询工具都额外接受可选的 `projectPath`（项目根目录或文件路径）。不传时使用 MCP root / `roots/list` 解析的默认项目；传了则本次调用访问该项目的索引。
 
 ### 7.8 分页、诊断与查询范围
 
@@ -1291,9 +1301,9 @@ AST 里有符号，通常不影响调用图；这些诊断会出现在 `doctor` 
 ### 9.6 客户端看不到 `cppgraph_*` 工具
 
 - 确认 MCP 配置里的 `command` 是**完整 python.exe 路径**。
-- 确认 `--db` 指向存在的索引库；手动跑一次：
+- 默认配置不写 `--db`。确认客户端提供的 workspace root / `roots/list` 能解析到有索引的项目，或给工具调用传 `projectPath`。也可在项目目录手动跑一次：
   ```cmd
-  "<python>" -m cppgraph.mcp_server --db "<db>"
+  "<python>" -m cppgraph.mcp_server
   ```
   然后发一行 `initialize`，看是否有响应。
 - Claude：`claude mcp list`；Codex：`codex mcp list`；DSH：`dsh --dump-config`。
@@ -1304,7 +1314,7 @@ AST 里有符号，通常不影响调用图；这些诊断会出现在 `doctor` 
 ```cmd
 codex mcp get cppgraph
 codex mcp remove cppgraph
-codex mcp add cppgraph -- "<python>" -m cppgraph.mcp_server --db "<db>"
+codex mcp add cppgraph -- "<python>" -m cppgraph.mcp_server
 ```
 
 ### 9.8 DSH 找不到工具

@@ -45,3 +45,7 @@ Clang USR 优先标识符号，缺失时退回包含源码位置的标识。限�
 ## 08　工具链诊断与项目诊断分开
 
 提取版本 14 给 `diagnostics` 增加 `origin`：来自系统头（`SourceLocation.is_in_system_header`）或编译器内建名（`__builtin*`，以及未声明但形如 `__*` 的内建名）的诊断归为 `toolchain`，其余为 `project`。libclang 解析固定追加 `-ferror-limit=0`，避免 20 条工具链错误截断后面的项目代码。工具链诊断保留原始 severity、位置和 extras，但不计入 TU 的 `errors`，因此只含工具链诊断的 TU 为 success。`status` 单独给出工具链诊断数量/TU 数及 `--origin toolchain` 提示；`diagnostics` 默认只显示 project，`--origin toolchain|all` 展开，`--group-by origin` 汇总。旧库缺列时只读兼容，下一次可写打开迁移为 project，并因提取版本变化重建。内建名启发式会保守漏判或把极少数保留名误归为工具链，原始诊断始终可查。见 [工具链诊断测试](../tests/test_toolchain_diagnostics.py)。
+
+## 08　MCP 配置与项目绑定分离
+
+安装配置只描述如何启动 stdio server，不写项目 DB 路径。会话通过 initialize 的 workspace root、MCP roots/list、cwd 或每次调用的可选 projectPath 选择项目；多个项目按根缓存独立 Query。这样 Claude/Codex/DSH 的全局配置可以共享而不互相覆盖。显式 --db 只用于手动固定。参考 @colbymchenry/codegraph 1.6.7 的 roots/list + projectPath 设计。见 [MCP/agent 测试](../tests/test_mcp.py) 和 [USAGE](USAGE.md)。

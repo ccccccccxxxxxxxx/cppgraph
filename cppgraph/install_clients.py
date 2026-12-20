@@ -86,6 +86,30 @@ def install_claude(
     return f"Claude Code: configured {scope} scope."
 
 
+def _codex_table(python: str, args: list[str]) -> str:
+    return chr(10).join([
+        "[mcp_servers.cppgraph]",
+        f"command = {json.dumps(python)}",
+        f"args = {json.dumps(args)}",
+        "",
+    ])
+
+
+def _remove_codex_cppgraph_table(text: str) -> str:
+    """Drop our TOML table, leaving surrounding user config intact."""
+    out: list[str] = []
+    skipping = False
+    for line in text.splitlines():
+        if re.match(r"^\s*\[mcp_servers\.cppgraph\]\s*(?:#.*)?$", line):
+            skipping = True
+            continue
+        if skipping and re.match(r"^\s*\[", line):
+            skipping = False
+        if not skipping:
+            out.append(line)
+    return chr(10).join(out).rstrip() + (chr(10) if out else "")
+
+
 def install_codex(
     project: str,
     python: str,
@@ -93,17 +117,28 @@ def install_codex(
     print_only: bool = False,
     use_db: bool = True,
     replace: bool = False,
+    scope: str = "user",
 ) -> str:
     args = server_args(db if use_db else None)
+    if scope == "local":
+        path = Path(project) / ".codex" / "config.toml"
+        block = _codex_table(python, args)
+        lines = [
+            f"Codex: write {path}",
+            block,
+            "Codex loads this project layer only in a project marked trusted.",
+        ]
+        if print_only:
+            return chr(10).join(lines)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        existing = path.read_text(encoding="utf-8-sig") if path.exists() else ""
+        existing = _remove_codex_cppgraph_table(existing)
+        content = (existing.rstrip() + chr(10) + chr(10) if existing.strip() else "") + block
+        path.write_text(content, encoding="utf-8")
+        return f"Codex: updated {path} (project layer; trust this project in Codex for it to take effect)"
+
     cmd = ["codex", "mcp", "add", "cppgraph", "--", python] + args
-    toml = (
-        "[mcp_servers.cppgraph]"
-        + chr(10)
-        + f"command = {json.dumps(python)}"
-        + chr(10)
-        + f"args = {json.dumps(args)}"
-        + chr(10)
-    )
+    toml = _codex_table(python, args)
     lines = [
         "Codex: " + " ".join(cmd),
         "Equivalent ~/.codex/config.toml entry:",
@@ -215,13 +250,15 @@ def install(
     db = os.path.abspath(db or os.path.join(project, ".cppgraph", "graph.db"))
     out: list[str] = []
     wanted = ["claude", "codex", "dsh"] if client == "all" else [client]
+    # Project-neutral by default: MCP resolves the workspace root or receives
+    # projectPath per call. Explicitly pinned DBs are only an agent-command opt-in.
     for name in wanted:
         if name == "claude":
-            out.append(install_claude(project, python, db, print_only))
+            out.append(install_claude(project, python, db, print_only, use_db=False))
         elif name == "codex":
-            out.append(install_codex(project, python, db, print_only))
+            out.append(install_codex(project, python, db, print_only, use_db=False))
         elif name == "dsh":
-            out.append(install_dsh(project, python, db, print_only))
+            out.append(install_dsh(project, python, db, print_only, use_db=False))
         else:
             out.append(f"Unknown client: {name}")
     return "\n\n".join(out)

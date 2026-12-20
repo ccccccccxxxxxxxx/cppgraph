@@ -434,7 +434,7 @@ cd /d D:\proj
 
 cppgraph agent --local --print   :: 先预览
 cppgraph agent --local           :: 交互式选择客户端
-cppgraph agent --global          :: 全局（固定 DB）
+cppgraph agent --global          :: 用户级配置（默认不固定 DB）
 cppgraph agent --local --client all
 ```
 
@@ -450,13 +450,12 @@ cppgraph agent --local --client all
 
 可多选（如 `1,3`）；非交互环境必须显式传 `--client`。
 
-- `--local`：Claude 用 **local scope**（项目私有、不进 Git、不需要项目批准）；
-  Codex 从客户端当前目录向上找 `.cppgraph/config.json`。DSH 用户级条目带 `--db` 绝对路径，
-  切换项目后需要在新项目下重新运行 `cppgraph agent --client dsh`。
-- `--global`：Claude 用 **user scope**；Codex/DSH 写显式固定 DB。适合一台机器只分析一个项目。
+- `--local`：Claude 写项目根 `.mcp.json`；Codex 写项目根 `.codex/config.toml`（需在 Codex 中把项目标记为 trusted）；DSH 只有用户级共享配置。
+- `--global`：Claude 用 **user scope**；Codex/DSH 写用户级配置。默认所有配置都不写 `--db`。
+- MCP 服务从 `initialize` 的 `rootUri` / `workspaceFolders`、MCP `roots/list` 或进程 cwd 解析当前项目；每个查询工具还接受 `projectPath`。只有显式传 `--db` 才固定 DB。
 - `--client claude|codex|dsh` 可只配置一个；`--print` 只预览。
 
-旧的 `install` 命令仍然可用（Claude 写项目 `.mcp.json`，Codex/DSH 固定 DB）：
+旧的 `install` 命令仍然可用，同样默认项目无关、不固定 DB：
 
 ```cmd
 cppgraph install --client print
@@ -465,7 +464,7 @@ cppgraph install --client all --python "C:\Users\<user>\AppData\Local\Programs\P
 
 然后**重启客户端**。在 Claude Code 里 `/mcp` 应能看到 `cppgraph`。
 
-MCP 工具（16 个）：
+MCP 工具（20 个）：
 
 ```text
 cppgraph_search  cppgraph_node     cppgraph_callers   cppgraph_callees
