@@ -57,7 +57,7 @@ GUIDES = {"modes": MODES, "performance": PERFORMANCE, "recovery": RECOVERY,
           "troubleshooting": TROUBLESHOOTING}
 
 EVIDENCE = "Unresolved call evidence requires standard mode. Indirect targets are not inferred."
-REFERENCES = "Lists indexed semantic references (use sites) with file:line and context. Not variable dataflow."
+REFERENCES = "Lists indexed semantic references (use sites) with file:line and context. Not variable dataflow. For only declaration/definition locations, use cppgraph_declarations or cppgraph_node."
 AST_NOTE = "Reparses one translation unit on demand with libclang and prints a bounded Clang AST cursor tree. Read-only."
 DECLARATIONS_NOTE = "Lists declaration/prototype and definition sites recovered from indexed node variants."
 TYPE_DEFINITION_NOTE = "Resolves the declared type with libclang and returns its type definition site."
@@ -70,7 +70,7 @@ NOTES = {
     "declarations": DECLARATIONS_NOTE,
     "type_definition": TYPE_DEFINITION_NOTE,
     "type_hierarchy": TYPE_HIERARCHY_NOTE,
-    "status": "Check the mode and project parse success rate before interpreting missing results. Use a separate target database for another build, or pass projectPath to MCP tools.",
+    "status": "MCP calls default to detail=summary; pass detail=normal or full for paths and compile inputs. Check the mode and project parse success rate before interpreting missing results. Use a separate target database for another build, or pass projectPath to MCP tools.",
     "watch": "Uses the current index mode by default. See cppgraph help performance.",
     "mcp": "Use mcp reload to re-register user-level MCP config or mcp uninstall to remove it. MCP config is project-neutral; projects resolve by workspace root/roots/list or projectPath.",
     "diagnostics": "Project diagnostics are shown by default. Diagnostics caused by toolchain headers or compiler intrinsics are classified as toolchain: use --origin toolchain to expand them, or --origin all for both. detail=full with group_by=none also shows libclang ranges, notes, fix-its, category and option; fix-its are not applied.",

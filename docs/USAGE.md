@@ -677,38 +677,54 @@ note: only a declaration was indexed; no definition belongs to this compile DB.
 ```cmd
 python -m cppgraph callers Scope_Init --project D:\proj
 python -m cppgraph callers Scope_Init --project D:\proj --depth 3 --limit 50
+python -m cppgraph callers Scope_Init --project D:\proj --caller "main" --site-limit 0
 ```
 
 ```text
-Callers of Scope_Init [function] (upstream, depth 1):
-  [depth 1] 1 symbol(s)
-  - main [function]  Src/main.cpp:25  (via call at Src/main.cpp:40)
+Callers of Scope_Init [function] (depth 1):
+  [depth 1] 1 symbol(s), 4 call site(s)
+  - main [function]  Src/main.cpp:25  — 4 call site(s)
+      via call at Src/main.cpp:40:5 [direct]
+      via call at Src/main.cpp:71:3 [direct]
+      via call at Src/main.cpp:96:9 [direct]
+      ... 1 more call site(s) not shown; use cppgraph_callers "Scope_Init" --caller id:... --site-limit 0 to see all.
 ```
 
+计数分两类：`symbol(s)` 是不同 caller 函数的数量，`call site(s)` 是源码调用位置的数量。
+同一个 caller 调用多次仍计为 1 个 caller，但每次调用各算一个 call site。
+每个 caller 默认预览前 3 个调用点（`--site-limit 3`），`--site-limit 0` 显示全部；
+超过 `--limit` 的 caller 和超过 `--site-limit` 的调用点都会明确提示剩余数量及继续查询的方法。
+`--caller <限定名或 id:<USR>>` 只查看一个 caller 并拿全它的调用点。
+
 - 会展开**虚函数族**：基类虚函数的调用者、各派生类 override 的调用者合并展示。
-- `depth` 是层数，`limit` 是每层最多显示多少。
-- 输出里的 `via call at` 是**调用点**，不是定义点。
+- `depth` 是层数，`limit` 是每层最多显示多少个 caller 符号。
+- 输出里的 `via call at` 是**调用点**，不是定义点；`via registration at` 是注册点。
 
 ### 5.4 `callees`：它调用了谁（下游）
 
 ```cmd
 python -m cppgraph callees Scope_Init --project D:\proj
 python -m cppgraph callees Derived::f --project D:\proj --depth 2
+python -m cppgraph callees Scope_Init --project D:\proj --callee "ComputePhaseInc" --site-limit 0
 ```
 
 ```text
-Callees of Scope_Init [function] (downstream, depth 1):
-  [depth 1] 3 symbol(s)
-  - ComputePhaseInc [function]  Src/scope.cpp:68  (via call at Src/scope.cpp:252)
-  - BuildSineLut [function]  Src/scope.cpp:59
-  - TimerInit [function]  Src/scope.cpp:212
+Callees of Scope_Init [function] (depth 1):
+  [depth 1] 3 symbol(s), 3 call site(s)
+  - ComputePhaseInc [function]  Src/scope.cpp:68  — 1 call site(s)
+      via call at Src/scope.cpp:252:5 [direct]
+  - BuildSineLut [function]  Src/scope.cpp:59  — 1 call site(s)
+      via call at Src/scope.cpp:201:9 [direct]
+  - TimerInit [function]  Src/scope.cpp:212  — 1 call site(s)
+      via call at Src/scope.cpp:260:5 [direct]
 ```
 
 `callees` 只报**指定符号自身**的调用（不把虚函数族混进起点，否则直接调用会被当成
 “已访问”而漏掉）。想看虚函数改写者各自调了什么，分别查它们。
 
-> 需要**完整下游列表**时用 `callees --depth N`；`call_tree` 是展示树，会受
-> `--max-nodes` / `--max-children` 截断（截断时会明确提示）。
+`callees` 与 `callers` 一样：每个 callee 默认预览前 3 个调用点，`--site-limit 0` 显示全部，
+`--callee` 下钻到单个 callee。`call_tree` 是展示树，会受 `--max-nodes` / `--max-children` 截断
+（截断时会明确提示）。
 
 ### 5.5 `tree`：调用树
 
@@ -854,7 +870,7 @@ python -m cppgraph change-impact --diff change.json --format json --output impac
 
 常用参数：`--diff FILE`（必填，`-` 读 stdin）、`--project DIR`（默认 report 的 `root_new`）、`--db DB`、`--depth N`、`--limit N`、`--max-symbols N`、`--format text|json`、`--output FILE`。它只给静态证据，不判断业务风险；`coverage_note` 和 warnings 应交给 Agent 一并考虑。
 
-MCP 中提供同名工具 `cppgraph_change_impact`：必填 `diff`（CodeDiff JSON 路径，绝对或相对 `projectPath`），可选 `projectPath`、`depth`、`limit`、`max_symbols`、`max_chars`。默认 `max_chars=12000`；超出预算时返回仍是合法 JSON 的精简结果（带 `truncated: true`），不会从中间截断。CLI 仍可用于完整落盘报告。
+MCP 中提供同名工具 `cppgraph_change_impact`：必填 `diff`（CodeDiff JSON 路径，绝对或相对 `projectPath`），可选 `projectPath`、`depth`、`limit`、`max_symbols`、`max_chars`。默认 `max_chars=12000`；超出预算时返回仍是合法 JSON 的精简结果（带 `truncated: true`），不会从中间截断。工具声明 `outputSchema`，结果同时返回 `structuredContent` 对象和等值的 `content[].text` JSON（兼容只读 text 的客户端）。CLI 仍可用于完整落盘报告。
 
 ### 5.12 `cycles`：循环 include
 
@@ -1123,8 +1139,8 @@ cppgraph help troubleshooting --cn
 |---|---|
 | `cppgraph_search` | `query`, `limit` |
 | `cppgraph_node` | `symbol`，或 `file` + `start` / `end` |
-| `cppgraph_callers` | `symbol`, `depth`, `limit`, `relation` |
-| `cppgraph_callees` | `symbol`, `depth`, `limit`, `relation` |
+| `cppgraph_callers` | `symbol`, `depth`, `limit`, `relation`, `site_limit`, `caller` |
+| `cppgraph_callees` | `symbol`, `depth`, `limit`, `relation`, `site_limit`, `callee` |
 | `cppgraph_call_tree` | `symbol`, `direction`(`callees`/`callers`), `depth`, `max_nodes`, `max_children` |
 | `cppgraph_path` | `from`, `to`, `max_paths`, `max_depth` |
 | `cppgraph_impact` | `symbol`, `depth`, `limit` |
@@ -1143,7 +1159,7 @@ cppgraph help troubleshooting --cn
 | `cppgraph_status` | `detail`, `max_chars` |
 | `cppgraph_diagnostics` | `file`, `tu`, `function`, `severity`, `message`, `origin`, `group_by`, `limit`, `cursor` |
 
-除 `cppgraph_help` 外，所有查询工具都额外接受可选的 `projectPath`（项目根目录或文件路径）。不传时使用 MCP root / `roots/list` 解析的默认项目；传了则本次调用访问该项目的索引。
+除 `cppgraph_help` 外，所有查询工具都额外接受可选的 `projectPath`（项目根目录或文件路径）。不传时使用 MCP root / `roots/list` 解析的默认项目；传了则本次调用访问该项目的索引。`cppgraph_status` 的 MCP 调用默认 `detail=summary`，不含数据库路径和编译输入；要看路径或完整编译输入时显式传 `detail=normal` 或 `detail=full`。
 
 ### 7.8 分页、诊断与查询范围
 
@@ -1298,7 +1314,7 @@ python -m pytest -q --basetemp .pytest-tmp
 1. **已启动的 MCP 服务进程不会加载新代码**。升级 wheel/源码后，必须重启 Claude Code、
    Codex、dsh，或结束旧的 `cppgraph.mcp_server` 进程。
 2. **旧索引没有新的 `registers` 边**。`cppgraph status` 的 `edges` 里没有 `registers`，
-   说明索引还是旧的；运行 `cppgraph index`（0.6.0 会检测 extraction 版本变化，如 15→23，并自动全量重建）
+   说明索引还是旧的；运行 `cppgraph index`（0.6.0 会检测 extraction 版本变化，如 24→25，并自动全量重建）
    或 `cppgraph index --force`。
 3. 确认实际使用的是哪个包：
 
@@ -1613,10 +1629,12 @@ scripts\setup.cmd -Project D:\proj -Keil ^
 - **索引后查询为空**：先 `cppgraph status` 看 `stale files`；叶子函数下游为空是正常的。
 
 
-## 提取版本 23 的使用说明
+## 提取版本 25 的使用说明
 
 旧索引需用原构建配置重新运行 `cppgraph index`。命名目标例如 `cppgraph index --target debug --compile-db build/debug`，另需重复原有筛选和编码等参数。只支持同提取版本增量更新。
 
-`Project parse success rate` 表示项目解析成功比例。系统头或明确的未知内建诊断按工具链告警统计，原始严重性仍可查。仅以双下划线开头的项目标识符不自动降级。
+提取版本 25 为调用边的主键补上 `col`：同一个 caller 在同一行多次调用同一 callee 时不再合并，每个调用点都会保留。`callers` / `callees` 按调用点统计；每个符号默认预览 3 个位置，`--site-limit 0` 看全部，`--caller` / `--callee` 可下钻到单个节点。
+
+`Project parse success rate` 表示项目解析成功比例。系统头诊断、明确的未知内建诊断，以及 note 证明来自同名 `__*` 宏展开（例如 CMSIS `__DMB` 展开成 `__dmb`）的 ARM 内建诊断，按工具链告警统计，原始严重性仍可查。其他仅以双下划线开头的项目标识符不自动降级。
 
 变更影响报告按文件批量查询符号。每个符号的 `changed_lines` 最多列出前 256 行，完整范围见 `changed_line_ranges`，总数和截断标记见 `changed_line_count` 与 `changed_lines_truncated`。MCP 预算不足时检查 `truncated` 和 `incomplete_units`，必要时用 CLI 导出完整 JSON。

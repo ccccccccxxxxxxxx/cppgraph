@@ -4,6 +4,7 @@ import os
 import json
 import re
 import time
+from ctypes import addressof
 from functools import lru_cache
 from typing import Any, Iterable
 
@@ -178,14 +179,56 @@ def _builtin(ref: Any) -> bool:
                 and (ref.spelling or "").startswith("__builtin_"))
 
 
-def _call_target(call: Any):
+def _child_reader(tu):
+    """Reuse one ctypes visitor for the whole TU, preserving child order."""
+    visitor_type = getattr(ci, "callbacks", {}).get("cursor_visit")
+    if visitor_type is None or not hasattr(ci.conf.lib, "clang_visitChildren"):
+        return lambda cursor: list(cursor.get_children())
+
+    @visitor_type
+    def visit(child, parent, children):
+        # Mirror cindex.Cursor.get_children(): hold the TU while cursors live.
+        child._tu = tu
+        children.append(child)
+        return 1  # CXChildVisit_Continue
+
+    def children(cursor):
+        items = []
+        try:
+            ci.conf.lib.clang_visitChildren(cursor, visit, items)
+        except (TypeError, AttributeError):
+            return list(cursor.get_children())
+        return items
+
+    return children
+
+
+def _file_lookup():
+    """One lookup per CXFile per TU. Native handles may be reused by the next TU."""
+    names = {}
+
+    def lookup(file):
+        if not file:
+            return ""
+        try:
+            key = addressof(file.obj.contents)
+        except (AttributeError, TypeError, ValueError):
+            return source_path(file.name)
+        if key not in names:
+            names[key] = source_path(file.name)
+        return names[key]
+
+    return lookup
+
+
+def _call_target(call: Any, file_name):
     ref = call.referenced
     if _builtin(ref):
         return "builtin", ref
     if ref and ref.kind in CALLABLE_KINDS:
         target = ref.get_definition() or ref
         loc = target.location
-        if loc.file and _included(loc.file.name):
+        if loc.file and _included(file_name(loc.file)):
             return "direct", target
         return ("external" if loc.file else "unknown"), target
     if ref and ref.kind == ci.CursorKind.OVERLOADED_DECL_REF:
@@ -200,7 +243,7 @@ def _call_target(call: Any):
     return "unknown", ref
 
 
-def _arg_functions(arg: Any):
+def _arg_functions(arg: Any, read_children):
     """Yield functions referenced by a call argument (callback/task entry).
 
     A conditional or initializer-list expression can name more than one
@@ -216,14 +259,14 @@ def _arg_functions(arg: Any):
         yield ref
         return
     try:
-        children = list(arg.get_children())
+        children = read_children(arg)
     except Exception:
         children = []
     for child in children:
         if child.kind in CALL_KINDS:
             # Do not treat foo(bar()) as passing bar as a callback.
             continue
-        yield from _arg_functions(child)
+        yield from _arg_functions(child, read_children)
 
 
 def _overridden_methods(cursor):
@@ -273,8 +316,10 @@ def _qualified(cur: Any) -> str:
     seen = 0
     while p is not None and seen < 64:
         seen += 1
-        if p.kind != ci.CursorKind.TRANSLATION_UNIT and p.spelling:
-            parts.append(p.spelling)
+        if p.kind != ci.CursorKind.TRANSLATION_UNIT:
+            spelling = p.spelling
+            if spelling:
+                parts.append(spelling)
         p = p.semantic_parent
     return "::".join(reversed(parts))
 
@@ -377,6 +422,26 @@ def _diag_origin(diag: Any, message: str) -> str:
     # A reserved identifier alone is not evidence of a compiler intrinsic.
     if re.search(r"\b(?:unknown builtin|use of unknown builtin|undeclared (?:function|identifier)) '__builtin_\w+'", message, re.I):
         return "toolchain"
+    # GCC/Clang also expose instruction intrinsics under names such as
+    # __dmb/__wfi that are reached through compiler-conditional macros in CMSIS.
+    # Require the macro-expansion note to name the same intrinsic rather than
+    # downgrading every ordinary reserved identifier.
+    intrinsic = re.search(
+        r"(?:use of undeclared identifier|call to undeclared function) '(__[A-Za-z_][A-Za-z0-9_]*)'",
+        message, re.I,
+    )
+    if intrinsic:
+        name = intrinsic.group(1).lower()
+        try:
+            for note in getattr(diag, "children", ()):
+                expansion = re.search(
+                    r"expanded from macro '(__[A-Za-z_][A-Za-z0-9_]*)'",
+                    getattr(note, "spelling", "") or "", re.I,
+                )
+                if expansion and expansion.group(1).lower() == name:
+                    return "toolchain"
+        except Exception:
+            pass
     return "project"
 
 
@@ -537,6 +602,22 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
         seen_files: set[str] = {os.path.normpath(tu_path)}
         ref_seen: set[tuple[str, str, int, int]] = set()
 
+        read_children = _child_reader(tu)
+        file_name = _file_lookup()
+        normalized_tu = os.path.normpath(tu_path)
+
+        @lru_cache(maxsize=4096)
+        def reference_info(ref):
+            # Cursor equality checks collisions. Cache only target metadata,
+            # never the location of the individual use.
+            try:
+                path = file_name(ref.location.file)
+            except Exception:
+                return None
+            if not path or not _included(path):
+                return None
+            return path, _nid(ref)
+
         def add_node(rec: dict[str, Any] | None) -> None:
             if not rec:
                 return
@@ -588,7 +669,7 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
 
         def walk(cur: Any, caller: str | None, enclosing_class: str | None) -> None:
             try:
-                f = source_path(cur.location.file.name) if cur.location.file else None
+                f = file_name(cur.location.file) or None
             except Exception:
                 f = None
 
@@ -609,13 +690,9 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
                 except Exception:
                     is_self = True
                 if not is_self:
-                    try:
-                        rf = (source_path(referenced.location.file.name)
-                              if referenced.location.file else None)
-                    except Exception:
-                        rf = None
-                    if rf and _included(rf):
-                        target = _nid(referenced)
+                    info = reference_info(referenced)
+                    if info:
+                        rf, target = info
                         line = int(cur.location.line or 0)
                         col = int(cur.location.column or 0)
                         key = (target, f, line, col)
@@ -623,7 +700,7 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
                             ref_seen.add(key)
                             result["symbol_refs"].append({
                                 "target": target, "file": f, "line": line, "col": col,
-                                "tu": os.path.normpath(tu_path),
+                                "tu": normalized_tu,
                             })
                             if target not in result["ref_targets"]:
                                 rloc = referenced.location
@@ -636,7 +713,8 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
                                     "col": int(rloc.column or 0),
                                 }
 
-            kind = KIND_MAP.get(cur.kind)
+            cursor_kind = cur.kind
+            kind = KIND_MAP.get(cursor_kind)
             me: str | None = None
             if kind is not None:
                 if kind == "variable" and _is_local(cur):
@@ -644,24 +722,24 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
                 elif kind == "namespace" and not cur.spelling:
                     kind = "namespace"
                 if kind is not None and f:
-                    rec = _node_record(cur, os.path.normpath(f), kind)
+                    rec = _node_record(cur, f, kind)
                     if rec:
                         me = rec["id"]
                         add_node(rec)
 
-            if cur.kind in CALL_KINDS:
+            if cursor_kind in CALL_KINDS:
                 if caller:
-                    category, target = _call_target(cur)
+                    category, target = _call_target(cur, file_name)
                     loc = target.location if target else None
-                    tf = source_path(loc.file.name) if loc and loc.file else ""
+                    tf = file_name(loc.file) if loc else ""
                     site = dict(src=caller, file=f or "", line=int(cur.location.line or 0),
-                                col=int(cur.location.column or 0), tu=os.path.normpath(tu_path))
+                                col=int(cur.location.column or 0), tu=normalized_tu)
                     if category == "direct":
                         target_id = _nid(target)
                         if target_id not in nodes_by_id:
                             add_node(stub_for(target))
                         edges.append(dict(site, dst=target_id, kind="calls", confidence=1.0))
-                        seen_files.add(os.path.normpath(tf))
+                        seen_files.add(tf)
                     else:
                         name = (target.spelling if target else "") or cur.spelling or cur.displayname or "?"
                         row = dict(site, ref_name=name[:200], category=category,
@@ -683,7 +761,7 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
                         call_args = []
                     registered: set[str] = set()
                     for arg in call_args:
-                        for fn in _arg_functions(arg):
+                        for fn in _arg_functions(arg, read_children):
                             if fn is None or _builtin(fn):
                                 continue
                             try:
@@ -710,12 +788,12 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
                                     "line": int(cur.location.line or 0),
                                     "col": int(cur.location.column or 0),
                                     "confidence": 0.75,
-                                    "tu": os.path.normpath(tu_path),
+                                    "tu": normalized_tu,
                                 }
                             )
                             seen_files.add(os.path.normpath(ff))
 
-            if cur.kind in OVERRIDE_KINDS and me and rec["is_virtual"]:
+            if cursor_kind in OVERRIDE_KINDS and me and rec["is_virtual"]:
                 try:
                     bases = _overridden_methods(cur)
                 except Exception as exc:
@@ -740,11 +818,11 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
                                 "line": int(cur.location.line or 0),
                                 "col": int(cur.location.column or 0),
                                 "confidence": 1.0,
-                                "tu": os.path.normpath(tu_path),
+                                "tu": normalized_tu,
                             }
                         )
 
-            if cur.kind == ci.CursorKind.CXX_BASE_SPECIFIER:
+            if cursor_kind == ci.CursorKind.CXX_BASE_SPECIFIER:
                 try:
                     base = cur.referenced
                 except Exception:
@@ -782,21 +860,26 @@ def parse_and_extract(task: dict[str, Any]) -> dict[str, Any]:
                             "line": int(cur.location.line or 0),
                             "col": int(cur.location.column or 0),
                             "confidence": 1.0,
-                            "tu": os.path.normpath(tu_path),
+                            "tu": normalized_tu,
                         }
                     )
 
-            next_caller = me if cur.kind in CALLABLE_KINDS else caller
-            next_class = me if cur.kind in CLASS_KINDS else enclosing_class
+            next_caller = me if cursor_kind in CALLABLE_KINDS else caller
+            next_class = me if cursor_kind in CLASS_KINDS else enclosing_class
             try:
-                children = list(cur.get_children())
+                children = read_children(cur)
             except Exception:
                 children = []
             for child in children:
                 walk(child, next_caller, next_class)
 
         errors: list[str] = []
-        walk(tu.cursor, None, None)
+        try:
+            walk(tu.cursor, None, None)
+        finally:
+            reference_info.cache_clear()
+            # Break the recursive walker closure before the next TU.
+            del walk, read_children
 
         # Include graph (project files only).  Used for header-change impact.
         try:

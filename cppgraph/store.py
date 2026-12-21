@@ -5,6 +5,7 @@ import os
 import re
 import sqlite3
 import threading
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -58,7 +59,7 @@ CREATE TABLE IF NOT EXISTS edges_by_id(
   col        INTEGER NOT NULL DEFAULT 0,
   confidence REAL NOT NULL DEFAULT 1.0,
   tu_id      INTEGER NOT NULL,
-  PRIMARY KEY(src_id, dst_id, kind_id, file_id, line, tu_id)
+  PRIMARY KEY(src_id, dst_id, kind_id, file_id, line, col, tu_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS ix_edges_dst ON edges_by_id(dst_id, kind_id);
 CREATE INDEX IF NOT EXISTS ix_edges_src ON edges_by_id(src_id, kind_id);
@@ -874,22 +875,33 @@ class Store:
         with self._lock:
             removed = self._pending_removed_ref_units
             if removed:
+                # Small edits typically affect only a fraction of the sites.
+                # Filter in SQLite before allocating Python objects. Delimiters
+                # distinguish unit 1 from e.g. unit 11. For large rebuilds avoid
+                # multiplying the table scan cost by the number of removed TUs.
+                sql = "SELECT target_id,file_id,line,col,owners FROM symbol_refs"
+                params = []
+                if len(removed) <= 4:
+                    params = [f",{uid}," for uid in removed]
+                    sql += " WHERE " + " OR ".join(
+                        ["instr(',' || owners || ',', ?) > 0"] * len(params))
+                removed_ids = {str(uid) for uid in removed}
+
+                @lru_cache(maxsize=4096)
+                def survivors(owners):
+                    return ",".join(uid for uid in owners.split(",") if uid not in removed_ids)
+
                 updates = []
                 deletes = []
-                for row in self.con.execute(
-                        "SELECT target_id,file_id,line,col,owners FROM symbol_refs").fetchall():
+                for row in self.con.execute(sql, params):
                     owners = row[4]
-                    if not owners:
+                    kept = survivors(owners)
+                    if kept == owners:
                         continue
-                    ids = [int(x) for x in owners.split(",") if x]
-                    kept = [str(x) for x in ids if x not in removed]
-                    if len(kept) == len(ids):
-                        continue
-                    key = (row[0], row[1], row[2], row[3])
                     if kept:
-                        updates.append((",".join(kept), *key))
+                        updates.append((kept, *row[:4]))
                     else:
-                        deletes.append(key)
+                        deletes.append(row[:4])
                 if updates:
                     self.con.executemany(
                         "UPDATE symbol_refs SET owners=? WHERE target_id=? AND file_id=? AND line=? AND col=?",
@@ -904,10 +916,11 @@ class Store:
                     ((self._text_id(t[0]), t[1], t[2], t[3])
                      for t in self._pending_ref_targets.values()))
             if self._pending_refs:
+                owners_for = lru_cache(maxsize=4096)(self._owners_from_mask)
                 records = []
                 for (target, file, line, col), mask in self._pending_refs.items():
                     records.append((self._text_id(target), self._text_id(file),
-                                    line, col, self._owners_from_mask(mask)))
+                                    line, col, owners_for(mask)))
                 # Pending TUs had their old owner ids removed above. Appending
                 # their new owner list keeps references from other TUs intact.
                 self.con.executemany(

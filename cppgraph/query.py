@@ -168,22 +168,43 @@ class Query(Reports):
         if not n.get("is_def"):
             lines.append("  [declaration only] no definition in the indexed compile units")
         lines.append(f"  id:{n['id']}")
-        lines.append(f"  callers: {self._count_nodes(callers)}")
-        lines.append(f"  callees: {self._count_nodes(callees)}")
+        caller_groups = self._group_sites_by_node(callers)
+        callee_groups = self._group_sites_by_node(callees)
+        lines.append(f"  callers: {len(caller_groups)} symbol(s), {len(callers)} call site(s)")
+        lines.append(f"  callees: {len(callee_groups)} symbol(s), {len(callees)} call site(s)")
         if not callers or not callees:
             lines.append("  Counts cover indexed edges only. Zero does not rule out impact.")
-        for item in callers[:6]:
-            tag = self._edge_tag(item)
-            lines.append(
-                f"    <- {self._label(item['node'])}{tag} at "
-                f"{self._rel(item['site_file'])}:{item['site_line']}"
-            )
-        for item in callees[:6]:
-            tag = self._edge_tag(item)
-            lines.append(
-                f"    -> {self._label(item['node'])}{tag} at "
-                f"{self._rel(item['site_file'])}:{item['site_line']}"
-            )
+
+        def append_preview(groups, arrow, noun, command, flag):
+            # Preview at most 6 caller/callee symbols; each shows at most 3 call sites.
+            # Counts always describe the full result, not the truncated preview.
+            for group in groups[:6]:
+                node = group["node"]
+                sites = group["items"]
+                lines.append(
+                    f"    {arrow} {self._label(node)}  {self._where(node)}  — "
+                    f"{len(sites)} call site(s)"
+                )
+                for item in sites[:3]:
+                    tag = self._edge_tag(item)
+                    kind_text = "registration" if item.get("edge_kind") == "registers" else "call"
+                    lines.append(
+                        f"        via {kind_text} at {self._rel(item['site_file'])}:"
+                        f"{item['site_line']}:{item['site_col']}{tag}"
+                    )
+                if len(sites) > 3:
+                    lines.append(
+                        f"        ... {len(sites) - 3} more call site(s) not shown; "
+                        f"use {command} \"{symbol}\" {flag} id:{node['id']} --site-limit 0 to see all."
+                    )
+            if len(groups) > 6:
+                lines.append(
+                    f"    ... {len(groups) - 6} more {noun}(s) not shown; "
+                    f"use {command} for the full list."
+                )
+
+        append_preview(caller_groups, "<-", "caller", "cppgraph_callers", "--caller")
+        append_preview(callee_groups, "->", "callee", "cppgraph_callees", "--callee")
         if include_diagnostics:
             diagnostic = self.diagnostic_note(nodes)
             if diagnostic:
@@ -246,33 +267,118 @@ class Query(Reports):
     def _count_nodes(items: Iterable[dict[str, Any]]) -> int:
         return len({i["node"]["id"] for i in items})
 
+    @staticmethod
+    def _group_sites_by_node(items: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+        groups: list[dict[str, Any]] = []
+        by_id: dict[str, dict[str, Any]] = {}
+        for item in items:
+            node = item["node"]
+            nid = node["id"]
+            group = by_id.get(nid)
+            if group is None:
+                group = {"node": node, "items": []}
+                by_id[nid] = group
+                groups.append(group)
+            group["items"].append(item)
+        return groups
+
+    @staticmethod
+    def _matches_node_selector(node: dict[str, Any], selector: str) -> bool:
+        selector = selector.strip()
+        if selector.startswith("id:"):
+            return node.get("id") == selector[3:]
+        return selector in (node.get("qualified") or "", node.get("name") or "")
+
+    def _call_site_levels(self, ids, depth, reverse, kinds, relation):
+        """BFS levels that keep every call-site edge for each newly reached node."""
+        start = list(dict.fromkeys(ids))
+        visited = set(start)
+        frontier = start
+        levels: list[list[dict[str, Any]]] = []
+        for level in range(1, max(1, int(depth)) + 1):
+            if not frontier or len(visited) >= 5000:
+                break
+            original = set(frontier)
+            if reverse and relation in ("default", "all", "virtual"):
+                frontier = self.store.caller_targets(frontier)
+            found = self.store.neighbors(
+                frontier, direction="reverse" if reverse else "forward",
+                kinds=kinds, relation=relation,
+            )
+            level_rows: list[dict[str, Any]] = []
+            nxt: list[str] = []
+            new_ids: set[str] = set()
+            for item in found:
+                nid = item["node"]["id"]
+                if nid in visited:
+                    continue
+                # Include every call-site row for nodes reached at this level.
+                # Only the traversal frontier is de-duplicated, never the display.
+                if nid not in new_ids:
+                    new_ids.add(nid)
+                    nxt.append(nid)
+                item["family_match"] = item["via"] not in original
+                item["depth"] = level
+                level_rows.append(item)
+            visited.update(new_ids)
+            levels.append(level_rows)
+            frontier = nxt
+        return levels
+
     def _render_levels(
-        self, title: str, root: list[dict[str, Any]], levels: list[list[dict[str, Any]]], limit: int, detail="normal"
+        self, title: str, root: list[dict[str, Any]], levels: list[list[dict[str, Any]]],
+        limit: int, detail="normal", site_limit: int = 3, direction: str = "callers",
+        symbol: str | None = None,
     ) -> str:
         lines = [title]
         if not levels or not any(levels):
             lines.append("  (none)")
             return "\n".join(lines)
+        site_limit = max(0, int(site_limit))
         for depth, rows in enumerate(levels, start=1):
             if not rows:
                 continue
-            shown = rows[:limit]
-            lines.append(f"  [depth {depth}] {len(rows)} symbol(s)")
-            for item in shown:
-                node = item["node"]
-                tag = self._edge_tag(item)
+            groups = self._group_sites_by_node(rows)
+            lines.append(
+                f"  [depth {depth}] {len(groups)} symbol(s), {len(rows)} call site(s)"
+            )
+            shown_groups = groups if limit <= 0 else groups[:limit]
+            for group in shown_groups:
+                node = group["node"]
+                sites = group["items"]
+                label = self._label(node)
                 if detail == "full" and node.get("sig"):
-                    tag += " " + node["sig"]
+                    label += "  " + _short(node["sig"], 200)
                 if detail == "summary":
-                    lines.append(f"  - {self._label(node)}{tag}")
+                    lines.append(f"  - {label}  {len(sites)} call site(s)")
                     continue
-                via = "registration" if item.get("edge_kind") == "registers" else "call"
                 lines.append(
-                    f"  - {self._label(node)}{tag}  {self._where(node)}"
-                    f"  (via {via} at {self._rel(item['site_file'])}:{item['site_line']})"
+                    f"  - {label}  {self._where(node)}  — {len(sites)} call site(s)"
                 )
-            if len(rows) > len(shown):
-                lines.append(f"  ... {len(rows) - len(shown)} more")
+                visible = sites if site_limit == 0 else sites[:site_limit]
+                for item in visible:
+                    tag = self._edge_tag(item)
+                    kind_text = "registration" if item.get("edge_kind") == "registers" else "call"
+                    site = f"{self._rel(item['site_file'])}:{item['site_line']}:{item['site_col']}"
+                    line = f"      via {kind_text} at {site}{tag}"
+                    if depth > 1:
+                        via_node = self.store.get_node(item.get("via"))
+                        line += f"  (through {self._label(via_node)})"
+                    lines.append(line)
+                if len(visible) < len(sites):
+                    flag = "--caller" if direction == "callers" else "--callee"
+                    command = "cppgraph_callers" if direction == "callers" else "cppgraph_callees"
+                    target_text = symbol or (root[0].get("qualified") or root[0].get("name") or "")
+                    lines.append(
+                        f"      ... {len(sites) - len(visible)} more call site(s) not shown; "
+                        f"use {command} \"{target_text}\" {flag} id:{node['id']} --site-limit 0 to see all."
+                    )
+            if len(groups) > len(shown_groups):
+                flag = "--caller" if direction == "callers" else "--callee"
+                lines.append(
+                    f"  ... {len(groups) - len(shown_groups)} more symbol(s) not shown; "
+                    f"raise --limit or use {flag} to drill down."
+                )
         return "\n".join(lines)
 
     def callers(self, symbol, depth=1, limit=25, **options):
@@ -282,7 +388,8 @@ class Query(Reports):
         return self._relations(symbol, depth, limit, False, **options)
 
     def _relations(self, symbol, depth, limit, reverse, *, relation="default",
-                   include_diagnostics=True, detail="normal", max_chars=0):
+                   include_diagnostics=True, detail="normal", max_chars=0,
+                   site_limit=3, caller=None, callee=None):
         nodes, err = self._resolve(symbol)
         if err:
             return bounded(err, max_chars)
@@ -308,10 +415,32 @@ class Query(Reports):
                 kinds = ("registers",)
             elif relation == "all" or (reverse and relation == "default"):
                 kinds = ("calls", "registers")
-            levels = self.store.bfs(ids, depth=depth, direction="reverse" if reverse else "forward",
-                                    kinds=kinds, relation=relation)
+            levels = self._call_site_levels(ids, depth, reverse, kinds, relation)
+            focus = caller if reverse else callee
+            if focus:
+                selector = str(focus).strip()
+                matched_ids = {
+                    item["node"]["id"]
+                    for rows in levels for item in rows
+                    if self._matches_node_selector(item["node"], selector)
+                }
+                if not matched_ids:
+                    noun = "caller" if reverse else "callee"
+                    parts.append(
+                        f"No {noun} matches {focus!r}. Use a name or id:<id> from the list."
+                    )
+                    levels = []
+                else:
+                    levels = [
+                        [item for item in rows if item["node"]["id"] in matched_ids]
+                        for rows in levels
+                    ]
             title = ("Callers" if reverse else "Callees") + f" of {self._label(nodes[0])} (depth {depth}):"
-            parts.append(self._render_levels(title, nodes, levels, limit, detail))
+            parts.append(self._render_levels(
+                title, nodes, levels, limit, detail,
+                site_limit=site_limit, direction="callers" if reverse else "callees",
+                symbol=symbol,
+            ))
         parts.append(self._declaration_note(nodes))
         parts.append(self._coverage_note())
         return bounded("\n".join(filter(None, parts)), max_chars)
@@ -1065,8 +1194,8 @@ class Query(Reports):
             pass
         lines = [
             "cppgraph index",
-            f"  db: {self.db_path}",
-            f"  project: {self.project or '(unknown)'}",
+            f"  db: {self._rel(self.db_path)}",
+            f"  project: {os.path.basename(self.project.rstrip('\\/')) if self.project else '(unknown)'}",
             f"  indexed at: {indexed_at}",
             f"  cppgraph: {__version__}",
             f"  mode: {stats.get('mode') or 'standard'}",
@@ -1088,7 +1217,7 @@ class Query(Reports):
         if self.store.meta_get("build_target"):
             lines.insert(1, "  Build target: " + self.store.meta_get("build_target"))
             inputs = json.loads(self.store.meta_get("target_inputs"))
-            lines.insert(2, f"  Compile DB: {inputs['compile_db']} (output={inputs['output_glob'] or '*'})")
+            lines.insert(2, f"  Compile DB: {self._rel(inputs['compile_db'])} (output={inputs['output_glob'] or '*'})")
         if stats.get("symbol_refs"):
             lines.append(f"  symbol references: {stats.get('symbol_refs')} site(s)")
         if "partial" in stats:
@@ -1132,6 +1261,9 @@ class Query(Reports):
             profile = json.loads(self.store.meta_get("compile_summary") or "{}")
             if profile:
                 warnings = profile.pop("warnings")
+                probe = profile.get("gcc_probe")
+                if isinstance(probe, str) and probe:
+                    profile["gcc_probe"] = os.path.basename(probe)
                 lines.append("  Compile inputs: " + ", ".join(f"{k}={v}" for k,v in profile.items()))
                 lines.append(f"  Compile warnings: {len(warnings)} (verify target, system headers and macros)")
                 if detail != "summary":
@@ -1155,5 +1287,7 @@ class Query(Reports):
         if missing:
             lines.append(f"  missing files: {len(missing)}")
         if detail == "summary":
-            lines = [line for line in lines if not line.startswith(("  db:", "  project:", "  source encoding:"))]
+            lines = [line for line in lines if not line.startswith(
+                ("  db:", "  project:", "  source encoding:", "  Compile DB:", "  Compile inputs:")
+            )]
         return bounded("\n".join(lines), max_chars)

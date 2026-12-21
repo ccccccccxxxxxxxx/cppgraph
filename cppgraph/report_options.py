@@ -10,10 +10,11 @@ RELATIONS = {
     **DISPLAY, **RELATED,
     "relation": (["default", "direct", "virtual", "registered", "indirect", "all"],
                  "Filter by indexed relation. Virtual selects calls to virtual methods"),
+    "site_limit": (int, "Call sites shown per symbol (default 3, 0 = all)"),
 }
 OPTIONS = {
-    "callers": RELATIONS,
-    "callees": RELATIONS,
+    "callers": {**RELATIONS, "caller": (str, "Drill down to one caller: qualified name or id:<USR>")},
+    "callees": {**RELATIONS, "callee": (str, "Drill down to one callee: qualified name or id:<USR>")},
     "status": DISPLAY,
     "node": {**RELATED, "max_chars": DISPLAY["max_chars"]},
     "call_tree": {**RELATED, "max_chars": DISPLAY["max_chars"]},

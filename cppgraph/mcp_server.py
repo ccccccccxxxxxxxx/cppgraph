@@ -55,9 +55,10 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "cppgraph_callers",
         "description": (
-            "Who calls this symbol (upstream). Follows virtual overrides. Use "
-            "before changing a function to see every call site. To ask what a "
-            "symbol calls, use cppgraph_callees or cppgraph_call_tree."
+            "Who calls this symbol (upstream). Follows virtual overrides. Groups by caller symbol, "
+            "reports full caller and call-site counts, and previews up to site_limit call sites per caller "
+            "(default 3; 0 = all). Pass caller and site_limit=0 to drill down to all sites of one caller. "
+            "To ask what a symbol calls, use cppgraph_callees or cppgraph_call_tree."
         ),
         "inputSchema": {
             "type": "object",
@@ -72,7 +73,9 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "cppgraph_callees",
         "description": (
-            "What this symbol calls (downstream), with call-site locations. "
+            "What this symbol calls (downstream), with call-site locations. Groups by callee symbol, "
+            "reports full symbol and call-site counts, and previews up to site_limit call sites per symbol "
+            "(default 3; 0 = all). Pass callee and site_limit=0 to drill down to all sites of one callee. "
             "A leaf function legitimately has no callees; an empty result is "
             "not an error. For a multi-level tree use cppgraph_call_tree."
         ),
@@ -294,6 +297,42 @@ def _add_report_options():
             }
 
 
+def _embed_numeric_schema_bounds(node: dict[str, Any]) -> None:
+    """Move numeric bounds into descriptions so PTC can render the schema.
+
+    DeepSeek Harness's PTC jsonSchemaToTs accepts only its enforced JSON Schema
+    subset. Any other keyword (including minimum/maximum) makes the whole tool
+    argument type fall back to unknown. Runtime call paths still clamp numeric
+    options, and the bounds remain visible in the parameter description.
+    """
+    minimum = node.pop("minimum", None)
+    maximum = node.pop("maximum", None)
+    if minimum is not None or maximum is not None:
+        bounds = []
+        if minimum is not None:
+            bounds.append(f"minimum {minimum}")
+        if maximum is not None:
+            bounds.append(f"maximum {maximum}")
+        note = "Bounds: " + ", ".join(bounds) + "."
+        description = node.get("description")
+        if description:
+            description = description.rstrip()
+            if not description.endswith((".", "!", "?", "。", "！", "？")):
+                description += "."
+            node["description"] = f"{description} {note}"
+        else:
+            node["description"] = note
+    for child in (node.get("properties") or {}).values():
+        if isinstance(child, dict):
+            _embed_numeric_schema_bounds(child)
+    items = node.get("items")
+    if isinstance(items, dict):
+        _embed_numeric_schema_bounds(items)
+    for child in node.get("oneOf", []):
+        if isinstance(child, dict):
+            _embed_numeric_schema_bounds(child)
+
+
 TOOLS.append({
     "name": "cppgraph_ast",
     "description": (
@@ -379,6 +418,24 @@ TOOLS.append({
 
 
 _add_report_options()
+
+for _tool in TOOLS:
+    _embed_numeric_schema_bounds(_tool["inputSchema"])
+
+for _tool in TOOLS:
+    if _tool["name"] == "cppgraph_change_impact":
+        _tool["outputSchema"] = {
+            "type": "object",
+            "description": "Structured change-impact report; content[].text contains the same JSON for text-only clients.",
+            "properties": {
+                "schema_version": {"type": "integer"},
+                "summary": {"type": "object"},
+                "symbols": {"type": "array"},
+                "warnings": {"type": "array"},
+                "truncated": {"type": "boolean"},
+            },
+            "additionalProperties": True,
+        }
 
 
 def _as_int(value: Any, default: int, lo: int, hi: int) -> int:
@@ -593,6 +650,8 @@ def _dispatch(q, name, args, opts):
             limit=_as_int(args.get("limit"), 100, 1, 1000), **opts,
         )
     if name == "cppgraph_status":
+        if "detail" not in args:
+            opts = dict(opts, detail="summary")
         return q.status(**opts)
     if name == "cppgraph_diagnostics":
         return q.diagnostics(limit=_as_int(args.get("limit"), 50, 1, 1000), **opts)
@@ -705,14 +764,18 @@ def _handle(q: Query, msg: dict[str, Any]) -> dict[str, Any] | None:
                         "Results may be incomplete or stale. See cppgraph_status."
                     )
                     text = bounded(text, arguments.get("max_chars", 12000))
-                return {
-                    "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "result": {
-                        "content": [{"type": "text", "text": text}],
-                        "isError": False,
-                    },
+                result_payload = {
+                    "content": [{"type": "text", "text": text}],
+                    "isError": False,
                 }
+                if name == "cppgraph_change_impact":
+                    try:
+                        structured = json.loads(text)
+                    except (TypeError, ValueError):
+                        structured = None
+                    if isinstance(structured, dict):
+                        result_payload["structuredContent"] = structured
+                return {"jsonrpc": "2.0", "id": msg_id, "result": result_payload}
             except Exception as exc:
                 return {
                     "jsonrpc": "2.0",

@@ -117,6 +117,8 @@ def test_change_impact_mcp_tool_maps_relative_diff_path(tmp_path):
     props = tool["inputSchema"]["properties"]
     assert tool["inputSchema"]["required"] == ["diff"]
     assert "projectPath" in props and "max_chars" in props
+    assert tool["outputSchema"]["type"] == "object"
+    assert "summary" in tool["outputSchema"]["properties"]
 
     q = Query(str(db), project=str(proj))
     try:
@@ -196,6 +198,7 @@ def test_change_impact_mcp_stdio_end_to_end(tmp_path):
 
         assert response["result"]["isError"] is False, response
         data = json.loads(response["result"]["content"][0]["text"])
+        assert response["result"]["structuredContent"] == data
         assert data["summary"]["changed_symbols"] == 1
         assert data["symbols"][0]["qualified"] == "Base::f"
         assert any(item["symbol"]["qualified"] == "main"
@@ -228,6 +231,7 @@ def test_partial_mcp_envelope_and_large_ranges(tmp_path):
             text = response["result"]["content"][0]["text"]
             assert len(text) <= budget
             assert json.loads(text)["incomplete_units"] == 1
+            assert response["result"]["structuredContent"] == json.loads(text)
     finally:
         q.close()
     assert _unmapped_ranges([(1, 10**9), (2, 5)], [

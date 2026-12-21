@@ -87,6 +87,10 @@ def restore(path, task, journal):
 def parse(task, path):
     start = time.time_ns()
     result = extract.parse_and_extract(task)
+    # The primary nodes are a subset of node_records. Only ship the complete
+    # declaration/definition set across the checkpoint boundary.
+    if result.get("node_records"):
+        result.pop("nodes", None)
     stamps = {}
     if not result.get("errors"):
         for f in set(result.get("files", ())) | {task["tu"]}:

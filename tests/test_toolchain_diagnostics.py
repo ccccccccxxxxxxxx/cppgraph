@@ -130,3 +130,22 @@ def test_project_reserved_name_and_builtin_text(tmp_path):
     result = index_project(str(tmp_path), jobs=1, quiet=True)
     assert result["partial"] == 1
     assert result["toolchain_diagnostics"] == 0
+
+
+def test_macro_expanded_reserved_intrinsic_is_toolchain(tmp_path):
+    (tmp_path / "a.c").write_text(
+        "#define __DMB() __dmb(0xF)\n"
+        "void fence(void) { __DMB(); }\nint ok(void) { return 1; }\n"
+    )
+    _write_compile_db(tmp_path, "a.c")
+    result = index_project(str(tmp_path), jobs=1, quiet=True)
+    assert result["success"] == 1 and result["partial"] == 0 and result["failed"] == 0
+    assert result["toolchain_diagnostics"] >= 1
+    q = Query(result["db"])
+    try:
+        rows = q.store.con.execute(
+            "SELECT origin FROM diagnostics WHERE message LIKE '%__dmb%'"
+        ).fetchall()
+        assert rows and all(row[0] == "toolchain" for row in rows)
+    finally:
+        q.close()

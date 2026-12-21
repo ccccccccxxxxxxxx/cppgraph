@@ -363,7 +363,8 @@ def _index_project(
                 progress.update("Write", i, len(tasks), res["tu"])
                 tu = os.path.normpath(res["tu"])
                 errors = res.get("errors", [])
-                state = ("partial" if res.get("nodes") else "failed") if errors else "success"
+                nodes = res.get("node_records") or res.get("nodes", [])
+                state = ("partial" if nodes else "failed") if errors else "success"
                 if progress.log:
                     progress.message(f"Parsed {tu} ({state})", console=False)
                     for error in errors:
@@ -384,7 +385,8 @@ def _index_project(
                         "INSERT INTO missing_headers(tu,path) VALUES(?,?)",
                         ((tu, path) for path in missing[tu]),
                     )
-                store.add_unit_nodes(tu, res.get("node_records") or res.get("nodes", []))
+                store.add_unit_nodes(tu, nodes)
+                del nodes
                 store.insert_edges(res.get("edges", ()))
                 store.insert_includes(res.get("includes", ()))
                 store.insert_unresolved_calls(res.get("unresolved", ()), replace_tu=tu if replacing else None)

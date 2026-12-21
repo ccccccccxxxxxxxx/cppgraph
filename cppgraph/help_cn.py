@@ -88,6 +88,9 @@ OPTIONS_CN = {
     'Symbol name, e.g. main or Motor::start': '符号名，例如 main 或 Motor::start',
     'Number of hops (default: %(default)s)': '追踪层数，默认为 %(default)s',
     'Filter by indexed relation. Virtual selects calls to virtual methods': '按关系筛选，virtual 表示对虚方法的调用',
+    'Call sites shown per symbol (default 3, 0 = all)': '每个符号最多预览的调用点数，默认 3，0 表示全部',
+    'Drill down to one caller: qualified name or id:<USR>': '下钻查看某一个调用者：限定名或 id:<USR>',
+    'Drill down to one callee: qualified name or id:<USR>': '下钻查看某一个被调用者：限定名或 id:<USR>',
     'Add possible indirect targets separately at the root': '单独列出根节点可能的间接调用目标',
     'Follow callers or callees (default: %(default)s)': '向上追踪调用者或向下追踪被调用者，默认为 %(default)s',
     'Maximum total nodes (default: %(default)s)': '节点总数上限，默认为 %(default)s',
@@ -239,7 +242,7 @@ TITLES = {
 }
 
 EVIDENCE_CN = "间接调用证据需要 standard 模式。仅报告调用点，不推断函数指针目标。"
-REFERENCES_CN = "列出已索引的语义引用位置（含 file:line 和上下文）。这不是变量数据流分析。"
+REFERENCES_CN = "列出已索引的语义引用位置（含 file:line 和上下文）。这不是变量数据流分析。只需要声明或定义位置时，请用 cppgraph_declarations 或 cppgraph_node。"
 NOTES_CN = {
     "show": "重载可用带引号的限定签名或候选项中的 id:<USR> 精确选择。",
     "index": "扫描、解析和写库分别计数，等待较长时每 10 秒提示一次进度。\n\n" + GUIDES_CN["modes"],
@@ -253,7 +256,7 @@ NOTES_CN = {
     "sources": "参数优先级依次为主编译库、文件集编译库、手动配置、模板、最近的主编译单元。",
     "sources add": "头文件目录用 --include 指定，头文件通过包含它的编译单元解析。",
     "watch": "默认沿用已有索引模式。资源设置见 cppgraph help performance --cn。",
-    "status": "遇到空结果时，请先确认当前模式、完整解析率和编译诊断。多个构建目标使用独立数据库，或给 MCP 查询传 projectPath。",
+    "status": "MCP 默认 detail=summary；需要路径和编译输入时传 detail=normal 或 full。遇到空结果时，请先确认当前模式、完整解析率和编译诊断。多个构建目标使用独立数据库，或给 MCP 查询传 projectPath。",
     "mcp": '用 mcp reload 重新注册用户级 MCP，用 mcp uninstall 移除。客户端配置项目无关，项目由 workspace root / roots/list 或 projectPath 解析。',
     "diagnostics": "默认只显示项目诊断；工具链头文件或编译器内建导致的诊断归为 toolchain，用 --origin toolchain 展开，--origin all 显示全部。detail=full 且 group_by=none 时还显示 libclang 的 ranges、notes、fix-it、category、option；fix-it 不会自动应用。",
 }

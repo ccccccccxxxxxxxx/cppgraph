@@ -285,3 +285,20 @@ def test_mcp_roots_list_selects_default_project(tmp_path):
         except Exception:
             pass
         proc.wait(timeout=10)
+
+
+def test_mcp_status_defaults_to_compact_summary(tmp_path):
+    from cppgraph.mcp_server import call_tool
+    from cppgraph.query import Query
+
+    proj, db, _ = build(tmp_path)
+    q = Query(str(db), project=str(proj))
+    try:
+        summary = call_tool(q, "cppgraph_status", {})
+        assert "mode: standard" in summary
+        assert "Project parse success rate:" in summary
+        assert "Compile inputs:" not in summary and "db:" not in summary
+        detail = call_tool(q, "cppgraph_status", {"detail": "normal"})
+        assert "Compile inputs:" in detail
+    finally:
+        q.close()

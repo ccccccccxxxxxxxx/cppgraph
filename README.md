@@ -30,8 +30,8 @@
 |---|---|
 | `cppgraph_search` | 按名字搜索符号 |
 | `cppgraph_node` | 符号定义、签名、直接上下游；`file` 参数可读文件行号+依赖者 |
-| `cppgraph_callers` | 谁调用了它（上游，含虚函数族） |
-| `cppgraph_callees` | 它调用了谁（下游） |
+| `cppgraph_callers` | 谁调用了它（上游，含虚函数族；按调用点计数，默认预览 3 个，可下钻） |
+| `cppgraph_callees` | 它调用了谁（下游；按调用点计数，默认预览 3 个，可下钻） |
 | `cppgraph_call_tree` | 紧凑调用树（上游或下游） |
 | `cppgraph_path` | 两点间逐跳调用路径 |
 | `cppgraph_impact` | 改动影响面：调用者、虚函数改写者、头文件重编 TU |

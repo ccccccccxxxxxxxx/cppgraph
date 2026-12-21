@@ -46,7 +46,7 @@ Clang USR 优先标识符号，缺失时退回包含源码位置的标识。限�
 
 ## 08　工具链诊断与项目诊断分开
 
-提取版本 23 按 libclang 的系统头位置标记或明确的未知、未声明 `__builtin_*` 内建诊断识别工具链问题。普通双下划线标识符和诊断中任意出现的内建名称不足以降级项目错误。libclang 解析固定追加 `-ferror-limit=0`，避免 20 条工具链错误截断后面的项目代码。工具链诊断保留原始 severity、位置和 extras，但不计入 TU 的 `errors`，因此只含工具链诊断的 TU 为 success。`status` 单独给出工具链诊断数量/TU 数及 `--origin toolchain` 提示；`diagnostics` 默认只显示 project，`--origin toolchain|all` 展开，`--group-by origin` 汇总。隐藏数量沿用同一组筛选条件。见 [工具链诊断测试](../tests/test_toolchain_diagnostics.py)。
+提取版本 24 在系统头位置标记或明确的未知/未声明 `__builtin_*` 内建诊断之外，还要求未声明的 `__*` 标识符有同名宏展开的 note（例如 CMSIS 的 `__DMB` 展开为 `__dmb`）才归为工具链问题。普通双下划线标识符和诊断中任意出现的内建名称不足以降级项目错误。libclang 解析固定追加 `-ferror-limit=0`，避免 20 条工具链错误截断后面的项目代码。工具链诊断保留原始 severity、位置和 extras，但不计入 TU 的 `errors`，因此只含工具链诊断的 TU 为 success。`status` 单独给出工具链诊断数量/TU 数及 `--origin toolchain` 提示；`diagnostics` 默认只显示 project，`--origin toolchain|all` 展开，`--group-by origin` 汇总。隐藏数量沿用同一组筛选条件。见 [工具链诊断测试](../tests/test_toolchain_diagnostics.py)。
 
 ## 08　MCP 配置与项目绑定分离
 

@@ -141,3 +141,62 @@ inline int read_shared() { return shared_value; }
             (target_id,)).fetchone()
         assert left is not None
         assert [paths[int(x)] for x in left["owners"].split(",")][0].endswith("b.cpp")
+
+
+def test_repeated_calls_keep_sites_and_file_names_across_tus(tmp_path):
+    from cppgraph import extract
+    extract.init_worker(None, str(tmp_path), [], 10)
+    for name in ("first", "second"):
+        header = tmp_path / f"{name}.h"
+        header.write_text(f"inline int {name}(int i) {{ return i; }}\n")
+        source = tmp_path / f"{name}.cpp"
+        source.write_text(f'#include "{header.name}"\n'
+                          f'int run() {{ return {name}(1) + {name}(2); }}\n')
+        result = extract.parse_and_extract({"tu": str(source), "args": ["-std=c++17"]})
+        assert not result["errors"]
+        target, = [r for r in result["nodes"] if r["name"] == name]
+        assert target["file"] == str(header)
+        sites = {(r["file"], r["line"], r["col"]) for r in result["symbol_refs"]
+                 if r["target"] == target["id"]}
+        assert sites == {(str(source), 2, 20), (str(source), 2, 26 + len(name))}
+        assert len([e for e in result["edges"] if e["dst"] == target["id"]]) == 2
+
+
+@pytest.mark.parametrize("removed", [{1}, {1, 2}, {1, 2, 3, 4, 5}])
+def test_remove_reference_owners_exact_ids(tmp_path, removed):
+    from cppgraph.store import Store
+    with Store(tmp_path / "owners.db", create=True) as store:
+        rows = ["1", "11", "1,11", "11,1", "3,1,2,11", "2,3,4,5", "10,12"]
+        store.con.executemany("INSERT INTO symbol_refs VALUES(1,2,?,1,?)", enumerate(rows))
+        store._pending_removed_ref_units.update(removed)
+        store.flush_references()
+        expected = {i: ",".join(x for x in ids.split(",") if int(x) not in removed)
+                    for i, ids in enumerate(rows)}
+        assert dict(store.con.execute("SELECT line,owners FROM symbol_refs")) == {
+            i: ids for i, ids in expected.items() if ids}
+
+
+def test_cached_visitor_matches_binding_traversal(tmp_path, monkeypatch):
+    from cppgraph import extract
+
+    source = tmp_path / "callbacks.cpp"
+    source.write_text("""
+        void first() {}
+        void second() {}
+        void submit(void (*cb)()) { cb(); }
+        void run(bool flag) { submit(flag ? first : second); first(); }
+    """)
+    extract.init_worker(None, str(tmp_path), [], 10)
+    task = {"tu": str(source), "args": ["-std=c++17"]}
+    def snapshot():
+        result = extract.parse_and_extract(task)
+        assert not result["errors"]
+        result.pop("elapsed")
+        for row in result["unresolved"]:
+            row.pop("cursor_hash", None)  # Native IDs differ between parses.
+        return result
+
+    optimized = snapshot()
+    assert {edge["kind"] for edge in optimized["edges"]} == {"registers", "calls"}
+    monkeypatch.setattr(extract, "_child_reader", lambda tu: lambda cur: list(cur.get_children()))
+    assert snapshot() == optimized

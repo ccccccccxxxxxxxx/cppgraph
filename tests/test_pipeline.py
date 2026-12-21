@@ -158,3 +158,30 @@ def test_gbk_snippet(tmp_path):
         assert "中文注释" in out
     finally:
         q.close()
+
+
+def test_node_preview_reports_omitted_relationships(tmp_path):
+    root = tmp_path / "hub"
+    root.mkdir()
+    caller_defs = "\n".join(f"void caller{i}() {{ target(); }}" for i in range(8))
+    callee_defs = "\n".join(f"void callee{i}() {{}}" for i in range(8))
+    (root / "hub.cpp").write_text(
+        "void target() {}\n" + caller_defs + "\n" + callee_defs + "\nvoid hub() { "
+        + " ".join(f"callee{i}();" for i in range(8)) + " }\n",
+        encoding="utf-8",
+    )
+    (root / "compile_commands.json").write_text(json.dumps([
+        {"directory": str(root), "file": "hub.cpp",
+         "arguments": ["clang++", "-std=c++17", "-c", "hub.cpp"]}
+    ]), encoding="utf-8")
+    result = index_project(str(root), quiet=True, jobs=1, mode="standard")
+    q = Query(result["db"], project=str(root))
+    try:
+        callers = q.node("target")
+        assert "callers: 8" in callers and "2 more caller(s) not shown" in callers
+        assert "use cppgraph_callers" in callers
+        callees = q.node("hub")
+        assert "callees: 8" in callees and "2 more callee(s) not shown" in callees
+        assert "use cppgraph_callees" in callees
+    finally:
+        q.close()

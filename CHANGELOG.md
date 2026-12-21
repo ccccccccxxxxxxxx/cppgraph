@@ -1,5 +1,12 @@
 # cppgraph 变更记录
 
+## 未发布
+
+- MCP `inputSchema` 适配 DeepSeek Harness PTC 的 JSON Schema 子集：移除其中的 `minimum`/`maximum`，把范围写进参数描述，使工具参数不再整体退化成 `unknown`。必填项、类型与 `enum` 保持不变。
+- `callers`/`callees` 按调用点报告：显示全量 symbol 与 call-site 计数，每个 caller/callee 默认预览前 3 个调用点，超出时提示剩余数量和完整下钻命令；新增 `--site-limit`、`--caller`、`--callee`。修正 `edges_by_id` 主键缺少 `col` 导致同一行多次调用被合并；extraction 版本 24→25，旧索引需重建。
+- 工具链诊断识别补充同名宏展开证据（例如 CMSIS `__DMB` → `__dmb`）；ARM/GCC 内建相关的 24 个伪项目错误恢复为 toolchain 告警，STM32F407_LED 恢复 26 success、0 partial。提取版本 24。
+- MCP `cppgraph_change_impact` 声明 `outputSchema` 并返回 `structuredContent`（content[].text 保留同 JSON）；`cppgraph_status` MCP 默认 `detail=summary`，不再显示数据库路径与编译输入；`cppgraph_node` 的 caller/callee 预览明确标出未显示数量；references 帮助引导定义查询用 declarations。
+
 ## 0.6.0
 
 相对 v0.5.3，提取版本从 15 升至 23。
